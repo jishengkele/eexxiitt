@@ -50,14 +50,21 @@ class H(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   self.send_response(200);self.end_headers();self.wfile.write(self.client_address[0].encode())
 http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
-    if not os.getenv('QUICK'): print('Block / restore / CIDR',flush=True)
-    if not os.getenv('QUICK'):bind('block',[ids[0]])
-    if not os.getenv('QUICK'):assert not ping(guests[0]) and ping(guests[1])
+    inside('ip route add default via 192.0.2.1')
+    def verify_dnat():
+        if os.getenv('LAB_NAT_PORTS'):
+            for port in os.environ['LAB_NAT_PORTS'].split(','):
+                run(*ns,'python3','-c','import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=4);assert s.recv(64).startswith(b"SSH-")',os.environ['LAB_NAT_HOST'],port)
+            print('PASS original SSH DNAT',flush=True)
+    verify_dnat()
+    print('Block / restore / CIDR',flush=True)
+    bind('block',[ids[0]])
+    assert not ping(guests[0]) and ping(guests[1])
     bind('block',rules=[dict(cidr='1.1.1.1/32',target='direct')])
     assert all(ping(n) for n in guests)
-    if not os.getenv('QUICK'):
-        bind('block')
-        assert not any(ping(n) for n in guests)
+    bind('block')
+    verify_dnat()
+    assert not any(ping(n) for n in guests)
     bind('direct')
     assert all(ping(n) for n in guests)
     print('PASS block, sibling isolation, split, restore',flush=True)
@@ -108,6 +115,7 @@ http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
         print('Testing',kind,flush=True)
         rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,sni='lab.invalid',path='/test'))
         bind('lab')
+        verify_dnat()
         for guest in guests:
             result=probe(guest)
             assert result=='192.0.2.2',(kind,guest,result[:45])

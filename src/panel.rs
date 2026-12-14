@@ -67,6 +67,7 @@ impl Gate {
 async fn api(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     h: HeaderMap,
     Json(v): Json<Value>,
 ) -> Response {
@@ -76,7 +77,7 @@ async fn api(
     let left = {
         let mut g = state.lock().unwrap();
         if now >= g.until
-            || h.get("host").and_then(|s| s.to_str().ok()) != Some(&g.host)
+            || uri.authority().map(|s| s.as_str()).or_else(||h.get("host").and_then(|s| s.to_str().ok())) != Some(g.host.as_str())
             || h.get("origin").and_then(|s| s.to_str().ok())
                 != Some(format!("https://{}", g.host).as_str())
             || !h.contains_key("x-shlii")

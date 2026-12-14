@@ -5,6 +5,8 @@ const browser=await chromium.launch({executablePath:process.env.CHROME,headless:
 try{
  const page=await browser.newPage({ignoreHTTPSErrors:true})
  const errors=[]
+ page.on('response',r=>console.log('Response',r.status(),new URL(r.url()).pathname))
+ page.on('console',m=>{if(m.type()==='error')console.log('browser error',m.text().slice(0,100))})
  page.on('pageerror',err=>errors.push(err.name))
  const token=readFileSync('/run/shlii-panel/ready','utf8').trim().split(' ').at(-1)
  await page.goto('https://127.0.0.1:39863')
