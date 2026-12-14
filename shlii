@@ -5,6 +5,19 @@ umask 077
 case ${1:-web} in
 status) echo '{"op":"status"}' | shlii-exit rpc; exit;;
 doctor) exec shlii-exit check;;
+backup)
+ install -d -m700 /var/lib/shlii-exit/backups
+ python3 - <<'PY'
+import sqlite3,datetime,os
+root='/var/lib/shlii-exit/'
+dest=root+'backups/'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ.db')
+with sqlite3.connect('file:'+root+'state.db?mode=ro',uri=True) as src, sqlite3.connect(dest) as db:
+ src.backup(db)
+ assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
+print('含敏感凭据，请妥善保管',dest)
+PY
+ exit;;
+sync) echo '{"op":"sync"}' | shlii-exit rpc; exit;;
 web) ;;
 *) echo "shlii web [端口] [--minutes 分钟] | web stop | web status | status | doctor";exit 1;;
 esac
@@ -13,6 +26,14 @@ exec 9>/run/shlii-panel.lock
 flock -n 9
 case ${1:-} in
 stop) systemctl stop shlii-panel;exit;;
+unban)
+ python3 - "${2:?指定 IP 或 all}" <<'PY'
+import socket,sys,ipaddress
+value=sys.argv[1]
+if value!='all':value=str(ipaddress.ip_address(value))
+with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:s.sendto(value.encode(),'/run/shlii-panel/unban')
+PY
+ exit;;
 status) systemctl show shlii-panel -p ActiveState -p ActiveEnterTimestamp; cat /run/shlii-exit/panel.env 2>/dev/null || :;exit;;
 esac
 ip=${SHLII_IP:-$(ip -4 route get 1.1.1.1 | awk '/src/{for(i=1;i<NF;i++)if($i=="src"){print $(i+1);exit}}')}

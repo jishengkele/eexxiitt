@@ -137,6 +137,18 @@ pub async fn start(a: &[String]) -> Result<()> {
         session: None,
         bans: HashMap::new(),
     };
+    let state=Arc::new(Mutex::new(g));
+    let admin=tokio::net::UnixDatagram::bind("/run/shlii-panel/unban")?;
+    let access=state.clone();
+    tokio::spawn(async move {
+        let mut b=[0u8;64];
+        while let Ok(len)=admin.recv(&mut b).await{
+            if let Ok(s)=std::str::from_utf8(&b[..len]){
+                let mut guard=access.lock().unwrap();
+                if s=="all"{ guard.bans.clear(); }else if let Ok(ip)=s.parse::<IpAddr>(){ guard.bans.remove(&ip); }
+            }
+        }
+    });
     let app=Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))}))
  .route("/app.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/dist/app.js"))}))
  .route("/api",post(api)).layer(DefaultBodyLimit::max(131072))
@@ -144,7 +156,7 @@ pub async fn start(a: &[String]) -> Result<()> {
  let h=r.headers_mut();h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
  h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
  h.insert("x-content-type-options","nosniff".parse().unwrap());r
- })).with_state(Arc::new(Mutex::new(g)));
+ })).with_state(state);
     let dir = "/run/shlii-panel";
     fs::write(
         format!("{dir}/new"),

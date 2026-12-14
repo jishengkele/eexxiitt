@@ -40,7 +40,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <main v-if="status"><header><strong>Shlii <i>Exit</i></strong><span :class="{warn:left<300}">授权剩余 {{ttl}}</span><button class="soft" @click="closePanel">关闭面板</button></header>
 <nav><button v-for="x in ['实例管理','落地出口']" :class="{soft:tab!==x}" @click="tab=x;msg=''">{{x}}</button></nav>
 <h1>{{tab}}</h1><p role="alert">{{msg}}</p>
-<section><b>{{status.instances.length}} 台实例</b><span>{{Object.keys(status.bindings).length}} 台已接管</span><span>{{status.exits.length}} 个出口</span><button class="soft" @click="submit('status')" :disabled="busy">同步列表</button></section>
+<section><b>{{status.instances.length}} 台实例</b><span>{{Object.keys(status.bindings).length}} 台已接管</span><span>{{status.exits.length}} 个出口</span><button class="soft" @click="submit('sync')" :disabled="busy">同步列表</button></section>
 <template v-if="tab==='实例管理'">
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select>

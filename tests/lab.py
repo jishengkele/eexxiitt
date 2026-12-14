@@ -121,6 +121,10 @@ http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
             assert result=='192.0.2.2',(kind,guest,result[:45])
         run('systemctl','stop','shlii-proxy@1')
         assert not ping(guests[0]),'failed open'
+        run('systemctl','start','shlii-proxy@1')
+        time.sleep(.5)
+        rpc('sync')
+        assert probe(guests[0])=='192.0.2.2','recovery'
         bind('direct');delete()
         print('PASS',kind,'four guest source checks + outage',flush=True)
 finally:

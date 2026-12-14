@@ -121,6 +121,21 @@ pub fn stop(n: u64, kind: &str) {
     ]);
     let _ = fs::remove_file(format!("{DATA}/{n}.json"));
 }
+pub fn repair(n:u64,e:&Value)->Result<()>{
+ let dev=format!("sle{n}");
+ let table=mark(n).to_string();
+ let p=format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter");
+ if !std::path::Path::new(&p).exists(){return Ok(())}
+ let routes=ip(&["route","show","table",&table])?;
+ ensure!(routes.contains("unreachable default"),"缺少阻断路由");
+ if routes.lines().any(|l|l.starts_with("default dev ")){return Ok(())}
+ fs::write(p,"2")?;
+ ip(&["route","add","default","dev",&dev,"metric","10","table",&table])?;
+ if let Some(rate)=e["mbps"].as_u64().filter(|r| *r>0){
+ run("tc",&["qdisc","replace","dev",&dev,"root","tbf","rate",&format!("{rate}mbit"),"burst",&format!("{}kb",64+rate*2),"latency","100ms"],"")?;
+ }
+ Ok(())
+}
 pub fn start(n: u64, e: &Value) -> Result<()> {
     let cfg = config(e, n)?;
     let dev = format!("sle{n}");

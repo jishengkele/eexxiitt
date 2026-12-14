@@ -58,7 +58,7 @@ fn rules(cfg: &Value) -> Result<String> {
                     pre += &format!("{key} return\n");
                     forward += &format!("{key} return\n")
                 }
-                "block" => forward += &format!("{key} counter drop\n"),
+                "block" => {pre += &format!("{key} return\n");forward += &format!("{key} counter drop\n")},
                 _ => {
                     let n = slot(&cfg["exits"][target]);
                     ensure!(n > 0, "出口不存在或已被删除");
@@ -104,6 +104,36 @@ impl Manager {
             .query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
         Ok(serde_json::from_str(&raw)?)
     }
+    pub fn reconcile(&mut self)->Result<()> {
+        let old=self.read()?;
+        let mut c=old.clone();
+        if !old["bindings"].as_object().unwrap().is_empty(){
+            let inventory=list()?;
+            for (id,b) in c["bindings"].as_object_mut().unwrap(){
+                if let Some(i)=inventory.as_array().unwrap().iter().find(|r|r["id"]==*id && r["status"]=="Running"){
+                    for key in ["ip","bridge","mac"]{
+                        if i[key].as_str().is_some_and(|s| !s.is_empty()){b[key]=i[key].clone();}
+                    }
+                }
+            }
+            if old!=c || run("nft",&["list","table","inet","shlii_exit"],"").is_err(){
+                apply(&c)?;
+                if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){
+                    apply(&old)?;return Err(err.into())
+                }
+            }
+        }
+        let exits=c["exits"].as_object().unwrap();
+        if exits.is_empty(){return Ok(())}
+        let routes=run("ip",&["-4","route","show","table","all"],"")?;
+        for e in exits.values(){
+            let n=slot(e);
+            if !routes.lines().any(|l|l.contains(&format!("default dev sle{n} table {} ",engine::mark(n)))){
+                if let Err(err)=engine::repair(n,e){eprintln!("出口 {n} 路由检查 {err}")}
+            }
+        }
+        Ok(())
+    }
     pub fn dispatch(&mut self, v: Value) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
@@ -120,6 +150,7 @@ impl Manager {
                 }
                 return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out}));
             }
+            "sync"=>{self.reconcile()?;return Ok(json!({"ok":true}))},
             "create" => {
                 ensure!(
                     valid(name) && !matches!(name, "block" | "direct") && !exits.contains_key(name),
