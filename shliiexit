@@ -2,7 +2,35 @@
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo '需要 root'; exit 1; }
 umask 077
-case ${1:-web} in
+dir=/usr/local/lib/shlii-exit
+if (($# == 0)); then
+ echo "Shlii Exit  $(cat "$dir/VERSION" 2>/dev/null || echo '未标记版本')"
+ echo '1. 开启临时 HTTPS 面板'
+ echo '2. 查看面板状态'
+ echo '3. 关闭面板'
+ echo '4. 解除 IP 封禁'
+ echo '5. 同步实例与路由'
+ echo '6. 环境诊断'
+ echo '7. 备份配置'
+ echo '8. 从 GitHub Releases 更新'
+ echo '0. 退出'
+ read -rp '请选择操作 ' choice
+ case $choice in
+  1) set -- web;;
+  2) set -- web status;;
+  3) set -- web stop;;
+  4) read -rp '输入 IP 或 all ' addr;set -- web unban "$addr";;
+  5) set -- sync;;
+  6) set -- doctor;;
+  7) set -- backup;;
+  8) set -- update;;
+  0) exit;;
+  *) echo '无效选项'; exit 1;;
+ esac
+fi
+case $1 in
+version) cat "$dir/VERSION"; exit;;
+update) exec bash "$dir/install.sh" "${2:-latest}";;
 status) echo '{"op":"status"}' | shlii-exit rpc; exit;;
 doctor) exec shlii-exit check;;
 backup)
@@ -19,7 +47,7 @@ PY
  exit;;
 sync) echo '{"op":"sync"}' | shlii-exit rpc; exit;;
 web) ;;
-*) echo "shlii web [端口] [--minutes 分钟] | web stop | web status | status | doctor";exit 1;;
+*) echo "shliiexit web [端口] [--minutes 分钟] | web stop | web status | status | doctor";exit 1;;
 esac
 shift || :
 exec 9>/run/shlii-panel.lock
