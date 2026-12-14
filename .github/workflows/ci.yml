@@ -13,8 +13,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci && npm run build
         working-directory: web
-      - run: cargo generate-lockfile
-        if: hashFiles('Cargo.lock') == ''
+      - run: test -s Cargo.lock
       - run: cargo fmt
       - uses: actions/upload-artifact@v4
         with:
@@ -24,7 +23,13 @@ jobs:
             src/
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Browser smoke
+        run: |
+          npm install --no-save --ignore-scripts playwright-core@1.51.1
+          sudo install -d -o "$USER" /run/shlii-panel /run/shlii-exit /var/lib/shlii-exit
+          CHROME="$(command -v google-chrome)" bash tests/browser.sh
       - run: |
+          bash -n shlii
           bash -n install.sh
           mkdir package
           cp target/release/shlii-exit install.sh shlii package/

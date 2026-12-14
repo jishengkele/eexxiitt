@@ -89,14 +89,24 @@ http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
       dict(type='socks',tag='socks',listen='192.0.2.2',listen_port=5932,users=[dict(username='lab',password=password)]),
       dict(type='vless',tag='tcp',listen='192.0.2.2',listen_port=5933,users=[dict(uuid=user)])],
       'outbounds':[{'type':'direct'}]}
+    crt=folder/'tls.pem'
+    sk=folder/'tls.key'
+    run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=lab.invalid','-addext','subjectAltName=DNS:lab.invalid','-keyout',str(sk),'-out',str(crt))
+    conf['inbounds'].append(dict(type='vless',tag='ws',listen='192.0.2.2',listen_port=5934,users=[dict(uuid=user)],transport=dict(type='ws',path='/test'),tls=dict(enabled=True,certificate_path=str(crt),key_path=str(sk))))
+    override=Path('/run/systemd/system/shlii-proxy@1.service.d/lab-ca.conf')
+    assert not override.exists()
+    override.parent.mkdir(exist_ok=True)
+    override.write_text('[Service]\nEnvironment=SSL_CERT_FILE='+str(crt)+'\n')
+    created.append(override)
+    cmd('systemctl daemon-reload')
     path=folder/'config.json'
     binary='/usr/local/lib/shlii-exit/sing-box'
     path.write_text(json.dumps(conf))
     run(*ns,binary,'check','-c',str(path))
     proc(binary,'run','-c',str(path))
-    for port,kind in enumerate(('ss','socks5','vless'),5931):
+    for port,kind in enumerate(('ss','socks5','vless','vless-ws'),5931):
         print('Testing',kind,flush=True)
-        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20))
+        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,sni='lab.invalid',path='/test'))
         bind('lab')
         for guest in guests:
             result=probe(guest)
@@ -112,5 +122,7 @@ finally:
     finally:
         for p in procs:p.terminate();p.wait(timeout=5)
         run('ip','netns','delete','sle-lab',check=False)
+        for f in created:f.unlink()
+        if created:cmd('systemctl daemon-reload')
         tmp.cleanup()
         print('cleaned lab',flush=True)

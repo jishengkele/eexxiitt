@@ -1,0 +1,23 @@
+import {chromium} from 'playwright-core'
+import {readFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+const browser=await chromium.launch({executablePath:process.env.CHROME,headless:true})
+try{
+ const page=await browser.newPage({ignoreHTTPSErrors:true})
+ const errors=[]
+ page.on('pageerror',err=>errors.push(err.name))
+ const token=readFileSync('/run/shlii-panel/ready','utf8').trim().split(' ').at(-1)
+ await page.goto('https://127.0.0.1:39863')
+ await page.getByPlaceholder('临时 Token').fill(token)
+ await page.getByText('验证并进入').click()
+ await page.getByText('2 台实例').waitFor()
+ await page.getByText('fixture-01').waitFor()
+ await page.reload()
+ await page.getByText('2 台实例').waitFor()
+ await page.getByRole('button',{name:'落地出口'}).click()
+ await page.getByText('＋ 添加落地').click()
+ await page.locator('select').selectOption('wg')
+ assert.equal(await page.getByText('对端公钥').count(),1)
+ assert.deepEqual(errors,[])
+ console.log('Chromium HTTPS login, reload, inventory, exit form passed')
+}finally{await browser.close()}
