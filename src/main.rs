@@ -83,18 +83,26 @@ fn serve() -> Result<()> {
     }
     let l = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
-    let mut last=std::time::Instant::now();
+    let mut last = std::time::Instant::now();
     loop {
         use std::os::fd::AsRawFd;
-        let mut poll=libc::pollfd{fd:l.as_raw_fd(),events:libc::POLLIN,revents:0};
+        let mut poll = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // Poll a single borrowed listener. No descriptor ownership is transferred.
-        let ready=unsafe{libc::poll(&mut poll,1,30000)};
-        if last.elapsed()>=Duration::from_secs(60){
-            if let Err(e)=manager.reconcile(){eprintln!("同步异常 {e}")}
-            last=std::time::Instant::now()
+        let ready = unsafe { libc::poll(&mut poll, 1, 30000) };
+        if last.elapsed() >= Duration::from_secs(60) {
+            if let Err(e) = manager.reconcile() {
+                eprintln!("同步异常 {e}")
+            }
+            last = std::time::Instant::now()
         }
-        if ready<=0{continue}
-        let stream=l.accept().map(|(s,_)|s);
+        if ready <= 0 {
+            continue;
+        }
+        let stream = l.accept().map(|(s, _)| s);
         let Ok(mut s) = stream else { continue };
         let res = (|| -> Result<Value> {
             s.set_read_timeout(Some(Duration::from_secs(4)))?;

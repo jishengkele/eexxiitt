@@ -51,6 +51,21 @@ class H(http.server.BaseHTTPRequestHandler):
   self.send_response(200);self.end_headers();self.wfile.write(self.client_address[0].encode())
 http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
     inside('ip route add default via 192.0.2.1')
+    proc('python3','-c',"""import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.bind(('192.0.2.2',8071))
+while True:
+ data,peer=s.recvfrom(1024)
+ s.sendto(peer[0].encode(),peer)""")
+    def udp_probe():
+        if os.environ.get('LAB_UDP'):
+            value=run('incus','exec',guests[2],'--','python3','-c',"""import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.settimeout(6)
+s.sendto(b'lab',('192.0.2.2',8071))
+print(s.recv(64).decode())""")
+            assert value=='192.0.2.2',value
+            print('PASS UDP source check',flush=True)
     def verify_dnat():
         if os.getenv('LAB_NAT_PORTS'):
             for port in os.environ['LAB_NAT_PORTS'].split(','):
@@ -119,6 +134,24 @@ http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
         for guest in guests:
             result=probe(guest)
             assert result=='192.0.2.2',(kind,guest,result[:45])
+        udp_probe()
+        if kind=='ss':
+            second=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password)
+            rpc('create',name='other',exit=second)
+            bind('other',[ids[3]])
+            try:rpc('replace',name='lab',exit={'kind':'ss','port':0,'server':'invalid'})
+            except RuntimeError:pass
+            else:raise AssertionError('invalid replace')
+            assert all(probe(g)=='192.0.2.2' for g in guests)
+            rpc('replace',name='lab',exit=second)
+            assert all(probe(g)=='192.0.2.2' for g in guests)
+            rpc('policy',ids=ids,rules=[dict(cidr='192.0.2.2/32',target='block')])
+            assert probe(guests[0])==''
+            bind('lab')
+            rpc('delete',name='other')
+            rpc('replace',name='lab',exit=dict(kind='ss',server='192.0.2.2',port=port,method='aes-256-gcm',password=password,mbps=20))
+            print('PASS simultaneous exits, rejected invalid replacement, live replacement, batch policy')
+
         run('systemctl','stop','shlii-proxy@1')
         assert not ping(guests[0]),'failed open'
         run('systemctl','start','shlii-proxy@1')
@@ -130,7 +163,7 @@ http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
 finally:
     try:
         bind('direct')
-        if rpc('status')['exits']:delete()
+        for e in rpc('status')['exits']:rpc('delete',name=e['name'])
     finally:
         for p in procs:p.terminate();p.wait(timeout=5)
         run('ip','netns','delete','sle-lab',check=False)

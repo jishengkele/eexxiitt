@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {ref,computed} from 'vue'
 const status=ref<any>(), token=ref(''), msg=ref(''), query=ref(''), busy=ref(false), left=ref(0), tab=ref('实例管理')
+const replacing=ref(false)
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 const protocols:any={ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
@@ -23,13 +24,22 @@ async function submit(op:string,data:any={}){
  try{
  if(op!=='status')await api(op,data)
  if(op==='bind'){selected.value=[];rules.value=[];target.value='direct'}
- if(op==='create'){form.value=null;name.value=''}
+ if(op==='create'||op==='replace'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
  if(!['status','login'].includes(op))msg.value='配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
 function bind(){
  if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 IPv4 分流规则？受管实例的主动 IPv6 转发将被阻断。'))submit('bind',{ids:selected.value,target:target.value,rules:rules.value})
+}
+function replaceExit(e:any){
+ name.value=e.name
+ replacing.value=true
+ form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0}
+}
+function save(){
+ if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
+ submit(replacing.value?'replace':'create',{name:name.value,exit:form.value})
 }
 function remove(n:string){if(confirm('删除出口 '+n+'？'))submit('delete',{name:n})}
 async function closePanel(){if(!confirm('关闭本次面板并注销？'))return;try{await api('close')}catch{}clear();msg.value='已发送关闭请求，请关闭页面'}
@@ -47,14 +57,14 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
 <details><summary>IPv4 分流 · 按顺序优先匹配（{{rules.length}}）</summary>
 <section v-for="(r,i) in rules"><input v-model="r.cidr" placeholder="192.0.2.0/24"><select v-model="r.target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button class="soft" @click="rules.splice(i,1)">移除</button></section>
-<button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><p>直连且不含规则会解除接管。批量应用会覆盖所选实例原有规则。</p></details>
+<button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连且不含规则会解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
 <tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <button v-if="!form" @click="form={kind:'ss',method:'aes-256-gcm',path:'/',mbps:0}">＋ 添加落地</button>
-<form v-else @submit.prevent="submit('create',{name,exit:form})" autocomplete="off">
-<label>名称<input v-model.trim="name" pattern="[a-zA-Z0-9_.\-]{1,48}" required></label>
+<form v-else @submit.prevent="save" autocomplete="off">
+<label>名称<input v-model.trim="name" :disabled="replacing" pattern="[a-zA-Z0-9_.\-]{1,48}" required></label>
 <label>协议<select v-model="form.kind" @change="form={kind:form.kind,method:'aes-256-gcm',path:'/',mbps:0}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
 <label>服务器<input v-model.trim="form.server" required></label><label>端口<input type="number" min="1" max="65535" v-model.number="form.port" required></label>
 <label v-if="form.kind==='ss'">加密算法<input v-model="form.method" required></label>
@@ -64,10 +74,10 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label></template>
 <template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
 <label>共享发送上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.mbps"></label>
-<section><button :disabled="busy">保存并启动</button><button type="button" class="soft" @click="form=null">取消</button></section>
+<section><button :disabled="busy">{{replacing?'替换并切换':'保存并启动'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
 <article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送上限</th><th>设备状态</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}</td><td>{{e.device}}</td><td>{{e.mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td><button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}</td><td>{{e.device}}</td><td>{{e.mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td><button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>设备已创建仅表示本机网卡存在。实际出网需单独验证。</p>
 </template></main>
 </template>

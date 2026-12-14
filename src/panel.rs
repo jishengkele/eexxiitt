@@ -77,7 +77,11 @@ async fn api(
     let left = {
         let mut g = state.lock().unwrap();
         if now >= g.until
-            || uri.authority().map(|s| s.as_str()).or_else(||h.get("host").and_then(|s| s.to_str().ok())) != Some(g.host.as_str())
+            || uri
+                .authority()
+                .map(|s| s.as_str())
+                .or_else(|| h.get("host").and_then(|s| s.to_str().ok()))
+                != Some(g.host.as_str())
             || h.get("origin").and_then(|s| s.to_str().ok())
                 != Some(format!("https://{}", g.host).as_str())
             || !h.contains_key("x-shlii")
@@ -137,15 +141,19 @@ pub async fn start(a: &[String]) -> Result<()> {
         session: None,
         bans: HashMap::new(),
     };
-    let state=Arc::new(Mutex::new(g));
-    let admin=tokio::net::UnixDatagram::bind("/run/shlii-panel/unban")?;
-    let access=state.clone();
+    let state = Arc::new(Mutex::new(g));
+    let admin = tokio::net::UnixDatagram::bind("/run/shlii-panel/unban")?;
+    let access = state.clone();
     tokio::spawn(async move {
-        let mut b=[0u8;64];
-        while let Ok(len)=admin.recv(&mut b).await{
-            if let Ok(s)=std::str::from_utf8(&b[..len]){
-                let mut guard=access.lock().unwrap();
-                if s=="all"{ guard.bans.clear(); }else if let Ok(ip)=s.parse::<IpAddr>(){ guard.bans.remove(&ip); }
+        let mut b = [0u8; 64];
+        while let Ok(len) = admin.recv(&mut b).await {
+            if let Ok(s) = std::str::from_utf8(&b[..len]) {
+                let mut guard = access.lock().unwrap();
+                if s == "all" {
+                    guard.bans.clear();
+                } else if let Ok(ip) = s.parse::<IpAddr>() {
+                    guard.bans.remove(&ip);
+                }
             }
         }
     });
