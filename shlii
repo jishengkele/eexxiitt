@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euo pipefail
+[[ $EUID == 0 ]] || { echo '需要 root'; exit 1; }
+umask 077
+case ${1:-web} in
+status) echo '{"op":"status"}' | shlii-exit rpc; exit;;
+doctor) exec shlii-exit check;;
+web) ;;
+*) echo "shlii web [端口] [--minutes 分钟] | web stop | web status | status | doctor";exit 1;;
+esac
+shift || :
+exec 9>/run/shlii-panel.lock
+flock -n 9
+case ${1:-} in
+stop) systemctl stop shlii-panel;exit;;
+status) systemctl show shlii-panel -p ActiveState -p ActiveEnterTimestamp; cat /run/shlii-exit/panel.env 2>/dev/null || :;exit;;
+esac
+ip=${SHLII_IP:-$(ip -4 route get 1.1.1.1 | awk '/src/{for(i=1;i<NF;i++)if($i=="src"){print $(i+1);exit}}')}
+port=${1:-}
+if [[ -z $port ]];then read -rp '管理端口 [回车自动] ' port;else shift;fi
+if [[ ${1:-} == --minutes ]]; then mins=$2; else
+ read -rp '有效期 10–60 分钟 [30] ' mins;mins=${mins:-30}
+fi
+[[ $mins =~ ^([1-5][0-9]|60)$ ]] || { echo '有效期应为 10–60 分钟';exit 1; }
+port=$(python3 - "$ip" "$port" <<'PY'
+import ipaddress,sys,socket,subprocess,re,secrets
+addr=str(ipaddress.IPv4Address(sys.argv[1]))
+rules=subprocess.check_output(['nft','list','ruleset'],text=True)
+ports=[]
+for line in rules.splitlines():
+ if 'dnat' in line or 'redirect' in line:
+  for a,b in re.findall(r'\b(\d+)(?:-(\d+))?\b',line.split('dnat')[0]):
+   ports.append((int(a),int(b or a)))
+for _ in range(100):
+ p=int(sys.argv[2]) if sys.argv[2] else 1024+secrets.randbelow(64512)
+ if not 1024<=p<=65535 or any(a<=p<=b for a,b in ports):continue
+ try:
+  with socket.socket() as s:s.bind((addr,p))
+ except OSError:continue
+ print(p);break
+else:sys.exit('端口已占用、越界或与 NAT 冲突')
+PY
+)
+systemctl stop shlii-panel
+printf 'IP=%s\nPORT=%s\nMINUTES=%s\n' "$ip" "$port" "$mins" >/run/shlii-exit/panel.env
+systemctl start shlii-panel
+for i in {1..50};do
+ if [[ -s /run/shlii-panel/ready ]];then
+  echo "有效期 $mins 分钟，请核对证书指纹，凭据仅显示一次"
+  cat /run/shlii-panel/ready
+  rm -f /run/shlii-panel/ready
+  exit
+ fi
+ sleep .1
+done
+systemctl stop shlii-panel
+echo '启动失败';exit 1

@@ -1,75 +1,119 @@
-use anyhow::{bail,ensure,Result};
-use serde_json::{json,Value};
-use std::{fs,io::{BufRead,BufReader,Write,Read},os::unix::net::{UnixListener,UnixStream},process::{Command,Stdio},time::Duration};
-mod panel;
+use anyhow::{bail, ensure, Result};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    process::{Command, Stdio},
+    time::Duration,
+};
 mod network;
-const SOCKET:&str="/run/shlii-exit/control";
-const DATA:&str="/var/lib/shlii-exit";
-fn run(bin:&str,args:&[&str],input:&str)->Result<String>{
- let mut c=Command::new("timeout").arg("25").arg(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
- c.stdin.take().unwrap().write_all(input.as_bytes())?;
- let r=c.wait_with_output()?;
- ensure!(r.status.success(),"{bin} 执行失败 ({})",r.status);
- Ok(String::from_utf8(r.stdout)?)
+mod panel;
+const SOCKET: &str = "/run/shlii-exit/control";
+const DATA: &str = "/var/lib/shlii-exit";
+fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
+    let mut c = Command::new("timeout")
+        .arg("25")
+        .arg(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    c.stdin.take().unwrap().write_all(input.as_bytes())?;
+    let r = c.wait_with_output()?;
+    ensure!(r.status.success(), "{bin} 执行失败 ({})", r.status);
+    Ok(String::from_utf8(r.stdout)?)
 }
-fn list()->Result<Value>{
- let raw=run("incus",&["list","--format=json","--all-projects"],"")?;
- let rows:Vec<Value>=serde_json::from_str(&raw)?;
- let mut all=vec![];
- for i in rows{
- let cfg=&i["config"];let id=cfg["volatile.uuid"].as_str().unwrap_or("");
- let mut row=json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
- let devices=i["expanded_devices"].as_object().context("实例缺少设备")?;
- let nics:Vec<_>=devices.iter().filter(|(_,d)|d["type"]=="nic").collect();
- if nics.len()==1{
- let (key,d)=nics[0]; let bridge=d["parent"].as_str().or(d["network"].as_str()).unwrap_or("");
- let mac=d["hwaddr"].as_str().or(cfg[format!("volatile.{key}.hwaddr")].as_str()).unwrap_or("").to_lowercase();
- let mut ip=d["ipv4.address"].as_str().unwrap_or("").to_owned();
- if ip.is_empty(){
- if let Some(n)=i["state"]["network"].as_object(){
- for dev in n.values().filter(|dev|dev["hwaddr"]==mac){
- if let Some(a)=dev["addresses"].as_array(){
- for addr in a.iter().filter(|a|a["family"]=="inet" && a["scope"]=="global"){ip=addr["address"].as_str().unwrap_or("").to_string()}
- } } } }
- row["ip"]=json!(ip);row["mac"]=json!(mac);row["bridge"]=json!(bridge);
- }
- all.push(row)
- }
- Ok(Value::Array(all))
+fn list() -> Result<Value> {
+    let raw = run("incus", &["list", "--format=json", "--all-projects"], "")?;
+    let rows: Vec<Value> = serde_json::from_str(&raw)?;
+    let mut all = vec![];
+    for i in rows {
+        let cfg = &i["config"];
+        let id = cfg["volatile.uuid"].as_str().unwrap_or("");
+        let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
+        let devices = i["expanded_devices"].as_object().context("实例缺少设备")?;
+        let nics: Vec<_> = devices.iter().filter(|(_, d)| d["type"] == "nic").collect();
+        if nics.len() == 1 {
+            let (key, d) = nics[0];
+            let bridge = d["parent"].as_str().or(d["network"].as_str()).unwrap_or("");
+            let mac = d["hwaddr"]
+                .as_str()
+                .or(cfg[format!("volatile.{key}.hwaddr")].as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let mut ip = d["ipv4.address"].as_str().unwrap_or("").to_owned();
+            if ip.is_empty() {
+                if let Some(n) = i["state"]["network"].as_object() {
+                    for dev in n.values().filter(|dev| dev["hwaddr"] == mac) {
+                        if let Some(a) = dev["addresses"].as_array() {
+                            for addr in a
+                                .iter()
+                                .filter(|a| a["family"] == "inet" && a["scope"] == "global")
+                            {
+                                ip = addr["address"].as_str().unwrap_or("").to_string()
+                            }
+                        }
+                    }
+                }
+            }
+            row["ip"] = json!(ip);
+            row["mac"] = json!(mac);
+            row["bridge"] = json!(bridge);
+        }
+        all.push(row)
+    }
+    Ok(Value::Array(all))
 }
 use anyhow::Context;
-fn rpc(v:&Value)->Result<Value>{
- let mut s=UnixStream::connect(SOCKET)?;
- s.set_read_timeout(Some(Duration::from_secs(90)))?;
- writeln!(s,"{v}")?;
- let mut response=String::new();BufReader::new(s).read_line(&mut response)?;
- Ok(serde_json::from_str(&response)?)
+fn rpc(v: &Value) -> Result<Value> {
+    let mut s = UnixStream::connect(SOCKET)?;
+    s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    writeln!(s, "{v}")?;
+    let mut response = String::new();
+    BufReader::new(s).read_line(&mut response)?;
+    Ok(serde_json::from_str(&response)?)
 }
-fn serve()->Result<()>{
- let mut manager=network::Manager::open()?;
- if fs::symlink_metadata(SOCKET).is_ok(){fs::remove_file(SOCKET)?;}
- let l=UnixListener::bind(SOCKET)?;
- fs::set_permissions(SOCKET,std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
- for stream in l.incoming(){
- let Ok(mut s)=stream else{continue};
- let res=(||->Result<Value>{
- s.set_read_timeout(Some(Duration::from_secs(4)))?;
- let mut line=String::new();BufReader::new(&s).take(262144).read_line(&mut line)?;
- let v:Value=serde_json::from_str(&line)?;
- manager.dispatch(v)
- })().unwrap_or_else(|e|json!({"error":e.to_string()}));
- let _=s.set_write_timeout(Some(Duration::from_secs(3)));let _=writeln!(s,"{res}");
- }
- Ok(())
+fn serve() -> Result<()> {
+    let mut manager = network::Manager::open()?;
+    if fs::symlink_metadata(SOCKET).is_ok() {
+        fs::remove_file(SOCKET)?;
+    }
+    let l = UnixListener::bind(SOCKET)?;
+    fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
+    for stream in l.incoming() {
+        let Ok(mut s) = stream else { continue };
+        let res = (|| -> Result<Value> {
+            s.set_read_timeout(Some(Duration::from_secs(4)))?;
+            let mut line = String::new();
+            BufReader::new(&s).take(262144).read_line(&mut line)?;
+            let v: Value = serde_json::from_str(&line)?;
+            manager.dispatch(v)
+        })()
+        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = writeln!(s, "{res}");
+    }
+    Ok(())
 }
-fn main()->Result<()>{
- let a:Vec<_>=std::env::args().collect();
- match a.get(1).map(String::as_str){
- Some("daemon")=>serve(),
- Some("panel")=>panel::start(&a[2..]),
- Some("inventory")=>{println!("{}",list()?);Ok(())},
- Some("rpc")=>{let v:Value=serde_json::from_reader(std::io::stdin())?;let x=rpc(&v)?;println!("{x}");ensure!(x["error"].is_null(),"操作失败");Ok(())},
- Some("check")=>network::check(),
- _=>bail!("请使用 shlii 管理命令")
- }
+fn main() -> Result<()> {
+    let a: Vec<_> = std::env::args().collect();
+    match a.get(1).map(String::as_str) {
+        Some("daemon") => serve(),
+        Some("panel") => panel::start(&a[2..]),
+        Some("inventory") => {
+            println!("{}", list()?);
+            Ok(())
+        }
+        Some("rpc") => {
+            let v: Value = serde_json::from_reader(std::io::stdin())?;
+            let x = rpc(&v)?;
+            println!("{x}");
+            ensure!(x["error"].is_null(), "操作失败");
+            Ok(())
+        }
+        Some("check") => network::check(),
+        _ => bail!("请使用 shlii 管理命令"),
+    }
 }
