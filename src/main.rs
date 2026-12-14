@@ -7,6 +7,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+mod engine;
 mod network;
 mod panel;
 const SOCKET: &str = "/run/shlii-exit/control";
@@ -117,3 +118,4 @@ fn main() -> Result<()> {
         _ => bail!("请使用 shlii 管理命令"),
     }
 }
+

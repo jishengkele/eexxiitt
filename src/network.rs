@@ -1,32 +1,112 @@
 use super::*;
+use crate::engine::{self,field};
 use rusqlite::Connection;
-use std::collections::BTreeMap;
-type Map = BTreeMap<String, Value>;
-pub struct Manager {
-    db: Connection,
+use std::{collections::BTreeSet,net::Ipv4Addr};
+pub struct Manager{db:Connection}
+pub fn check()->Result<()>{println!("Incus: {}",list()?.as_array().unwrap().len());println!("{}",run("nft",&["list","tables"],"")?);Ok(())}
+fn slot(v:&Value)->u64{v["slot"].as_u64().unwrap_or_default()}
+fn valid(s:&str)->bool{!s.is_empty()&&s.len()<=48&&s.bytes().all(|c|c.is_ascii_alphanumeric()||b"_.-".contains(&c))}
+fn rules(cfg:&Value)->Result<String>{
+ let mut pre=String::new();let mut forward=String::new();let mut nat=BTreeSet::new();
+ let mut used=BTreeSet::new();
+ for b in cfg["bindings"].as_object().unwrap().values(){
+ let ip:Ipv4Addr=field(b,"ip")?.parse()?;let bridge=field(b,"bridge")?;let mac=field(b,"mac")?;
+ ensure!(used.insert((bridge,ip))&&valid(bridge)&&mac.len()==17&&mac.split(':').count()==6&&mac.split(':').all(|s|s.len()==2&&u8::from_str_radix(s,16).is_ok()),"网卡冲突或格式错误");
+ let src=format!("iifname \"{bridge}\" ether saddr {mac}");
+ let base=format!("{src} ip saddr {ip}");
+ forward+=&format!("{src} meta nfproto ipv6 counter drop\n{src} ip saddr != {ip} counter drop\n");
+ let mut paths=vec![];
+ if let Some(a)=b["rules"].as_array(){
+ ensure!(a.len()<=128,"分流规则过多");
+ for r in a{let cidr:ipnet::Ipv4Net=field(r,"cidr")?.parse()?; paths.push((format!(" ip daddr {cidr}"),field(r,"target")?));}
+ }
+ paths.push((String::new(),field(b,"target")?));
+ for (cond,target) in paths{
+ let key=format!("{base}{cond}");
+ match target{
+ "direct"=>{pre+=&format!("{key} return\n");forward+=&format!("{key} return\n")},
+ "block"=>forward+=&format!("{key} counter drop\n"),
+ _=>{
+ let n=slot(&cfg["exits"][target]);ensure!(n>0,"出口不存在或已被删除");
+ let m=engine::mark(n);
+ pre+=&format!("{key} meta mark set {m} counter return\n");
+ forward+=&format!("{key} oifname != \"sle{n}\" counter drop\n{key} return\n");
+ nat.insert(format!("oifname \"sle{n}\" meta mark {m} masquerade\n"));
+ }
+ }
+ }
+ }
+ let mut text="add table inet shlii_exit\nflush table inet shlii_exit\n".to_string();
+ text+=&format!("table inet shlii_exit {{\nchain classify {{\ntype filter hook prerouting priority -140; policy accept;\nct direction reply return\nct status dnat return\n{pre}}}\nchain protect {{\ntype filter hook forward priority -140; policy accept;\nct direction reply return\nct status dnat return\n{forward}}}\nchain translate {{\ntype nat hook postrouting priority 98; policy accept;\n{}}}\n}}\n",nat.into_iter().collect::<String>());
+ Ok(text)
 }
-pub fn check() -> Result<()> {
-    println!("Incus: {}", list()?.as_array().unwrap().len());
-    println!("{}", run("nft", &["list", "tables"], "")?);
-    Ok(())
+fn apply(c:&Value)->Result<()>{let r=rules(c)?;run("nft",&["-f","-"],&r)?;Ok(())}
+impl Manager{
+ pub fn open()->Result<Self>{
+ let db=Connection::open(format!("{DATA}/state.db"))?;
+ db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
+ let m=Self{db};let c=m.read()?;
+ if !c["bindings"].as_object().unwrap().is_empty(){apply(&c)?;}
+ for e in c["exits"].as_object().unwrap().values(){
+ let n=slot(e);if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists(){
+ if let Err(err)=engine::start(n,e){eprintln!("出口 {n} 未恢复 {err}")}
+ }
+ }
+ Ok(m)
+ }
+ fn read(&self)->Result<Value>{
+ let raw:String=self.db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get(0))?;
+ Ok(serde_json::from_str(&raw)?)
+ }
+ pub fn dispatch(&mut self,v:Value)->Result<Value>{
+ let old=self.read()?;let mut c=old.clone();
+ let name=v["name"].as_str().unwrap_or("");
+ let op=v["op"].as_str().unwrap_or("");
+ let exits=old["exits"].as_object().unwrap();
+ let mut remove=None;
+ match op{
+ "status"=>{
+ let mut out=vec![];
+ for (name,e) in exits{let n=slot(e);out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));}
+ return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out}))
+ },
+ "create"=>{
+ ensure!(valid(name)&&!matches!(name,"block"|"direct")&&!exits.contains_key(name),"出口名称无效或重复");
+ let n=(1..=512).find(|n|!exits.values().any(|e|slot(e)==*n)).context("出口数量超限")?;
+ let mut e=v["exit"].clone();ensure!(e.is_object(),"出口参数错误");e["slot"]=json!(n);
+ engine::start(n,&e)?;c["exits"][name]=e;
+ },
+ "delete"=>{
+ let e=exits.get(name).context("未知出口")?;
+ c["exits"].as_object_mut().unwrap().remove(name);rules(&c)?;
+ remove=Some((slot(e),field(e,"kind")?));
+ },
+ "bind"=>{
+ let rows=list()?;let ids=v["ids"].as_array().context("请选择实例")?;
+ let target=field(&v,"target")?;
+ for id in ids{
+ let key=id.as_str().filter(|s|!s.is_empty()).context("缺少 UUID")?;
+ if target=="direct" && v["rules"].as_array().is_none_or(Vec::is_empty){c["bindings"].as_object_mut().unwrap().remove(key);continue}
+ let row=rows.as_array().unwrap().iter().find(|r|r["id"]==*id).context("实例不存在")?;
+ ensure!(row["status"]=="Running","实例不在运行中");
+ let mut b=row.clone();b["target"]=json!(target);b["rules"]=v["rules"].clone();c["bindings"][key]=b;
+ }
+ apply(&c)?
+ },
+ _=>bail!("不支持的操作")
+ }
+ if let Err(e)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){
+ if op=="bind"{apply(&old)?}
+ if op=="create"{let e=&c["exits"][name];engine::stop(slot(e),field(e,"kind")?)}
+ return Err(e.into())
+ }
+ if let Some((n,k))=remove{engine::stop(n,k)}
+ Ok(json!({"ok":true}))
+ }
 }
-impl Manager {
-    pub fn open() -> Result<Self> {
-        let db = Connection::open(format!("{DATA}/state.db"))?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
-        Ok(Self { db })
-    }
-    pub fn dispatch(&mut self, v: Value) -> Result<Value> {
-        let raw: String = self
-            .db
-            .query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
-        let cfg: Value = serde_json::from_str(&raw)?;
-        let exits: Map = serde_json::from_value(cfg["exits"].clone())?;
-        match v["op"].as_str().unwrap_or("") {
-            "status" => Ok(
-                json!({"instances":list()?,"bindings":cfg["bindings"],"exits":exits.keys().collect::<Vec<_>>()}),
-            ),
-            _ => bail!("不支持的操作"),
-        }
-    }
+#[test] fn test_policy(){
+ let mut c=json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"test"}},"exits":{}});
+ assert!(rules(&c).is_err());c["exits"]["test"]=json!({"slot":1});
+ let r=rules(&c).unwrap();assert!(r.contains("oifname != \"sle1\""));assert!(r.contains("ct direction reply return"));assert!(!r.contains("flush ruleset"));
+ c["bindings"]["x"]["bridge"]=json!("x;drop");assert!(rules(&c).is_err())
 }
