@@ -1,0 +1,36 @@
+name: Linux
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: cargo generate-lockfile
+        if: hashFiles('Cargo.lock') == ''
+      - run: cargo fmt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formatted
+          path: |
+            Cargo.lock
+            src/
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: |
+          bash -n install.sh
+          mkdir package
+          cp target/release/shlii-exit install.sh shlii package/
+          cd package
+          sha256sum shlii-exit install.sh shlii > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shlii-linux-amd64
+          path: package/
