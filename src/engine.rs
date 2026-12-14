@@ -1,79 +1,215 @@
 use super::*;
-use base64::{Engine,engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::net::ToSocketAddrs;
-const SB:&str="/usr/local/lib/shlii-exit/sing-box";
-pub fn field<'a>(v:&'a Value,k:&str)->Result<&'a str>{
- let s=v[k].as_str().unwrap_or("");
- ensure!(!s.is_empty()&&s.len()<=512&&!s.chars().any(char::is_control),"字段无效 {k}");Ok(s)
+const SB: &str = "/usr/local/lib/shlii-exit/sing-box";
+pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    let s = v[k].as_str().unwrap_or("");
+    ensure!(
+        !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control),
+        "字段无效 {k}"
+    );
+    Ok(s)
 }
-fn hostname(s:&str)->bool{ s.parse::<std::net::IpAddr>().is_ok()||s.split('.').all(|p|!p.is_empty()&&p.len()<=63&&p.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')) }
-pub fn config(e:&Value,n:u64)->Result<Value>{
- let server=field(e,"server")?;ensure!(hostname(server),"服务器格式错误");
- let port=e["port"].as_u64().unwrap_or(0);ensure!((1..=65535).contains(&port),"端口越界");
- let kind=field(e,"kind")?;
- let mut o=json!({"server":server,"server_port":port,"tag":"exit"});
- match kind{
- "wg"=>{
- for k in ["private","public"]{ensure!(STANDARD.decode(field(e,k)?)?.len()==32,"WireGuard 密钥错误")}
- let _:ipnet::Ipv4Net=field(e,"address")?.parse()?;
- if let Some(psk)=e["psk"].as_str().filter(|p|!p.is_empty()){ensure!(STANDARD.decode(psk)?.len()==32,"PSK 错误")}
- return Ok(Value::Null)
- },
- "ss"=>{o["type"]=json!("shadowsocks");o["method"]=json!(field(e,"method")?);o["password"]=json!(field(e,"password")?)},
- "socks5"=>{o["type"]=json!("socks");o["version"]=json!("5");if e["username"].as_str().is_some_and(|s|!s.is_empty()){o["username"]=json!(field(e,"username")?);o["password"]=json!(field(e,"password")?)}},
- "vless"|"vless-ws"=>{o["type"]=json!("vless");o["uuid"]=json!(field(e,"uuid")?);
- if kind=="vless-ws"{let sni=field(e,"sni")?;ensure!(hostname(sni),"TLS 名称错误");o["tls"]=json!({"enabled":true,"server_name":sni});o["transport"]=json!({"type":"ws","path":field(e,"path")?,"headers":{"Host":e["host"].as_str().filter(|h|!h.is_empty()).unwrap_or(sni)}});}},
- _=>bail!("不支持此协议")
- }
- let dev=format!("sle{n}");
- let addr=format!("198.19.{}.{} /30",n/64,n%64*4+1).replace(' ',"");
- Ok(json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":[addr],"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":true,"default_domain_resolver":"local","final":"exit"}}))
+fn hostname(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+        || s.split('.').all(|p| {
+            !p.is_empty()
+                && p.len() <= 63
+                && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
-fn ip(a:&[&str])->Result<String>{run("ip",a,"")}
-pub fn mark(n:u64)->u64{42000+n}
-fn wg(e:&Value,dev:&str)->Result<()>{
- let dest=(field(e,"server")?,e["port"].as_u64().unwrap() as u16).to_socket_addrs()?.next().context("无法解析 WG 服务器")?;
- let extra=e["psk"].as_str().filter(|p|!p.is_empty()).map(|p|format!("PresharedKey = {p}\n")).unwrap_or_default();
- let conf=format!("[Interface]\nPrivateKey = {}\n[Peer]\nPublicKey = {}\n{extra}Endpoint = {dest}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n",field(e,"private")?,field(e,"public")?);
- ip(&["link","add",dev,"type","wireguard"])?;
- run("wg",&["setconf",dev,"/dev/stdin"],&conf)?;
- ip(&["address","add",field(e,"address")?,"dev",dev,"noprefixroute"])?;
- ip(&["link","set",dev,"mtu","1380","up"])?;Ok(())
+pub fn config(e: &Value, n: u64) -> Result<Value> {
+    let server = field(e, "server")?;
+    ensure!(hostname(server), "服务器格式错误");
+    let port = e["port"].as_u64().unwrap_or(0);
+    ensure!((1..=65535).contains(&port), "端口越界");
+    let kind = field(e, "kind")?;
+    let mut o = json!({"server":server,"server_port":port,"tag":"exit"});
+    match kind {
+        "wg" => {
+            for k in ["private", "public"] {
+                ensure!(
+                    STANDARD.decode(field(e, k)?)?.len() == 32,
+                    "WireGuard 密钥错误"
+                )
+            }
+            let _: ipnet::Ipv4Net = field(e, "address")?.parse()?;
+            if let Some(psk) = e["psk"].as_str().filter(|p| !p.is_empty()) {
+                ensure!(STANDARD.decode(psk)?.len() == 32, "PSK 错误")
+            }
+            return Ok(Value::Null);
+        }
+        "ss" => {
+            o["type"] = json!("shadowsocks");
+            o["method"] = json!(field(e, "method")?);
+            o["password"] = json!(field(e, "password")?)
+        }
+        "socks5" => {
+            o["type"] = json!("socks");
+            o["version"] = json!("5");
+            if e["username"].as_str().is_some_and(|s| !s.is_empty()) {
+                o["username"] = json!(field(e, "username")?);
+                o["password"] = json!(field(e, "password")?)
+            }
+        }
+        "vless" | "vless-ws" => {
+            o["type"] = json!("vless");
+            o["uuid"] = json!(field(e, "uuid")?);
+            if kind == "vless-ws" {
+                let sni = field(e, "sni")?;
+                ensure!(hostname(sni), "TLS 名称错误");
+                o["tls"] = json!({"enabled":true,"server_name":sni});
+                o["transport"] = json!({"type":"ws","path":field(e,"path")?,"headers":{"Host":e["host"].as_str().filter(|h|!h.is_empty()).unwrap_or(sni)}});
+            }
+        }
+        _ => bail!("不支持此协议"),
+    }
+    let dev = format!("sle{n}");
+    let addr = format!("198.19.{}.{} /30", n / 64, n % 64 * 4 + 1).replace(' ', "");
+    Ok(
+        json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":[addr],"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":true,"default_domain_resolver":"local","final":"exit"}}),
+    )
 }
-pub fn stop(n:u64,kind:&str){
- let dev=format!("sle{n}");let t=mark(n).to_string();
- let _=ip(&["rule","del","pref",&t,"fwmark",&t,"lookup",&t]);
- if kind=="wg"{let _=ip(&["link","del",&dev]);}else{let _=run("systemctl",&["stop",&format!("shlii-proxy@{n}")],"");}
- let _=ip(&["route","del","unreachable","default","metric","32760","table",&t]);
- let _=fs::remove_file(format!("{DATA}/{n}.json"));
+fn ip(a: &[&str]) -> Result<String> {
+    run("ip", a, "")
 }
-pub fn start(n:u64,e:&Value)->Result<()>{
- let cfg=config(e,n)?;
- let dev=format!("sle{n}");let t=mark(n).to_string();
- ensure!(!std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(),"设备已存在");
- ensure!(!ip(&["rule"])?.lines().any(|l|l.starts_with(&format!("{t}:"))),"路由优先级冲突");
- ensure!(ip(&["route","show","table",&t]).unwrap_or_default().is_empty(),"路由表冲突");
- let result=(||->Result<()>{
- if e["kind"]=="wg"{wg(e,&dev)?}else{
- let file=format!("{DATA}/{n}.json");fs::write(&file,cfg.to_string())?;
- run(SB,&["check","-c",&file],"")?;
- run("systemctl",&["start",&format!("shlii-proxy@{n}")],"")?;
- for _ in 0..50{if ip(&["link","show",&dev]).is_ok(){break}std::thread::sleep(Duration::from_millis(100));}
- }
- fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"),"2")?; ip(&["route","add","unreachable","default","metric","32760","table",&t])?;
- ip(&["route","add","default","dev",&dev,"metric","10","table",&t])?;
- ip(&["rule","add","pref",&t,"fwmark",&t,"lookup",&t])?;
- if let Some(rate)=e["mbps"].as_u64().filter(|r|*r>0){
- ensure!(rate<=100000,"限速超出范围");
- run("tc",&["qdisc","replace","dev",&dev,"root","tbf","rate",&format!("{rate}mbit"),"burst",&format!("{}kb",64+rate*2),"latency","100ms"],"")?;
- }
- Ok(())
- })();
- if result.is_err(){stop(n,field(e,"kind")?)}result
+pub fn mark(n: u64) -> u64 {
+    12000 + n
 }
-#[test] fn protocol_scope(){
- let mut e=json!({"server":"example.org","port":443,"method":"aes-256-gcm","password":"test","uuid":"00000000-0000-0000-0000-000000000001","sni":"example.org","path":"/"});
- for kind in ["ss","socks5","vless","vless-ws"]{e["kind"]=json!(kind);assert_eq!(config(&e,1).unwrap()["route"]["final"],"exit")}
- e["kind"]=json!("other");assert!(config(&e,1).is_err())
+fn wg(e: &Value, dev: &str) -> Result<()> {
+    let dest = (field(e, "server")?, e["port"].as_u64().unwrap() as u16)
+        .to_socket_addrs()?
+        .next()
+        .context("无法解析 WG 服务器")?;
+    let extra = e["psk"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("PresharedKey = {p}\n"))
+        .unwrap_or_default();
+    let conf=format!("[Interface]\nPrivateKey = {}\n[Peer]\nPublicKey = {}\n{extra}Endpoint = {dest}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n",field(e,"private")?,field(e,"public")?);
+    ip(&["link", "add", dev, "type", "wireguard"])?;
+    run("wg", &["setconf", dev, "/dev/stdin"], &conf)?;
+    ip(&[
+        "address",
+        "add",
+        field(e, "address")?,
+        "dev",
+        dev,
+        "noprefixroute",
+    ])?;
+    ip(&["link", "set", dev, "mtu", "1380", "up"])?;
+    Ok(())
 }
-
+pub fn stop(n: u64, kind: &str) {
+    let dev = format!("sle{n}");
+    let t = mark(n).to_string();
+    let _ = ip(&["rule", "del", "pref", &t, "fwmark", &t, "lookup", &t]);
+    if kind == "wg" {
+        let _ = ip(&["link", "del", &dev]);
+    } else {
+        let _ = run("systemctl", &["stop", &format!("shlii-proxy@{n}")], "");
+    }
+    let _ = ip(&[
+        "route",
+        "del",
+        "unreachable",
+        "default",
+        "metric",
+        "32760",
+        "table",
+        &t,
+    ]);
+    let _ = fs::remove_file(format!("{DATA}/{n}.json"));
+}
+pub fn start(n: u64, e: &Value) -> Result<()> {
+    let cfg = config(e, n)?;
+    let dev = format!("sle{n}");
+    let t = mark(n).to_string();
+    ensure!(
+        !std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(),
+        "设备已存在"
+    );
+    ensure!(
+        !ip(&["rule"])?
+            .lines()
+            .any(|l| l.starts_with(&format!("{t}:"))),
+        "路由优先级冲突"
+    );
+    ensure!(
+        ip(&["route", "show", "table", &t])
+            .unwrap_or_default()
+            .is_empty(),
+        "路由表冲突"
+    );
+    let result = (|| -> Result<()> {
+        if e["kind"] == "wg" {
+            wg(e, &dev)?
+        } else {
+            let file = format!("{DATA}/{n}.json");
+            fs::write(&file, cfg.to_string())?;
+            run(SB, &["check", "-c", &file], "")?;
+            run("systemctl", &["start", &format!("shlii-proxy@{n}")], "")?;
+            for _ in 0..50 {
+                if ip(&["link", "show", &dev]).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), "2")?;
+        ip(&[
+            "route",
+            "add",
+            "unreachable",
+            "default",
+            "metric",
+            "32760",
+            "table",
+            &t,
+        ])?;
+        ip(&[
+            "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
+        ])?;
+        ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
+        if let Some(rate) = e["mbps"].as_u64().filter(|r| *r > 0) {
+            ensure!(rate <= 100000, "限速超出范围");
+            run(
+                "tc",
+                &[
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    &dev,
+                    "root",
+                    "tbf",
+                    "rate",
+                    &format!("{rate}mbit"),
+                    "burst",
+                    &format!("{}kb", 64 + rate * 2),
+                    "latency",
+                    "100ms",
+                ],
+                "",
+            )?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        stop(n, field(e, "kind")?)
+    }
+    result
+}
+#[test]
+fn policy_precedes_main() {
+    for n in 1..=512 { assert!(mark(n)<32766); }
+}
+#[test]
+fn protocol_scope() {
+    let mut e = json!({"server":"example.org","port":443,"method":"aes-256-gcm","password":"test","uuid":"00000000-0000-0000-0000-000000000001","sni":"example.org","path":"/"});
+    for kind in ["ss", "socks5", "vless", "vless-ws"] {
+        e["kind"] = json!(kind);
+        assert_eq!(config(&e, 1).unwrap()["route"]["final"], "exit")
+    }
+    e["kind"] = json!("other");
+    assert!(config(&e, 1).is_err())
+}

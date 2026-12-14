@@ -1,0 +1,116 @@
+"""Disposable host only. Four existing guests, isolated network namespace as synthetic exit."""
+import sys,subprocess as sp,json,os,time,tempfile,secrets,uuid,base64
+from pathlib import Path
+guests=sys.argv[1:]
+assert len(guests)==4
+os.umask(0o077)
+def run(*args,data='',check=True):
+    p=sp.run(args,input=data,capture_output=True,text=True,timeout=60)
+    if check and p.returncode:raise RuntimeError(args[0],p.stderr[:240])
+    return p.stdout.strip()
+def rpc(op,**kw):
+    v=json.loads(run('shlii-exit','rpc',data=json.dumps(dict(op=op,**kw)),check=False))
+    if 'error' in v:raise RuntimeError(op,v['error'])
+    return v
+state=rpc('status')
+byname={i['name']:i for i in state['instances']}
+ids=[byname[n]['id'] for n in guests]
+assert len(set(ids))==4 and all(ids) and not state['exits'] and not state['bindings']
+assert not Path('/run/netns/sle-lab').exists()
+assert not Path('/sys/class/net/sle-lab0').exists()
+assert not run('ip','route','show','192.0.2.0/30')
+ns=['ip','netns','exec','sle-lab']
+procs=[]
+def cmd(s):return run(*s.split())
+def inside(s):return run(*ns,*s.split())
+def proc(*args):
+    p=sp.Popen(ns+list(args),stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    procs.append(p);time.sleep(.3);assert p.poll() is None
+def ping(g,ip='1.1.1.1'):
+    return sp.run(['incus','exec',g,'--','ping','-c1','-W2',ip],capture_output=True,timeout=10).returncode==0
+def probe(g):
+    return run('incus','exec',g,'--','sh','-c','if command -v curl >/dev/null; then curl --noproxy "*" -fsS --max-time 5 http://192.0.2.2:8070/; else wget -q -T 5 -O- http://192.0.2.2:8070/; fi',check=False)
+def bind(target,subset=ids,rules=None):rpc('bind',target=target,ids=subset,rules=rules or [])
+def delete():rpc('delete',name='lab')
+tmp=tempfile.TemporaryDirectory()
+folder=Path(tmp.name)
+created=[]
+try:
+    print('Direct checks',flush=True)
+    assert all(ping(n) for n in guests)
+    cmd('ip netns add sle-lab')
+    cmd('ip link add sle-lab0 type veth peer name sle-peer netns sle-lab')
+    cmd('ip addr add 192.0.2.1/30 dev sle-lab0')
+    cmd('ip link set sle-lab0 up')
+    inside('ip link set lo up')
+    inside('ip addr add 192.0.2.2/30 dev sle-peer')
+    inside('ip link set sle-peer up')
+    proc('python3','-c',"""import http.server
+class H(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  self.send_response(200);self.end_headers();self.wfile.write(self.client_address[0].encode())
+http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
+    if not os.getenv('QUICK'): print('Block / restore / CIDR',flush=True)
+    if not os.getenv('QUICK'):bind('block',[ids[0]])
+    if not os.getenv('QUICK'):assert not ping(guests[0]) and ping(guests[1])
+    bind('block',rules=[dict(cidr='1.1.1.1/32',target='direct')])
+    assert all(ping(n) for n in guests)
+    if not os.getenv('QUICK'):
+        bind('block')
+        assert not any(ping(n) for n in guests)
+    bind('direct')
+    assert all(ping(n) for n in guests)
+    print('PASS block, sibling isolation, split, restore',flush=True)
+    key=run('wg','genkey')
+    client=run('wg','genkey')
+    inside('ip link add wglab type wireguard')
+    pub=run('wg','pubkey',data=client)
+    run(*ns,'wg','set','wglab','listen-port','31869','private-key','/dev/stdin','peer',pub,'allowed-ips','10.234.12.2/32',data=key+'\n')
+    inside('ip addr add 10.234.12.1/24 dev wglab')
+    inside('ip link set wglab up')
+    rpc('create',name='lab',exit=dict(kind='wg',server='192.0.2.2',port=31869,public=run('wg','pubkey',data=key),private=client,address='10.234.12.2/32'))
+    bind('lab')
+    for g in guests:
+        if not ping(g,'10.234.12.1'):
+            print(cmd('ip route get 10.234.12.1 mark 12001'))
+            print(cmd('ip -s link show sle1'))
+            print(inside('ip -s link show wglab'))
+            print(cmd('nft list table inet shlii_exit')[:1400])
+            raise AssertionError('wg ping')
+    try:delete()
+    except RuntimeError:pass
+    else:raise AssertionError('deleted bound exit')
+    bind('direct');delete()
+    print('PASS WireGuard + delete protection',flush=True)
+    password=secrets.token_urlsafe(20)
+    user=str(uuid.uuid4())
+    conf={'inbounds':[
+      dict(type='shadowsocks',tag='ss',listen='192.0.2.2',listen_port=5931,method='aes-256-gcm',password=password),
+      dict(type='socks',tag='socks',listen='192.0.2.2',listen_port=5932,users=[dict(username='lab',password=password)]),
+      dict(type='vless',tag='tcp',listen='192.0.2.2',listen_port=5933,users=[dict(uuid=user)])],
+      'outbounds':[{'type':'direct'}]}
+    path=folder/'config.json'
+    binary='/usr/local/lib/shlii-exit/sing-box'
+    path.write_text(json.dumps(conf))
+    run(*ns,binary,'check','-c',str(path))
+    proc(binary,'run','-c',str(path))
+    for port,kind in enumerate(('ss','socks5','vless'),5931):
+        print('Testing',kind,flush=True)
+        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20))
+        bind('lab')
+        for guest in guests:
+            result=probe(guest)
+            assert result=='192.0.2.2',(kind,guest,result[:45])
+        run('systemctl','stop','shlii-proxy@1')
+        assert not ping(guests[0]),'failed open'
+        bind('direct');delete()
+        print('PASS',kind,'four guest source checks + outage',flush=True)
+finally:
+    try:
+        bind('direct')
+        if rpc('status')['exits']:delete()
+    finally:
+        for p in procs:p.terminate();p.wait(timeout=5)
+        run('ip','netns','delete','sle-lab',check=False)
+        tmp.cleanup()
+        print('cleaned lab',flush=True)
