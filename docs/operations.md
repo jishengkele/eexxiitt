@@ -1,10 +1,10 @@
 # Shlii Exit
 
-Incus LXC / VM 单宿主机出口管理实验版。尚未完成生产验收。新安装启动控制服务和每日规则检查，自动给符合条件的各项目实例预装只读 out，默认不绑定出口。应用策略和自助客户端详见 [应用分流和实例 out](application-routing.md)。
+Incus LXC / VM 单宿主机出口管理。v0.6.1 已通过专用测试机短时回归，生产灰度和多日负载仍待验证。新安装启动控制服务和每日规则检查，自动给符合条件的各项目实例预装只读 out，默认不绑定出口。应用策略和自助客户端详见 [应用分流和实例 out](application-routing.md)。
 
-## 测试环境安装
+## 安装与校验
 
-在 GitHub Actions 的 Linux 成功运行页面下载 shlii-linux-amd64，核对 GitHub 提供的归档摘要后解压。目标环境为 Ubuntu 24.04 amd64，需 root、systemd、Incus、iproute2、nftables、curl、tar、python3、flock，使用 WireGuard 时另需 wireguard-tools。运行前保留带外控制台和宿主机快照。只在专用测试机使用。
+在 GitHub Actions 的 Linux 成功运行页面下载 shlii-linux-amd64，核对 GitHub 提供的归档摘要后解压。目标环境为 Ubuntu 24.04 amd64，需 root、systemd、Incus、iproute2、nftables、curl、tar、python3、flock，使用 WireGuard 时另需 wireguard-tools。运行前保留带外控制台和宿主机快照。正式发布包及卸载方法见 [README](../README.md)。
 
 ```bash
 sha256sum -c SHA256SUMS

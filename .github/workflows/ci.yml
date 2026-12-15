@@ -47,6 +47,8 @@ jobs:
           echo "$version" > VERSION
           sha256sum apps.json catalog.py V2FLY-LICENSE.txt out-linux-amd64 VERSION install.sh deploy.sh shliiexit shlii-exit-linux-amd64 > SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Installer lifecycle in temporary root
+        run: sudo python3 tests/installer.py
       - uses: actions/upload-artifact@v4
         with:
           name: shlii-linux-amd64
@@ -58,6 +60,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: shlii-linux-amd64
@@ -68,5 +71,5 @@ jobs:
         run: |
           sha256sum -c --strict SHA256SUMS
           test "$(cat VERSION)" = "$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Shlii Exit $GITHUB_REF_NAME" --notes 'Linux amd64 测试版。按 README 安装，输入 shliiexit 进入管理菜单，更新前自动备份已有数据库。' apps.json catalog.py V2FLY-LICENSE.txt out-linux-amd64 VERSION SHA256SUMS install.sh deploy.sh shliiexit shlii-exit-linux-amd64
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Shlii Exit $GITHUB_REF_NAME" --notes-file docs/release.md apps.json catalog.py V2FLY-LICENSE.txt out-linux-amd64 VERSION SHA256SUMS install.sh deploy.sh shliiexit shlii-exit-linux-amd64
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

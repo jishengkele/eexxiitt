@@ -13,6 +13,7 @@ if (($# == 0)); then
  echo '6. 环境诊断'
  echo '7. 备份配置'
  echo '8. 从 GitHub Releases 更新'
+ echo '9. 卸载 Shlii Exit（保留数据）'
  echo '0. 退出'
  read -rp '请选择操作 ' choice
  case $choice in
@@ -24,6 +25,7 @@ if (($# == 0)); then
   6) set -- doctor;;
   7) set -- backup;;
   8) set -- update;;
+  9) set -- uninstall;;
   0) exit;;
   *) echo '无效选项'; exit 1;;
  esac
@@ -33,6 +35,89 @@ version) cat "$dir/VERSION"; exit;;
 update) exec bash "$dir/install.sh" "${2:-latest}";;
 status) echo '{"op":"status"}' | shlii-exit rpc; exit;;
 doctor) exec shlii-exit check;;
+uninstall)
+ mode=${2:-confirm}
+ [[ $# -le 2 && ( $mode == confirm || $mode == --dry-run ) ]] || { echo '用法：shliiexit uninstall [--dry-run]'; exit 1; }
+ exec 8>/run/shlii-install.lock
+ flock -n 8 || { echo '安装或卸载正在进行'; exit 1; }
+ [[ -f $dir/VERSION && -f /var/lib/shlii-exit/state.db && ! -L $dir ]] || { echo '安装不完整，请先检查'; exit 1; }
+ python3 -I - "$mode" <<'PY'
+import concurrent.futures, json, os, pathlib, sqlite3, subprocess, sys
+def call(*args,check=True):
+    return subprocess.run(args,check=check,capture_output=True,text=True,timeout=90)
+def state():
+    with sqlite3.connect("file:/var/lib/shlii-exit/state.db?mode=ro",uri=True) as db:
+        return json.loads(db.execute("SELECT data FROM state WHERE id=1").fetchone()[0])
+cfg=state()
+rows=json.loads(call("incus","list","--all-projects","-f","json").stdout)
+print("Shlii Exit · 实例 %d，出口 %d，绑定 %d，隔离 %d" % (len(rows),len(cfg["exits"]),len(cfg["bindings"]),len(cfg.get("holds") or {})))
+print("卸载会停止服务、移除专用规则和可核验的在线实例 out。受管流量可能恢复宿主机直连，隔离和分流将失效。")
+print("保留 /var/lib/shlii-exit 数据及备份，重装会重新读取。不会删除 Incus 实例或端口映射。",flush=True)
+if sys.argv[1]=="--dry-run": sys.exit(0)
+with open("/dev/tty") as tty:
+    print("输入 UNINSTALL 确认卸载，其他输入取消：",end="",flush=True)
+    if tty.readline().strip()!="UNINSTALL": sys.exit("已取消")
+subprocess.run(["/usr/local/bin/shliiexit","backup"],check=True)
+call("systemctl","stop","shlii-panel","shlii-catalog.timer","shlii-catalog","shlii-exit","shlii-boot")
+if state()!=cfg:
+    call("systemctl","start","shlii-exit","shlii-catalog.timer")
+    sys.exit("配置已变化，已重启控制器，请重新预览")
+call("systemctl","disable","shlii-exit","shlii-boot","shlii-catalog.timer")
+for e in cfg["exits"].values():
+    slot=e["slot"]
+    if type(slot)!=int or not 1<=slot<=512:sys.exit("出口编号异常，停止清理")
+    dev=f"sle{slot}"
+    t=str(12000+slot)
+    if e["kind"]=="wg":
+        if pathlib.Path("/sys/class/net",dev).exists():
+            if call("wg","show",dev,"peers").stdout.strip()!=e["public"]:sys.exit("接口身份不符，停止清理")
+            call("ip","link","del",dev)
+    else:
+        call("systemctl","stop",f"shlii-proxy@{slot}.service")
+    if pathlib.Path("/sys/class/net",dev).exists():sys.exit("隧道仍在运行，请检查 "+dev)
+    for fam in ("-4","-6"):
+        for selector,value in [("oif",dev),("fwmark",t)]:
+            call("ip",fam,"rule","del","pref",t,selector,value,"lookup",t,check=False)
+        call("ip",fam,"route","del","unreachable","default","metric","32760","table",t,check=False)
+        if any(str(r.get("priority"))==t and str(r.get("table"))==t for r in json.loads(call("ip",fam,"-j","rule").stdout)):
+            sys.exit("路由规则仍存在，请检查表 "+t)
+        if call("ip",fam,"route","show","table",t,check=False).stdout.strip():
+            sys.exit("路由表非空，请检查 "+t)
+tables=call("nft","list","tables").stdout.splitlines()
+batch="".join(f"delete table {fam} {name}\n" for fam,name in [
+    ("inet","shlii_exit"),("inet","shlii_boot"),("inet","shlii_emergency"),
+    ("inet","shlii_meter"),("bridge","shlii_source")] if f"table {fam} {name}" in tables)
+if batch:subprocess.run(["nft","-f","-"],input=batch,text=True,check=True)
+guest=r'''set -eu
+p=/usr/local/bin/out
+k=/etc/shlii-out.key
+test ! -L "$p" && test ! -L "$k" || exit 1
+test -f "$k" || { test ! -e "$p"; exit; }
+grep -q '"owner":"shlii-exit"' "$k" || exit 1
+if test -e "$p";then
+ test -f "$p"
+ expected=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "$k")
+ test -n "$expected" && test "$(sha256sum "$p"|cut -d' ' -f1)" = "$expected" || exit 1
+ rm -f "$p"
+fi
+rm -f "$k"'''
+def clean(r):
+    label=r.get("project","default")+"/"+r["name"]
+    if r["status"]!="Running":return label
+    try:
+        call("timeout","15","incus","exec",r["name"],"--project",r.get("project","default"),"--","sh","-c",guest)
+    except subprocess.SubprocessError:return label
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    skipped=list(filter(None,pool.map(clean,rows)))
+if skipped:print("以下实例已停机、无法访问或文件不匹配，未确认清理，请复查：",", ".join(skipped))
+PY
+ rm -f /etc/systemd/system/{shlii-exit,shlii-boot,shlii-panel,shlii-proxy@,shlii-catalog}.service /etc/systemd/system/shlii-catalog.timer
+ systemctl daemon-reload
+ if [[ $(readlink /usr/local/bin/shlii || :) == shliiexit ]];then rm -f /usr/local/bin/shlii;fi
+ rm -f "$dir"/{VERSION,SHA256SUMS,out,sing-box,install.sh,catalog.py,apps.json,V2FLY-LICENSE.txt} /usr/local/bin/{shliiexit,shlii-exit}
+ rmdir "$dir" 2>/dev/null || :
+ echo 'Shlii Exit 已卸载。保留配置、统计、备份和 shlii-panel 系统账户。'
+ exit;;
 backup)
  install -d -m700 /var/lib/shlii-exit/backups
  python3 - <<'PY'
@@ -47,7 +132,7 @@ PY
  exit;;
 sync) echo '{"op":"sync"}' | shlii-exit rpc; exit;;
 web) ;;
-*) echo "shliiexit web [端口] [--minutes 分钟] | web stop | web status | status | doctor";exit 1;;
+*) echo "shliiexit web [端口] [--minutes 分钟] | web stop | web status | status | doctor | update [版本] | uninstall [--dry-run]";exit 1;;
 esac
 shift || :
 exec 9>/run/shlii-panel.lock
