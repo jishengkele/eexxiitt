@@ -9,7 +9,7 @@ pub fn used(c: &Value, n: &str) -> u64 {
         .count() as u64
 }
 pub fn mode<'a>(c: &'a Value, n: &str) -> &'a str {
-    c["limits"][n]["mode"].as_str().unwrap_or("normal")
+    if c["limits"][n]["locked"]==true{"locked"}else{c["limits"][n]["mode"].as_str().unwrap_or("normal")}
 }
 pub fn room(c: &Value, n: &str, emergency: bool) -> bool {
     let l = &c["limits"][n];
@@ -46,19 +46,20 @@ pub fn validate(old: &Value, c: &Value) -> Result<()> {
     Ok(())
 }
 pub fn route<'a>(c: &'a Value, n: &'a str) -> &'a str {
+    if mode(c,n)=="locked"{return "block"}
     if mode(c, n) == "maintenance" {
-        c["limits"][n]["to"].as_str().unwrap_or("block")
+        let dst=c["limits"][n]["to"].as_str().unwrap_or("block");if mode(c,dst)=="locked"{"block"}else{dst}
     } else {
         n
     }
 }
 pub fn refresh(c: &mut Value) {
     let limits = c["limits"].clone();
-    for b in c["bindings"].as_object_mut().unwrap().values_mut() {
+    for (id,b) in c["bindings"].as_object_mut().unwrap() {
         b.as_object_mut().unwrap().remove("redirect");
         let n = policy::actual(b);
-        if limits[n]["mode"] == "maintenance" {
-            let dst = limits[n]["to"].clone();
+        if limits[n]["locked"]==true{b["redirect"]=json!("block");}else if limits[n]["mode"] == "maintenance" && !limits[n]["waiting"].as_array().is_some_and(|a|a.iter().any(|s|s==id.as_str())) {
+            let mut dst = limits[n]["to"].clone();if limits[dst.as_str().unwrap_or("")]["locked"]==true{dst=json!("block");}
             b["redirect"] = dst;
         }
     }
@@ -80,12 +81,23 @@ pub fn configure(c: &mut Value, v: &Value) -> Result<()> {
         "容量、预留、权重或池名称无效"
     );
     let m = field(v, "mode")?;
+    ensure!(c["limits"][n]["locked"]!=true||v["unlock"]==true,"出口已锁定");
     ensure!(matches!(m, "normal" | "pause" | "maintenance"), "状态错误");
-    let dst = if m == "maintenance" {
+    let mut dst = if m == "maintenance" {
         field(v, "to")?
     } else {
         "block"
     };
+    if dst=="@pool" {
+        ensure!(!pool.is_empty(),"请指定资源池");
+        dst=c["limits"].as_object().into_iter().flatten().filter(|(k,l)|{
+            let a=&c["exits"][*k];let cap=l["max"].as_u64().unwrap_or(0);
+            k.as_str()!=n&&l["pool"]==pool&&l["auto"]!=false&&mode(c,k)=="normal"
+            &&(a["protected"]==true)==(e["protected"]==true)&&(a["dedicated"]==true)==(e["dedicated"]==true)
+            &&(!engine::supports6(e)||engine::supports6(a))
+            &&(cap==0||cap.saturating_sub(l["reserve"].as_u64().unwrap_or(0))>=used(c,k)+used(c,n))
+        }).min_by_key(|(k,_)|used(c,k)).map(|(k,_)|k.as_str()).context("同池无满足整批容量及能力要求的接替出口")?;
+    }
     if m != "normal" {
         ensure!(
             !c["limits"]
@@ -112,8 +124,28 @@ pub fn configure(c: &mut Value, v: &Value) -> Result<()> {
     let recover=v["recover"].as_u64().unwrap_or(2);
     ensure!((1..=20).contains(&fail)&&(1..=20).contains(&recover),"连续检测次数超出范围");
     c["limits"][n] = json!({"fail":fail,"recover":recover,"mode":m,"pool":pool,"max":max,"reserve":reserve,"weight":weight,"to":dst,"manual":v["manual"]!=false,"auto":v["auto"]!=false});
+    let batch=v["batch"].as_u64().unwrap_or(0).min(500);
+    c["limits"][n]["batch"]=json!(batch);
+    if m=="maintenance" && batch>0{
+        let waiting=c["bindings"].as_object().unwrap().iter().filter(|(_,b)|policy::actual(b)==n).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+        c["limits"][n]["waiting"]=json!(waiting);
+    }
     refresh(c);
+    inherit(c)?;
     Ok(())
+}
+pub fn inherit(c:&mut Value)->Result<()>{
+ let limits=c["limits"].clone();let exits=c["exits"].clone();let bindings=c["bindings"].clone();
+ for (id,g) in c["clients"].as_object_mut().into_iter().flatten(){
+  let Some(pools)=g["subscriptions"].as_array() else{continue};
+  let mut allowed=g["explicit"].as_array().cloned().unwrap_or_default();
+  for (n,l) in limits.as_object().into_iter().flatten(){
+   if exits[n].is_object()&&exits[n]["dedicated"]!=true&&l["pool"]!=""&&pools.contains(&l["pool"])&&!allowed.contains(&json!(n)){allowed.push(json!(n))}
+  }
+  ensure!(allowed.contains(&bindings[id]["target"])||bindings[id]["target"]=="block","池变更会取消当前出口资格，请先迁移");
+  g["allowed"]=json!(allowed);
+ }
+ Ok(())
 }
 pub fn allocate(
     c: &mut Value,
@@ -122,6 +154,7 @@ pub fn allocate(
 ) -> Result<Value> {
     let pool = field(v, "pool")?;
     let mut changes = json!({});
+    let strategy=v["strategy"].as_str().unwrap_or("load");
     for id in v["ids"].as_array().context("请选择实例")? {
         let id = id.as_str().context("UUID")?;
         let b = &c["bindings"][id];
@@ -159,7 +192,13 @@ pub fn allocate(
             } else {
                 1
             };
-            candidates.push((used(c, n) * 100000000 / (cap * weight), n.clone()));
+            let score=match strategy{
+             "least"=>used(c,n),
+             "sticky" if b["target"]==*n=>0,
+             "fixed" if v["fixed"]!=*n=>continue,
+             _=>1+used(c,n)*100000000/(cap*weight)
+            };
+            candidates.push((score,n.clone()));
         }
         let (_, n) = candidates
             .into_iter()

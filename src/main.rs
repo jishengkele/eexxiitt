@@ -12,6 +12,7 @@ mod guard;
 mod guest;
 mod health;
 mod metrics;
+mod meter;
 mod network;
 mod ops;
 mod panel;

@@ -320,6 +320,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS leases(alias INTEGER PRIMARY KEY, guest TEXT, domain TEXT, real TEXT, expires INTEGER, UNIQUE(guest,domain,real));")?;
     db.execute("DELETE FROM leases WHERE expires<?", [now()])?;
     let mut elements = String::new();
+    let mut accounting=meter::setup();
     let by_id: HashMap<_, _> = clients.values().map(|g| (g.id.as_str(), g)).collect();
     {
         let mut q = db.prepare("SELECT alias,guest,domain,real FROM leases")?;
@@ -330,6 +331,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             let domain: String = row.get(2)?;
             let real: IpAddr = row.get::<_, String>(3)?.parse()?;
             if let Some(g) = by_id.get(id.as_str()) {
+                if let Some((_,app))=g.plan.lookup(&domain){accounting+=&meter::entry(alias_ip(alias,real),app);}
                 let action = g.plan.lookup(&domain).map(|v| v.0).unwrap_or("block");
                 elements += &element(g.idx, alias, real, &verdict(&slots, action)?);
             }
@@ -350,6 +352,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         }
     }
     run("nft", &["-f", "-"], &text)?;
+    meter::update(&accounting);
     st.handles.retain(|k, h| {
         if bridges
             .iter()
@@ -390,6 +393,7 @@ fn allocate(
     let db = st.db.as_mut().context("DNS disabled")?;
     let tx = db.transaction()?;
     let mut changes = String::new();
+    let mut accounting=String::new();
     let mut out = Vec::new();
     let until = now() + 3720;
     for ip in ips {
@@ -426,12 +430,14 @@ fn allocate(
         ensure!(a != 0, "地址分配失败");
         let alias = Ipv4Addr::from(a);
         changes += &element(g.idx, alias, *ip, &action);
+        if let Some((_,app))=g.plan.lookup(domain){accounting+=&meter::entry(alias_ip(alias,*ip),app);}
         out.push(alias_ip(alias, *ip))
     }
     if !changes.is_empty() {
         run("nft", &["-f", "-"], &changes)?;
     }
     tx.commit()?;
+    meter::update(&accounting);
     Ok(out)
 }
 use rusqlite::OptionalExtension;

@@ -240,6 +240,31 @@ impl Manager {
             .query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
         Ok(serde_json::from_str(&raw)?)
     }
+    fn advance(&mut self)->Result<()>{
+        let old=self.read()?;let mut next=old.clone();let now=health::stamp();
+        for (n,l) in old["limits"].as_object().into_iter().flatten(){
+            if l["mode"]!="maintenance"||l["locked"]==true{continue}
+            if let Some(until)=l["until"].as_u64(){
+                if until<=now&&self.reports.get(n).is_some_and(|r|r["successes"].as_u64().unwrap_or(0)>=2&&r["checked"].as_u64().unwrap_or(0)>=until){
+                    next["limits"][n]["mode"]=json!("normal");
+                    next["limits"][n]["to"]=json!("block");
+                    next["limits"][n]["until"]=Value::Null;
+                    next["limits"][n]["waiting"]=Value::Null;
+                }
+                continue
+            }
+            if let Some(wait)=l["waiting"].as_array().filter(|a|!a.is_empty()){
+                let dst=l["to"].as_str().unwrap_or("block");
+                if dst!="block"&&(!self.reports.get(dst).is_some_and(|r|r["successes"].as_u64().unwrap_or(0)>0&&now.saturating_sub(r["checked"].as_u64().unwrap_or(0))<300)||ops::mode(&old,dst)!="normal"){continue}
+                let count=l["batch"].as_u64().unwrap_or(1) as usize;
+                next["limits"][n]["waiting"]=json!(&wait[wait.len().min(count)..]);
+            }
+        }
+        if next==old{return Ok(())}
+        ops::refresh(&mut next);ops::validate(&old,&next)?;apply(&next)?;
+        if let Err(e)=self.db.execute("UPDATE state SET data=? WHERE id=1",[next.to_string()]){apply(&old)?;return Err(e.into())}
+        guest::sync(&next,false);metrics::record("维护推进","",&json!({"at":now}));Ok(())
+    }
     pub fn reconcile(&mut self) -> Result<()> {
         let old = self.read()?;
         let mut c = old.clone();
@@ -250,7 +275,9 @@ impl Manager {
             metrics::sample(&c, rows);
             for (id, h) in c["holds"].as_object().into_iter().flatten() {
                 if !old["holds"][id].is_object() {
-                    metrics::record("隔离", id, h);
+                    let mut incident=h.clone();
+                    incident["severity"]=json!(if c["bindings"][id].is_object(){"高"}else{"中"});
+                    metrics::record("隔离",id,&incident);
                 }
             }
             if old["holds"] != c["holds"]
@@ -379,6 +406,7 @@ impl Manager {
             guard::emergency(&c)?;
         }
         guest::sync(&c, false);
+        if let Err(e)=self.advance(){eprintln!("维护暂停 {e}");}
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
             return Ok(());
@@ -426,6 +454,9 @@ impl Manager {
             .iter()
             .filter(|(name, e)| {
                 e["monitor"] == true
+                    || state["limits"][name.as_str()]["pin"].is_string()
+                    || state["limits"][name.as_str()]["until"].is_number()
+                    || state["limits"].as_object().into_iter().flatten().any(|(_,l)|l["mode"]=="maintenance"&&l["to"]==name.as_str())
                     || policy::uses(&state, name)
                     || e["ddns"] == true
                     || state["bindings"].as_object().unwrap().values().any(|b| {
@@ -576,7 +607,18 @@ impl Manager {
                 }
             }
         }
-        let ok = health::passes(e, &checks);
+        let pin=state["limits"][name]["pin"].as_str();
+        let mismatch=pin.is_some_and(|ip|checks["tcp4"]["ip"].as_str().is_some_and(|x|ip!=x));
+        let ok = health::passes(e, &checks)&&!mismatch;
+        if mismatch && state["limits"][name]["locked"]!=true{
+          let mut locked=state.clone();locked["limits"][name]["locked"]=json!(true);
+          ops::refresh(&mut locked);apply(&locked)?;
+          self.db.execute("UPDATE state SET data=? WHERE id=1",[locked.to_string()])?;
+          guest::sync(&locked,false);metrics::record("地址锁定",name,&json!({"expected":pin,"actual":checks["tcp4"]["ip"]}));
+        }
+        if !ok {
+          report["cause"]=json!(if mismatch{"实际出口 IP 不符"}else if !std::path::Path::new(&format!("/sys/class/net/sle{}",slot(e))).exists(){"隧道接口不存在"}else if e["kind"]=="wg" && report["handshake"][0]==0{"无有效握手"}else if !checks["tcp4"].is_object(){"IPv4 HTTPS 失败"}else if e["check6"]==true&&!checks["tcp6"].is_object(){"IPv6 HTTPS 失败"}else{"UDP DNS 失败"});
+        }
         if checks["tcp4"].is_object() {
             report["result"] = checks["tcp4"].clone();
         }
@@ -596,6 +638,11 @@ impl Manager {
         metrics::record("探测", name, &report);
         self.reports.insert(name.into(), report);
         let threshold=state["limits"][name][if ok{"recover"}else{"fail"}].as_u64().unwrap_or(2);
+        if !ok && state["limits"][name]["until"].is_number(){
+            let mut reset=self.read()?;
+            reset["limits"][name]["until"]=json!(health::stamp()+state["limits"][name]["observe"].as_u64().unwrap_or(60));
+            self.db.execute("UPDATE state SET data=? WHERE id=1",[reset.to_string()])?;
+        }
         if count >= threshold {
             let old = self.read()?;
             let mut c = old.clone();
@@ -665,8 +712,12 @@ impl Manager {
                 .unwrap_or("")
                 .to_owned()
         };
+        let subjects=v["ids"].as_array().cloned().unwrap_or_default();
         let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
+        if matches!(op.as_str(),"release_hold"|"reidentify"){
+        for id in &subjects{if let Some(id)=id.as_str(){metrics::record("处置",id,&json!({"action":op,"ok":result.is_ok()}));}}
+        }
         if matches!(
             op.as_str(),
             "limits" | "allocate" | "rate" | "release_hold" | "reidentify" | "guest"
@@ -806,6 +857,12 @@ impl Manager {
         let mut remove = None;
         match op {
             "history" => return metrics::query(&v),
+            "case_note"=>{
+             let id=field(&v,"id")?;
+             ensure!(id.len()<=64,"实例标识错误");
+             metrics::record("处置",id,&json!({"note":field(&v,"note")?}));
+             return Ok(json!({"ok":true}))
+            }
             "rate" => {
                 for k in ["seconds", "day", "hour"] {
                     ensure!(v[k].as_u64().is_some_and(|x| x <= 86400), "限制无效");
@@ -817,6 +874,21 @@ impl Manager {
                 let mut changes = json!({});
                 if op == "limits" {
                     ops::configure(&mut c, &v)?;
+                    let l=&old["limits"][name];
+                    let pin=v["pin"].as_str().unwrap_or("");
+                    if !pin.is_empty(){
+                     let ip=pin.parse::<Ipv4Addr>()?;
+                     c["limits"][name]["pin"]=json!(ip.to_string());
+                     if l["pin"]!=pin||l["locked"]==true{check.insert(name.to_string());}
+                    }
+                    if l["locked"]==true {check.insert(name.to_string());ensure!(v["unlock"]==true,"请明确确认解除地址锁");}
+                    let observe=v["observe"].as_u64().unwrap_or(0).min(86400);
+                    if l["mode"]=="maintenance"&&v["mode"]=="normal"&&observe>0{
+                       c["limits"][name]=l.clone();
+                       c["limits"][name]["until"]=json!(health::stamp()+observe);
+                       c["limits"][name]["observe"]=json!(observe);
+                       ops::refresh(&mut c);
+                    }
                     let dst = ops::route(&c, name);
                     if dst != "block" && dst != name {
                         check.insert(dst.to_owned());
@@ -826,7 +898,11 @@ impl Manager {
                     {
                         check.insert(name.to_owned());
                     }
-                    for (id, b) in c["bindings"].as_object().unwrap() {
+                    let mut planned=c.clone();
+                    planned["limits"][name]["waiting"]=Value::Null;
+                    ops::refresh(&mut planned);
+                    ops::validate(&old,&planned)?;
+                    for (id, b) in planned["bindings"].as_object().unwrap() {
                         if policy::actual(b) != policy::actual(&old["bindings"][id]) {
                             changes[id] = json!(policy::actual(b));
                         }
@@ -852,7 +928,8 @@ impl Manager {
                 ensure!(v["confirm"] == changes, "分配结果已变化，请重新预览");
                 for n in check {
                     let e = &c["exits"][&n];
-                    health::verify(slot(e), e)?;
+                    let checks=health::suite(slot(e),e,false);
+                    ensure!(health::passes(e,&checks)&&c["limits"][&n]["pin"].as_str().is_none_or(|p|checks["tcp4"]["ip"]==p),"替代或恢复出口检测失败");
                 }
                 apply(&c)?;
             }
@@ -892,7 +969,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"limits":c["limits"],"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -946,8 +1023,9 @@ impl Manager {
                     );
                     guest::address(field(b, "bridge")?)?;
                     c["clients"][id] =
-                        json!({"key":hex::encode(rand::random::<[u8;32]>()),"allowed":allowed});
+                        json!({"key":hex::encode(rand::random::<[u8;32]>()),"allowed":allowed,"explicit":allowed,"subscriptions":v["subscriptions"]});
                 }
+                ops::inherit(&mut c)?;
                 rules(&c)?;
             }
             "guest" | "batch" => {
@@ -1137,6 +1215,7 @@ impl Manager {
                 }
                 let e = exits.get(name).context("未知出口")?;
                 c["exits"].as_object_mut().unwrap().remove(name);
+                ops::inherit(&mut c)?;
                 rules(&c)?;
                 remove = Some((slot(e), field(e, "kind")?));
             }
