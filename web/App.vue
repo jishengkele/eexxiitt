@@ -65,8 +65,8 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
 </template>
 <template v-else-if="tab==='操作记录'">
-<article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th>结果</th></tr></thead>
-<tbody><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
+<article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
+<tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <button v-if="!form" @click="form={kind:'ss',method:'aes-256-gcm',path:'/',mbps:0}">＋ 添加落地</button>
