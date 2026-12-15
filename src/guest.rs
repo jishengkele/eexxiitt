@@ -372,7 +372,7 @@ pub fn reply(c: &Value, id: &str,reports:&std::collections::BTreeMap<String,Valu
     let items:Vec<_>=c["clients"][id]["allowed"].as_array().into_iter().flatten().map(|name|{
  let k=name.as_str().unwrap_or("");
  let state=if k=="direct"{"直连"}else{health::state(&c["exits"][k],reports.get(k))};
- json!({"name":name,"state":state,"up":!matches!(state,"故障"|"维护中")})
+ json!({"name":name,"state":state,"up":state!="故障"})
  }).collect();
     let active=policy::actual(b);
     let visible=items.iter().any(|r|r["name"]==active);

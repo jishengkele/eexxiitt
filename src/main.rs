@@ -159,6 +159,7 @@ async fn daemon() -> Result<()> {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
+        Some("boot-guard")=>guard::boot(),
         Some("daemon") => daemon(),
         Some("panel") => panel::start(&a[2..]),
         Some("inventory") => {

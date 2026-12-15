@@ -120,7 +120,6 @@ pub fn verify(n:u64,e:&Value)->Result<()>{
     Ok(())
 }
 pub fn state(e:&Value,report:Option<&Value>)->&'static str{
-    if e["maintenance"]==true{return "维护中"}
     if !std::path::Path::new(&format!("/sys/class/net/sle{}",e["slot"].as_u64().unwrap_or(0))).exists(){return "故障"}
     let Some(r)=report else{return "未检测"};
     if stamp().saturating_sub(r["checked"].as_u64().unwrap_or(0))>300{return "已过期"}

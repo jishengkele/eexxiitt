@@ -216,3 +216,69 @@ fn hold_revokes_and_stays_after_address_is_restored() {
     assert!(c["holds"]["u"].is_object());
     assert_eq!(c["excluded"]["u"],true);
 }
+
+fn key(row:&Value)->Value{
+    json!({"ip":row["ip"],"mac":row["mac"],"bridge":row["bridge"],"ip6":row["ip6"]})
+}
+pub fn intervene(c:&mut Value,v:&Value)->Result<()>{
+    let rows=list()?;
+    let rows=rows.as_array().unwrap();
+    let ids=v["ids"].as_array().context("请选择实例")?;
+    ensure!(!ids.is_empty(),"请选择实例");
+    for id in ids{
+        let id=id.as_str().context("UUID 无效")?;
+        let row=rows.iter().find(|r|r["id"]==id).context("实例不存在")?;
+        {
+            ensure!(c["holds"][id].is_object() && c["bindings"][id].is_object(),"仅支持已隔离的受管实例");
+            ensure!(ready(row)&&row["risk"].is_null() && v["confirm"][id]==key(row),"身份已变化或仍存在异常，请刷新并重新核对");
+            ensure!(rows.iter().filter(|r|r["bridge"]==row["bridge"] && (r["ip"]==row["ip"]||r["mac"]==row["mac"])).count()==1,"地址或 MAC 冲突");
+            if c["bindings"][id]["dual"]==true{ensure!(row["actual6"].as_array().is_some_and(|a|a.len()==1 && a[0]==row["ip6"]),"需要唯一的 IPv6 地址");}
+            for k in ["ip","ip6","actual4","actual6","mac","bridge","port","project","name"]{
+                c["bindings"][id][k]=row[k].clone();
+            }
+            c["holds"][id]["reviewed"]=json!(health::stamp());
+        }
+    }
+    scan(c,rows);
+    Ok(())
+}
+
+// Independent of app maps, DNS state, and the target exit being operational.
+pub fn emergency(c:&Value)->Result<()> {
+    let mut entries=std::collections::BTreeSet::new();
+    for (id,b) in c["bindings"].as_object().into_iter().flatten(){
+        if b["held"]!=true {continue}
+        for row in [b,&c["roster"][id]] {
+            let Some(mac)=row["mac"].as_str() else{continue};
+            if mac.len()==17 && mac.split(':').count()==6 && mac.split(':').all(|s|s.len()==2 && s.bytes().all(|b|b.is_ascii_hexdigit())){
+                entries.insert(mac.to_lowercase());
+            }
+        }
+    }
+    gate("shlii_emergency",entries)
+}
+fn gate(table:&str,macs:std::collections::BTreeSet<String>)->Result<()>{
+    let mut text=format!("add table inet {table}\ndelete table inet {table}\n");
+    if !macs.is_empty(){
+        let keys=macs.into_iter().collect::<Vec<_>>().join(", ");
+        text+=&format!("table inet {table} {{\nchain stop {{ type filter hook prerouting priority -149; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\nether saddr {{ {keys} }} counter drop\n}}\n}}\n");
+    }
+    run("nft",&["-f","-"],&text)?;
+    Ok(())
+}
+pub fn boot()->Result<()>{
+    let f=format!("{DATA}/state.db");
+    if !std::path::Path::new(&f).exists(){return Ok(())}
+    let db=rusqlite::Connection::open_with_flags(f,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let raw:String=db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get(0))?;
+    let c:Value=serde_json::from_str(&raw)?;
+    let mut macs=std::collections::BTreeSet::new();
+    for (_,b) in c["bindings"].as_object().into_iter().flatten(){
+        let mac=engine::field(b,"mac")?;
+        ensure!(mac.len()==17 && mac.split(':').count()==6 && mac.split(':').all(|s|s.len()==2 && s.bytes().all(|b|b.is_ascii_hexdigit())),"MAC 格式错误");
+        macs.insert(mac.to_owned());
+    }
+    gate("shlii_boot",macs)
+}
+pub fn boot_done()->Result<()>{gate("shlii_boot",Default::default())}
+

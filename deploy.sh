@@ -35,7 +35,7 @@ if [[ ! -x $dir/sing-box ]] || ! "$dir/sing-box" version | grep '^sing-box versi
 fi
 id shlii-panel &>/dev/null || useradd -r -U -M -s /usr/sbin/nologin shlii-panel
 install -d -m700 /var/lib/shlii-exit
-files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@,shlii-catalog}.service /etc/systemd/system/shlii-catalog.timer)
+files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@,shlii-catalog,shlii-boot}.service /etc/systemd/system/shlii-catalog.timer)
 for path in "${files[@]}"; do
  if [[ -e $path || -L $path ]]; then cp -a --parents "$path" "$tmp"; fi
 done
@@ -62,6 +62,18 @@ done
 ln -sfnT shliiexit /usr/local/bin/shlii
 install -m755 install.sh "$dir/install.sh"
 umask 022
+cat >/etc/systemd/system/shlii-boot.service <<'EOF'
+[Unit]
+Description=Protect managed guests until egress policy is loaded
+After=local-fs.target nftables.service
+Before=incus.service incus-startup.service shlii-exit.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shlii-exit boot-guard
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
 cat >/etc/systemd/system/shlii-exit.service <<'EOF'
 [Unit]
 Description=Shlii Incus controller
@@ -144,7 +156,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 systemctl daemon-reload
-systemctl enable shlii-exit
+systemctl enable shlii-exit shlii-boot
 systemctl restart shlii-exit
 for i in {1..60}; do
  if [[ -S /run/shlii-exit/control ]] && systemctl is-active --quiet shlii-exit; then

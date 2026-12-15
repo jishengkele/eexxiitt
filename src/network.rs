@@ -201,6 +201,7 @@ impl Manager {
             cursor: 0,
         };
         let c = m.read()?;
+        guard::emergency(&c)?;
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
         }
@@ -232,6 +233,16 @@ impl Manager {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
             guard::scan(&mut c, rows);
+            if old["holds"]!=c["holds"] || (old["roster"]!=c["roster"] && c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true)) || (c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true) != run("nft",&["list","table","inet","shlii_emergency"],"").is_ok()){
+                let result=guard::emergency(&c);
+                for (id,h) in c["holds"].as_object().into_iter().flatten(){
+                    if !old["holds"][id].is_object(){let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'isolate',?,?)",rusqlite::params![format!("{} {}",id,h["reason"].as_str().unwrap_or("网络异常")),result.is_ok()]);}
+                }
+                c["pending_rules"]=json!(true);
+                self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;
+                guest::sync(&c,false);
+                if let Err(e)=result{eprintln!("紧急隔离失败 {e}");}
+            }
             if let Some(project) = old["enroll"]["project"].as_str() {
                 for row in rows
                     .iter()
@@ -287,6 +298,7 @@ impl Manager {
                 }
             }
             if old != c
+                || c["pending_rules"]==true
                 || split::expired()
                 || (c["bindings"].as_object().unwrap().values().any(|b| {
                     b["held"] == true
@@ -298,6 +310,7 @@ impl Manager {
                 || run("nft", &["list", "table", "inet", "shlii_exit"], "").is_err()
             {
                 apply(&c)?;
+                c.as_object_mut().unwrap().remove("pending_rules");
                 if let Err(err) = self
                     .db
                     .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
@@ -307,6 +320,7 @@ impl Manager {
                 }
             }
         }
+        if run("nft",&["list","table","inet","shlii_boot"],"").is_ok(){guard::boot_done()?;}
         guest::sync(&c, false);
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
@@ -501,7 +515,9 @@ impl Manager {
                 .unwrap_or("")
                 .to_owned()
         };
+        let lookup=op=="guest" && v["target"]=="";
         let result = self.execute(v, candidate);
+        if lookup{return result}
         if matches!(
             op.as_str(),
             "dns"
@@ -515,7 +531,7 @@ impl Manager {
                 | "clients"
                 | "guest"
                 | "govern"
-                | "release_hold"
+                | "release_hold" | "reidentify"
                 | "enroll"
         ) {
             if self
@@ -552,6 +568,7 @@ impl Manager {
         }
         let mut remove = None;
         match op {
+            "reidentify"=>{guard::intervene(&mut c,&v)?;apply(&c)?;}
             "library" => return Ok(policy::library(&c)),
             "diagnose" => return policy::explain(&c, &v),
             "stats" => return Ok(json!({"hits":split::stats()})),
@@ -674,7 +691,7 @@ impl Manager {
                 );
                 if t != "direct" {
                     ensure!(
-                        exits.get(t).is_some_and(|e| e["dedicated"] != true && !matches!(health::state(e,self.reports.get(t)),"故障"|"维护中")
+                        exits.get(t).is_some_and(|e| e["dedicated"] != true && health::state(e,self.reports.get(t))!="故障"
                             && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
                                 .exists()),
                         "出口不可用"
@@ -682,6 +699,10 @@ impl Manager {
                 }
                 if b["target"] == t {
                     return Ok(guest::reply(&old, id,&self.reports));
+                }
+                if t!="direct" {
+                    let e=&old["exits"][t];
+                    health::verify(slot(e),e).context("出口实际检测未通过，原选择未改变")?;
                 }
                 if b["backup"].is_string() {
                     b["home"] = b["target"].clone();
@@ -770,7 +791,7 @@ impl Manager {
                 }
                 ensure!(e["check6"]!=true || engine::supports6(&e),"双栈检测需要配置隧道 IPv6");
                 engine::start(n, &e)?;
-                if (e["monitor"] == true || e["ddns"] == true || op=="replace") && health::verify(n,&e).is_err() {
+                if (e["monitor"] == true || e["ddns"] == true || e["check6"]==true || e["check_udp"]==true || op=="replace") && health::verify(n,&e).is_err() {
                     engine::stop(n, field(&e, "kind")?);
                     bail!("候选出口未通过实际出网探测，未应用")
                 }
@@ -860,7 +881,7 @@ impl Manager {
                     | "replace"
                     | "guest"
                     | "govern"
-                    | "release_hold"
+                    | "release_hold" | "reidentify"
             ) {
                 apply(&old)?
             }
@@ -869,6 +890,9 @@ impl Manager {
                 engine::stop(slot(e), field(e, "kind")?)
             }
             return Err(e.into());
+        }
+        if matches!(op,"release_hold"|"reidentify"){
+            guard::emergency(&c)?;
         }
         if matches!(op, "delete" | "replace") {
             self.retries.remove(name);
@@ -885,7 +909,7 @@ impl Manager {
         }
         if matches!(
             op,
-            "clients" | "bind" | "enroll" | "release_hold" | "default"
+            "clients" | "bind" | "enroll" | "release_hold" | "reidentify" | "default"
         ) {
             guest::sync(&c, false);
         }
