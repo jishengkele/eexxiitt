@@ -21,9 +21,9 @@ pub fn start() {
                 let mut d = db()?;
                 d.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS events(at INTEGER,kind TEXT,subject TEXT,data TEXT);CREATE INDEX IF NOT EXISTS bytime ON events(at);CREATE TABLE IF NOT EXISTS bytes(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));")?;
                 let now = health::stamp();
-                let counters=if kind=="sample"{meter::read().unwrap_or_default()}else{Default::default()};
+                let counters=if kind=="sample"{meter::read().unwrap_or_else(|_|{eprintln!("读取应用计数失败");Default::default()})}else{Default::default()};
                 let t = d.transaction()?;
-                t.execute_batch("CREATE TABLE IF NOT EXISTS cursor_app(app TEXT PRIMARY KEY,boot TEXT,up INTEGER,down INTEGER);CREATE TABLE IF NOT EXISTS daily(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));")?;
+                t.execute_batch("CREATE TABLE IF NOT EXISTS hourly(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));CREATE TABLE IF NOT EXISTS cursor_app(app TEXT PRIMARY KEY,boot TEXT,up INTEGER,down INTEGER);CREATE TABLE IF NOT EXISTS daily(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));")?;
                 if kind == "sample" {
                     t.execute_batch("CREATE TABLE IF NOT EXISTS live(kind TEXT,subject TEXT,up REAL,down REAL,at INTEGER,PRIMARY KEY(kind,subject));DELETE FROM live;")?;
                     let elapsed = now.saturating_sub(tick).max(1) as f64;
@@ -80,7 +80,8 @@ pub fn start() {
                         params![now, kind, id, v.to_string()],
                     )?;
                 }
-                if now > last + 3600 {
+                if now/3600 > last/3600 {
+                    t.execute_batch("INSERT OR REPLACE INTO hourly SELECT at/3600*3600,kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at >= (unixepoch()/3600-696)*3600 AND at<unixepoch()/3600*3600 GROUP BY 1,2,3,4; DELETE FROM hourly WHERE at<unixepoch()-7776000;")?;
                     t.execute_batch("INSERT OR REPLACE INTO daily SELECT at/86400*86400,kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at >= (unixepoch()/86400-29)*86400 AND at<unixepoch()/86400*86400 GROUP BY 1,2,3,4; DELETE FROM daily WHERE at<unixepoch()-31622400;")?;
                     t.execute_batch("DELETE FROM events WHERE at<unixepoch()-7776000 OR (kind='探测' AND at<unixepoch()-2592000);DELETE FROM bytes WHERE at<unixepoch()-2592000;")?;
                     last = now;
@@ -113,6 +114,12 @@ pub fn sample(c: &Value, rows: &[Value]) {
     }
     record("sample", "", &v)
 }
+pub fn note(id:&str,text:&str)->Result<()>{
+ let d=db()?;
+ ensure!(d.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE subject=? AND kind='隔离')",[id],|r|r.get::<_,bool>(0))?,"未找到异常档案");
+ d.execute("INSERT INTO events VALUES(unixepoch(),'处置',?,?)",params![id,json!({"note":text}).to_string()])?;
+ Ok(())
+}
 pub fn query(v: &Value) -> Result<Value> {
     let d = db()?;
     let since =
@@ -122,7 +129,7 @@ pub fn query(v: &Value) -> Result<Value> {
     let kind = v["kind"].as_str().unwrap_or("");
     let events=q.query_map(params![since,name,name,kind,kind],|r|Ok(json!({"at":r.get::<_,u64>(0)?,"kind":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let archive=v["hours"].as_u64().unwrap_or(24)>720;
-    let source=if archive{"(SELECT * FROM daily WHERE at<unixepoch()/86400*86400 UNION ALL SELECT * FROM bytes WHERE at>=unixepoch()/86400*86400)"}else{"bytes"};
+    let source=if archive && v["hours"].as_u64().unwrap_or(24)<=2160{"(SELECT * FROM hourly WHERE at<unixepoch()/3600*3600 UNION ALL SELECT * FROM bytes WHERE at>=unixepoch()/3600*3600)"}else if archive{"(SELECT * FROM daily WHERE at<unixepoch()/86400*86400 UNION ALL SELECT * FROM bytes WHERE at>=unixepoch()/86400*86400)"}else{"bytes"};
     let mut q=d.prepare(&format!("SELECT kind,subject,pool,sum(up),sum(down) FROM {source} WHERE at>=? GROUP BY kind,subject,pool ORDER BY sum(up+down) DESC LIMIT 2000"))?;
     let bytes=q.query_map([since],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?,"pool":r.get::<_,String>(2)?,"up":r.get::<_,u64>(3)?,"down":r.get::<_,u64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let live =
@@ -148,9 +155,10 @@ pub fn query(v: &Value) -> Result<Value> {
             ]))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let diff:i64=d.query_row("SELECT count(*) FROM (SELECT at/86400*86400 AS day,kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at>=(unixepoch()/86400-29)*86400 AND at<unixepoch()/86400*86400 GROUP BY 1,2,3,4 EXCEPT SELECT * FROM daily)",[],|r|r.get(0))?;
     let mut q=d.prepare("SELECT subject,count(*),sum(json_extract(data,'$.error') IS NULL),max(at) FROM events WHERE at>=? AND kind='探测' GROUP BY subject")?;
     let availability=q.query_map([since],|r|Ok((r.get::<_,String>(0)?,json!({"total":r.get::<_,u64>(1)?,"ok":r.get::<_,u64>(2)?,"last":r.get::<_,u64>(3)?}))))?.collect::<rusqlite::Result<serde_json::Map<_,_>>>()?;
     let mut q=d.prepare("SELECT subject,count(*),sum(at>=unixepoch()-604800),max(at) FROM events WHERE kind='隔离' GROUP BY subject")?;
     let risk=q.query_map([],|r|Ok((r.get::<_,String>(0)?,json!({"total":r.get::<_,u64>(1)?,"week":r.get::<_,u64>(2)?,"last":r.get::<_,u64>(3)?}))))?.collect::<rusqlite::Result<serde_json::Map<_,_>>>()?;
-    Ok(json!({"availability":availability,"risk":risk,"events":events,"bytes":bytes,"hits":split::stats(),"live":live,"trend":trend}))
+    Ok(json!({"discrepancies":diff,"availability":availability,"risk":risk,"events":events,"bytes":bytes,"hits":split::stats(),"live":live,"trend":trend}))
 }

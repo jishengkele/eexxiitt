@@ -35,6 +35,12 @@ pub fn check() -> Result<()> {
     println!("{}", run("nft", &["list", "tables"], "")?);
     Ok(())
 }
+fn verify_pin(n:u64,e:&Value,pin:&Value)->Result<()>{
+ if let Some(ip)=pin.as_str(){
+ let checks=health::suite(n,e,false);
+ ensure!(health::passes(e,&checks)&&checks["tcp4"]["ip"]==ip,"实际出口与锁定地址不符");Ok(())
+ }else{health::verify(n,e)}
+}
 fn slot(v: &Value) -> u64 {
     v["slot"].as_u64().unwrap_or_default()
 }
@@ -533,7 +539,7 @@ impl Manager {
                             c["exits"][name]["resolved"] = json!(address);
                             let switch = (|| -> Result<()> {
                                 set(&address)?;
-                                health::verify(n, e)?;
+                                verify_pin(n,e,&c["limits"][name]["pin"])?;
                                 self.db.execute(
                                     "UPDATE state SET data=? WHERE id=1",
                                     [c.to_string()],
@@ -671,7 +677,7 @@ impl Manager {
                     }
                     if !ok
                         && !*tested.entry(backup.to_owned()).or_insert_with(|| {
-                            health::verify(slot(&old["exits"][backup]), &old["exits"][backup])
+                            verify_pin(slot(&old["exits"][backup]), &old["exits"][backup],&old["limits"][backup]["pin"])
                                 .is_ok()
                         })
                     {
@@ -821,7 +827,7 @@ impl Manager {
             ensure!(
                 *tested
                     .entry(t.to_string())
-                    .or_insert_with(|| health::verify(slot(e), e).is_ok()),
+                    .or_insert_with(|| verify_pin(slot(e),e,&old["limits"][t]["pin"]).is_ok()),
                 "出口实际检测未通过"
             );
         }
@@ -860,7 +866,7 @@ impl Manager {
             "case_note"=>{
              let id=field(&v,"id")?;
              ensure!(id.len()<=64,"实例标识错误");
-             metrics::record("处置",id,&json!({"note":field(&v,"note")?}));
+             metrics::note(id,field(&v,"note")?)?;
              return Ok(json!({"ok":true}))
             }
             "rate" => {
@@ -1149,6 +1155,7 @@ impl Manager {
                     ensure!(ops::mode(&old,name)!="maintenance"||old["limits"][name]["to"]=="block"||v["exit"]["protected"].as_bool().unwrap_or(false)==old["exits"][name]["protected"].as_bool().unwrap_or(false),"维护期间不可改变保护类别");
                     ensure!(!old["limits"].as_object().into_iter().flatten().any(|(_,l)|l["mode"]=="maintenance"&&l["to"]==name),"不能替换正在接替维护的出口");
                     let previous = exits.get(name).context("要替换的出口不存在")?;
+                    
                     remove = Some((slot(previous), field(previous, "kind")?));
                 } else {
                     ensure!(!exits.contains_key(name), "出口名称重复");
@@ -1184,7 +1191,7 @@ impl Manager {
                     || e["check6"] == true
                     || e["check_udp"] == true
                     || op == "replace")
-                    && health::verify(n, &e).is_err()
+                    && verify_pin(n,&e,&old["limits"][name]["pin"]).is_err()
                 {
                     engine::stop(n, field(&e, "kind")?);
                     bail!("候选出口未通过实际出网探测，未应用")
