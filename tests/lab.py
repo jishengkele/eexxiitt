@@ -96,14 +96,46 @@ print(s.recv(64).decode())""")
     bind('direct')
     assert all(ping(n) for n in guests)
     print('PASS block, sibling isolation, split, restore',flush=True)
+    cmd('ip -6 addr add 2001:db8:4::1/64 dev sle-lab0 nodad')
+    inside('ip -6 addr add 2001:db8:4::2/64 dev sle-peer nodad')
+    inside('ip -6 addr add 2001:db8:4::9/128 dev sle-peer nodad')
+    inside('ip -6 route add default via 2001:db8:4::1')
+    inside('ip addr add 1.1.1.1/32 dev lo')
+    inside('ip -6 addr add 2606:4700:4700::1111/128 dev lo nodad')
+    proc('python3','-c',"""import socket,select,struct
+socks={}
+for v,ip in [(2,'1.1.1.1'),(10,'2606:4700:4700::1111')]:
+ s=socket.socket(v,2);s.bind((ip,53));socks[s]=v
+while True:
+ for s in select.select(list(socks),[],[])[0]:
+  data,p=s.recvfrom(512)
+  if not data[12:].startswith(b'\\x07example\\x03com\\x00'):continue
+  v=socks[s];addr=socket.inet_pton(v,'192.0.2.2' if v==2 else '2001:db8:4::2')
+  s.sendto(data[:2]+struct.pack('!5H',0x8180,1,1,0,0)+data[12:]+struct.pack('!HHHIH',0xc00c,1 if v==2 else 28,1,10,len(addr))+addr,p)""")
+    proc('python3','-c',"""import socket,http.server
+class S(http.server.ThreadingHTTPServer):address_family=socket.AF_INET6
+class H(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  self.send_response(200);self.end_headers();self.wfile.write(self.client_address[0].encode())
+S(('2001:db8:4::2',8070),H).serve_forever()""")
+    def six(g):
+        return run('incus','exec',g,'--','curl','-g','--noproxy','*','-6','-fsS','--max-time','6','http://[2001:db8:4::2]:8070/',check=False)
+    def dual(expected='2001:db8:4::2'):
+        rpc('bind',target='lab',dual=True,ids=ids,rules=[])
+        for g in guests:
+            assert six(g)==expected,(g,six(g))
+        result=rpc('probe',name='lab')
+        assert all(isinstance(result['checks'].get(k),dict) for k in ['tcp4','tcp6','udp4','udp6']),result
+        print('PASS IPv6 source four guests and healthy TCP/UDP DNS v4+v6')
     key=run('wg','genkey')
     client=run('wg','genkey')
     inside('ip link add wglab type wireguard')
     pub=run('wg','pubkey',data=client)
-    run(*ns,'wg','set','wglab','listen-port','31869','private-key','/dev/stdin','peer',pub,'allowed-ips','10.234.12.2/32',data=key+'\n')
+    run(*ns,'wg','set','wglab','listen-port','31869','private-key','/dev/stdin','peer',pub,'allowed-ips','10.234.12.2/32,fd23:4::2/128',data=key+'\n')
     inside('ip addr add 10.234.12.1/24 dev wglab')
+    inside('ip -6 addr add fd23:4::1/64 dev wglab nodad')
     inside('ip link set wglab up')
-    rpc('create',name='lab',exit=dict(kind='wg',server='192.0.2.2',port=31869,public=run('wg','pubkey',data=key),private=client,address='10.234.12.2/32'))
+    rpc('create',name='lab',exit=dict(kind='wg',server='192.0.2.2',port=31869,public=run('wg','pubkey',data=key),private=client,address='10.234.12.2/32',address6='fd23:4::2/128'))
     bind('lab')
     for g in guests:
         if not ping(g,'10.234.12.1'):
@@ -112,6 +144,7 @@ print(s.recv(64).decode())""")
             print(inside('ip -s link show wglab'))
             print(cmd('nft list table inet shlii_exit')[:1400])
             raise AssertionError('wg ping')
+    if os.getenv('LAB_HEALTH'):dual('fd23:4::2')
     try:delete()
     except RuntimeError:pass
     else:raise AssertionError('deleted bound exit')
@@ -124,6 +157,7 @@ print(s.recv(64).decode())""")
       dict(type='socks',tag='socks',listen='192.0.2.2',listen_port=5932,users=[dict(username='lab',password=password)]),
       dict(type='vless',tag='tcp',listen='192.0.2.2',listen_port=5933,users=[dict(uuid=user)])],
       'outbounds':[{'type':'direct'}]}
+    conf['inbounds'].append(dict(type='shadowsocks',tag='ss6',listen='::',listen_port=5935,method='aes-256-gcm',password=password))
     crt=folder/'tls.pem'
     sk=folder/'tls.key'
     run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=lab.invalid','-addext','subjectAltName=DNS:lab.invalid','-keyout',str(sk),'-out',str(crt))
@@ -135,6 +169,16 @@ print(s.recv(64).decode())""")
     proc(binary,'run','-c',str(path))
     if os.getenv('LAB_HEALTH'):
         dns=Path('/run/shlii-lab-dns/answer')
+        dns.write_text('2001:db8:4::2 STREAM\n')
+        v6node=dict(kind='ss',server='lab.invalid',aaaa=True,port=5935,method='aes-256-gcm',password=password,ddns=True)
+        rpc('create',name='lab',exit=v6node)
+        bind('lab')
+        assert rpc('status')['exits'][0]['resolved']=='2001:db8:4::2'
+        dns.write_text('2001:db8:4::9 STREAM\n')
+        check=rpc('probe',name='lab')
+        assert rpc('status')['exits'][0]['resolved']=='2001:db8:4::9' and probe(guests[0])=='192.0.2.2',check
+        print('PASS DDNS AAAA rotation while bound')
+        bind('direct');delete()
         dns.write_text('192.0.2.2 STREAM\n')
         node=dict(kind='ss',server='lab.invalid',port=5931,method='aes-256-gcm',password=password,ddns=True)
         rpc('create',name='lab',exit=node)
@@ -198,6 +242,7 @@ print(s.recv(64).decode())""")
         udp_probe()
         if os.getenv('LAB_HEALTH'):
             assert rpc('probe',name='lab')['result']['ip']=='192.0.2.2'
+            dual()
         if kind=='ss':
             if os.getenv('LAB_RATE'):
                 for action,cap in [('download',25),('upload',20)]:

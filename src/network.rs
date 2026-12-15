@@ -201,7 +201,7 @@ impl Manager {
             cursor: 0,
         };
         let c = m.read()?;
-        guard::emergency(&c)?;
+        if c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true){guard::emergency(&c)?;}
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
         }

@@ -18,11 +18,12 @@ cleanup(){
 trap cleanup EXIT
 cat >"$d/getent" <<'EOF'
 #!/bin/bash
-if [[ "$*" == 'ahostsv4 lab.invalid' ]];then cat /run/shlii-lab-dns/answer;else exec /usr/bin/getent "$@";fi
+if [[ "$*" == 'ahostsv4 lab.invalid' || "$*" == 'ahostsv6 lab.invalid' ]];then cat /run/shlii-lab-dns/answer;else exec /usr/bin/getent "$@";fi
 EOF
 chmod 700 "$d/getent"
 cat > "$override" <<EOF
 [Service]
+Environment=SHLII_PROBE6_URL=http://[2001:db8:4::2]:8070/
 Environment=SHLII_PROBE_URL=http://192.0.2.2:8070/
 Environment=PATH=$d:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
