@@ -78,7 +78,9 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label v-if="form.kind==='socks5'">用户名（可选）<input v-model="form.username"></label>
 <label v-if="['ss','socks5'].includes(form.kind)">密码<input type="password" v-model="form.password" :required="form.kind==='ss'||!!form.username"></label>
 <label v-if="form.kind.startsWith('vless')">UUID<input type="password" v-model="form.uuid" required></label>
-<template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label></template>
+<template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label>
+<label>自签证书或 CA 公共证书（可选）<textarea v-model.trim="form.certificate" rows="4" maxlength="16384" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>
+<small>仅信任从落地机核对过的 PEM 公共证书，切勿粘贴私钥。留空使用系统信任库。替换时需重新填写。</small></template>
 <template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
 <label><input type="checkbox" v-model="form.monitor"> 定期探测 IPv4 出网</label>
 <label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪 A 记录（含出网探测）</label>

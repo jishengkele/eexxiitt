@@ -2,6 +2,18 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::net::ToSocketAddrs;
 const SB: &str = "/usr/local/lib/shlii-exit/sing-box";
+pub const WG_MTU: u16 = 1380;
+
+fn public_cert(pem: &str) -> Result<&str> {
+    let pem = pem.trim();
+    ensure!(pem.len() <= 16384, "证书过长");
+    let body = pem.strip_prefix("-----BEGIN CERTIFICATE-----")
+        .and_then(|s| s.strip_suffix("-----END CERTIFICATE-----"))
+        .context("请仅粘贴一张 PEM 公共证书")?;
+    let data: String = body.split_whitespace().collect();
+    ensure!(!data.is_empty() && STANDARD.decode(data).is_ok(), "证书编码错误");
+    Ok(pem)
+}
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     let s = v[k].as_str().unwrap_or("");
     ensure!(
@@ -59,6 +71,12 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
                 let sni = field(e, "sni")?;
                 ensure!(hostname(sni), "TLS 名称错误");
                 o["tls"] = json!({"enabled":true,"server_name":sni});
+                if let Some(pem) = e.get("certificate") {
+                    let pem = pem.as_str().context("证书格式错误")?;
+                    if !pem.trim().is_empty() {
+                        o["tls"]["certificate"] = json!(public_cert(pem)?);
+                    }
+                }
                 o["transport"] = json!({"type":"ws","path":field(e,"path")?,"headers":{"Host":e["host"].as_str().filter(|h|!h.is_empty()).unwrap_or(sni)}});
             }
         }
@@ -66,8 +84,10 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
     }
     let dev = format!("sle{n}");
     let addr = format!("198.19.{}.{} /30", n / 64, n % 64 * 4 + 1).replace(' ', "");
+    // The IPv6 route can use a different uplink from the default IPv4 interface.
+    let autodetect = server.parse::<std::net::Ipv6Addr>().is_err();
     Ok(
-        json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":[addr],"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":true,"default_domain_resolver":"local","final":"exit"}}),
+        json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":[addr],"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":autodetect,"default_domain_resolver":"local","final":"exit"}}),
     )
 }
 fn ip(a: &[&str]) -> Result<String> {
@@ -104,7 +124,7 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
         dev,
         "noprefixroute",
     ])?;
-    ip(&["link", "set", dev, "mtu", "1380", "up"])?;
+    ip(&["link", "set", dev, "mtu", &WG_MTU.to_string(), "up"])?;
     Ok(())
 }
 pub fn stop(n: u64, kind: &str) {
@@ -206,6 +226,17 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         stop(n, field(e, "kind")?)
     }
     result
+}
+#[test]
+fn ipv6_and_private_ca() {
+    let mut e = json!({"kind":"vless-ws","server":"2001:db8::1","port":443,"uuid":"test","sni":"example.org","path":"/"});
+    let pem = rcgen::generate_simple_self_signed(vec!["example.org".to_string()]).unwrap().cert.pem();
+    e["certificate"] = json!(pem);
+    let c = config(&e, 1).unwrap();
+    assert_eq!(c["route"]["auto_detect_interface"], false);
+    assert_eq!(c["outbounds"][0]["tls"]["certificate"], pem.trim());
+    e["certificate"] = json!(format!("{pem}-----BEGIN PRIVATE KEY-----"));
+    assert!(config(&e,1).is_err());
 }
 #[test]
 fn policy_precedes_main() {

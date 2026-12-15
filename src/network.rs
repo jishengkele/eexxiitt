@@ -85,7 +85,12 @@ fn rules(cfg: &Value) -> Result<String> {
                     ensure!(n > 0, "出口不存在或已被删除");
                     let m = engine::mark(n);
                     pre += &format!("{key} meta mark set {m} counter return\n");
-                    forward += &format!("{key} oifname != \"sle{n}\" counter drop\n{key} return\n");
+                    forward += &format!("{key} oifname != \"sle{n}\" counter drop\n");
+                    if cfg["exits"][target]["kind"] == "wg" {
+                        let mss = engine::WG_MTU - 40;
+                        forward += &format!("{key} tcp flags & (syn | rst) == syn tcp option maxseg size > {mss} counter tcp option maxseg size set {mss}\n");
+                    }
+                    forward += &format!("{key} return\n");
                     nat.insert(format!("oifname \"sle{n}\" meta mark {m} masquerade\n"));
                 }
             }
@@ -178,7 +183,7 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn next_check(&mut self) -> Result<()> {
+    pub fn next_check(&mut self) -> Result<Duration> {
         let state = self.read()?;
         let monitored: Vec<_> = state["exits"]
             .as_object()
@@ -197,7 +202,7 @@ impl Manager {
             self.cursor = self.cursor.wrapping_add(1);
             self.test_exit(name, e)?;
         }
-        Ok(())
+        Ok(check_interval(monitored.len()))
     }
     fn test_exit(&mut self, name: &str, e: &Value) -> Result<()> {
         let stamp = std::time::SystemTime::now()
@@ -468,6 +473,16 @@ impl Manager {
         Ok(json!({"ok":true}))
     }
 }
+fn check_interval(count: usize) -> Duration {
+    Duration::from_millis((15000 / count.max(1) as u64).max(1000))
+}
+#[test]
+fn schedule() {
+    assert_eq!(check_interval(0), Duration::from_secs(15));
+    assert_eq!(check_interval(1), Duration::from_secs(15));
+    assert_eq!(check_interval(5), Duration::from_secs(3));
+    assert_eq!(check_interval(512), Duration::from_secs(1));
+}
 #[test]
 fn test_policy() {
     let mut c = json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"test"}},"exits":{}});
@@ -477,6 +492,9 @@ fn test_policy() {
     assert!(r.contains("oifname != \"sle1\""));
     assert!(r.contains("ct direction reply return"));
     assert!(!r.contains("flush ruleset"));
+    assert!(!r.contains("maxseg"));
+    c["exits"]["test"]["kind"] = json!("wg");
+    assert!(rules(&c).unwrap().contains("tcp option maxseg size > 1340 counter tcp option maxseg size set 1340"));
     c["bindings"]["x"]["bridge"] = json!("x;drop");
     assert!(rules(&c).is_err())
 }

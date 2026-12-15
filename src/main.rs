@@ -84,7 +84,7 @@ fn serve() -> Result<()> {
     }
     let l = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
-    let mut probe = std::time::Instant::now();
+    let mut probe = std::time::Instant::now() + Duration::from_secs(15);
     let mut last = std::time::Instant::now();
     loop {
         use std::os::fd::AsRawFd;
@@ -94,18 +94,20 @@ fn serve() -> Result<()> {
             revents: 0,
         };
         // Poll a single borrowed listener. No descriptor ownership is transferred.
-        let ready = unsafe { libc::poll(&mut poll, 1, 15000) };
+        let wait = probe.saturating_duration_since(std::time::Instant::now()).as_millis().max(1);
+        let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
         if last.elapsed() >= Duration::from_secs(60) {
             if let Err(e) = manager.reconcile() {
                 eprintln!("同步异常 {e}")
             }
             last = std::time::Instant::now()
         }
-        if probe.elapsed() >= Duration::from_secs(15) {
-            if let Err(err) = manager.next_check() {
-                eprintln!("轮询异常 {err}")
-            }
-            probe = std::time::Instant::now();
+        if std::time::Instant::now() >= probe {
+            let delay = manager.next_check().unwrap_or_else(|err| {
+                eprintln!("轮询异常 {err}");
+                Duration::from_secs(15)
+            });
+            probe = std::time::Instant::now() + delay;
         }
         if ready <= 0 {
             continue;
