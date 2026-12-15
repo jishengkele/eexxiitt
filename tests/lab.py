@@ -2,8 +2,10 @@
 import sys,subprocess as sp,json,os,time,tempfile,secrets,uuid,base64
 from pathlib import Path
 guests=sys.argv[1:]
-assert len(guests)==4
+if not __debug__ or len(guests)!=4:
+    raise SystemExit('Use normal Python with four existing guests')
 os.umask(0o077)
+owned=set()
 def run(*args,data='',check=True):
     p=sp.run(args,input=data,capture_output=True,text=True,timeout=60)
     if check and p.returncode:raise RuntimeError(args[0],p.stderr[:240])
@@ -11,9 +13,12 @@ def run(*args,data='',check=True):
 def rpc(op,**kw):
     v=json.loads(run('shlii-exit','rpc',data=json.dumps(dict(op=op,**kw)),check=False))
     if 'error' in v and not (op=='probe' and 'checked' in v):raise RuntimeError(op,v['error'])
+    if op=='create':owned.add(kw['name'])
+    if op=='delete':owned.discard(kw['name'])
     return v
 state=rpc('status')
-byname={i['name']:i for i in state['instances']}
+project=run('incus','project','get-current').strip()
+byname={i['name']:i for i in state['instances'] if i['project']==project and i['status']=='Running'}
 ids=[byname[n]['id'] for n in guests]
 assert len(set(ids))==4 and all(ids) and not state['exits'] and not state['bindings']
 assert not Path('/run/netns/sle-lab').exists()
@@ -34,11 +39,12 @@ def bind(target,subset=ids,rules=None):rpc('bind',target=target,ids=subset,rules
 def delete():rpc('delete',name='lab')
 tmp=tempfile.TemporaryDirectory()
 folder=Path(tmp.name)
-created=[]
+namespace_created=False
 try:
     print('Direct checks',flush=True)
     assert all(ping(n) for n in guests)
     cmd('ip netns add sle-lab')
+    namespace_created=True
     cmd('ip link add sle-lab0 type veth peer name sle-peer netns sle-lab')
     cmd('ip addr add 192.0.2.1/28 dev sle-lab0')
     cmd('ip link set sle-lab0 up')
@@ -122,12 +128,6 @@ print(s.recv(64).decode())""")
     sk=folder/'tls.key'
     run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=lab.invalid','-addext','subjectAltName=DNS:lab.invalid','-keyout',str(sk),'-out',str(crt))
     conf['inbounds'].append(dict(type='vless',tag='ws',listen='192.0.2.2',listen_port=5934,users=[dict(uuid=user)],transport=dict(type='ws',path='/test'),tls=dict(enabled=True,certificate_path=str(crt),key_path=str(sk))))
-    override=Path('/run/systemd/system/shlii-proxy@1.service.d/lab-ca.conf')
-    assert not override.exists()
-    override.parent.mkdir(exist_ok=True)
-    override.write_text('[Service]\nEnvironment=SSL_CERT_FILE='+str(crt)+'\n')
-    created.append(override)
-    cmd('systemctl daemon-reload')
     path=folder/'config.json'
     binary='/usr/local/lib/shlii-exit/sing-box'
     path.write_text(json.dumps(conf))
@@ -159,7 +159,9 @@ print(s.recv(64).decode())""")
         print('PASS DDNS stale, failed resolution, rejected unreachable, verified rotation')
     for port,kind in enumerate(('ss','socks5','vless','vless-ws'),5931):
         print('Testing',kind,flush=True)
-        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,down_mbps=25,sni='lab.invalid',path='/test'))
+        node=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,down_mbps=25,sni='lab.invalid',path='/test')
+        if kind=='vless-ws':node['certificate']=crt.read_text()
+        rpc('create',name='lab',exit=node)
         assert 'tbf' in cmd('tc qdisc show dev sle1')
         assert 'police' in cmd('tc filter show dev sle1 ingress')
         assert password not in json.dumps(rpc('status'))
@@ -232,11 +234,9 @@ print(s.recv(64).decode())""")
 finally:
     try:
         bind('direct')
-        for e in rpc('status')['exits']:rpc('delete',name=e['name'])
+        for name in sorted(owned):rpc('delete',name=name)
     finally:
         for p in procs:p.terminate();p.wait(timeout=5)
-        run('ip','netns','delete','sle-lab',check=False)
-        for f in created:f.unlink()
-        if created:cmd('systemctl daemon-reload')
+        if namespace_created:run('ip','netns','delete','sle-lab',check=False)
         tmp.cleanup()
         print('cleaned lab',flush=True)
