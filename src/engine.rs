@@ -64,7 +64,10 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
             o["type"] = json!("socks");
             o["version"] = json!("5");
             if e["username"].as_str().is_some_and(|s| !s.is_empty()) {
-                ensure!(field(e,"username")?.len()<=255 && field(e,"password")?.len()<=255, "SOCKS5 用户名及密码各不超过 255 字节");
+                ensure!(
+                    field(e, "username")?.len() <= 255 && field(e, "password")?.len() <= 255,
+                    "SOCKS5 用户名及密码各不超过 255 字节"
+                );
                 o["username"] = json!(field(e, "username")?);
                 o["password"] = json!(field(e, "password")?)
             }

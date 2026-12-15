@@ -22,7 +22,11 @@ impl Retry {
     }
     fn failed(address: String, failures: u32) -> Self {
         let delay = 15u64 << failures.saturating_sub(1).min(3);
-        Self { address, failures, deadline: std::time::Instant::now() + Duration::from_secs(delay) }
+        Self {
+            address,
+            failures,
+            deadline: std::time::Instant::now() + Duration::from_secs(delay),
+        }
     }
 }
 pub fn check() -> Result<()> {
@@ -261,51 +265,64 @@ impl Manager {
                     report["dns"] = json!(address);
                     let retry = self.retries.get(name).filter(|v| v.address == address);
                     let failures = retry.map_or(0, |v| v.failures);
-                    if let Some(left) = retry.and_then(|r| r.remaining(&address, manual, std::time::Instant::now())) {
-                        report["warning"] = json!(format!("候选地址连续失败 {failures} 次，至少 {} 秒后重试",left.as_secs()+1));
+                    if let Some(left) =
+                        retry.and_then(|r| r.remaining(&address, manual, std::time::Instant::now()))
+                    {
+                        report["warning"] = json!(format!(
+                            "候选地址连续失败 {failures} 次，至少 {} 秒后重试",
+                            left.as_secs() + 1
+                        ));
                     } else {
-                    let update = if e["kind"] == "wg" {
-                        let n = slot(e);
-                        let dev = format!("sle{n}");
-                        let key = field(e, "public")?;
-                        let set = |a: &str| {
-                            run(
-                                "wg",
-                                &[
-                                    "set",
-                                    &dev,
-                                    "peer",
-                                    key,
-                                    "endpoint",
-                                    &format!("{}:{}", a, e["port"]),
-                                ],
-                                "",
+                        let update = if e["kind"] == "wg" {
+                            let n = slot(e);
+                            let dev = format!("sle{n}");
+                            let key = field(e, "public")?;
+                            let set = |a: &str| {
+                                run(
+                                    "wg",
+                                    &[
+                                        "set",
+                                        &dev,
+                                        "peer",
+                                        key,
+                                        "endpoint",
+                                        &format!("{}:{}", a, e["port"]),
+                                    ],
+                                    "",
+                                )
+                            };
+                            let mut c = self.read()?;
+                            c["exits"][name]["resolved"] = json!(address);
+                            let switch = (|| -> Result<()> {
+                                set(&address)?;
+                                health::probe(n)?;
+                                self.db.execute(
+                                    "UPDATE state SET data=? WHERE id=1",
+                                    [c.to_string()],
+                                )?;
+                                Ok(())
+                            })();
+                            if switch.is_err() {
+                                set(previous)?;
+                            }
+                            switch
+                        } else {
+                            self.dispatch_with_address(
+                                json!({"op":"replace","name":name,"exit":e}),
+                                Some(&address),
                             )
-                        };
-                        let mut c = self.read()?;
-                        c["exits"][name]["resolved"] = json!(address);
-                        let switch = (|| -> Result<()> {
-                            set(&address)?;
-                            health::probe(n)?;
-                            self.db
-                                .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
-                            Ok(())
-                        })();
-                        if switch.is_err() {
-                            set(previous)?;
-                        }
-                        switch
-                    } else {
-                        self.dispatch_with_address(json!({"op":"replace","name":name,"exit":e}), Some(&address))
                             .map(|_| ())
-                    };
-                    if let Err(err) = update {
-                        self.retries.insert(name.to_owned(),Retry::failed(address, failures.saturating_add(1)));
-                        eprintln!("DDNS {name} 更新未提交 {err}");
-                        report["warning"] = json!("更新失败，保留原地址")
-                    } else {
-                        self.retries.remove(name);
-                    }
+                        };
+                        if let Err(err) = update {
+                            self.retries.insert(
+                                name.to_owned(),
+                                Retry::failed(address, failures.saturating_add(1)),
+                            );
+                            eprintln!("DDNS {name} 更新未提交 {err}");
+                            report["warning"] = json!("更新失败，保留原地址")
+                        } else {
+                            self.retries.remove(name);
+                        }
                     }
                 }
                 Ok(address) => {
@@ -376,7 +393,7 @@ impl Manager {
                 .unwrap_or("")
                 .to_owned()
         };
-        let result = self.execute(v,candidate);
+        let result = self.execute(v, candidate);
         if matches!(
             op.as_str(),
             "create" | "replace" | "bind" | "policy" | "delete" | "sync"
@@ -546,10 +563,10 @@ fn check_interval(count: usize) -> Duration {
 fn candidate_retry_is_address_specific() {
     let r = Retry::failed("192.0.2.1".into(), 40);
     let now = std::time::Instant::now();
-    assert!(r.remaining("192.0.2.1",false,now).unwrap().as_secs() <= 120);
-    assert!(r.remaining("192.0.2.2",false,now).is_none());
-    assert!(r.remaining("192.0.2.1",true,now).is_none());
-    assert!(r.remaining("192.0.2.1",false,r.deadline).is_none());
+    assert!(r.remaining("192.0.2.1", false, now).unwrap().as_secs() <= 120);
+    assert!(r.remaining("192.0.2.2", false, now).is_none());
+    assert!(r.remaining("192.0.2.1", true, now).is_none());
+    assert!(r.remaining("192.0.2.1", false, r.deadline).is_none());
 }
 #[test]
 fn schedule() {

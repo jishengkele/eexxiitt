@@ -25,7 +25,13 @@ pub fn enabled(e: &Value) -> bool {
 }
 
 pub fn restore(n: u64, e: &Value) {
-    if !enabled(e) || ACTIVE.lock().unwrap().get(&n).is_some_and(|task| !task.is_finished()) {
+    if !enabled(e)
+        || ACTIVE
+            .lock()
+            .unwrap()
+            .get(&n)
+            .is_some_and(|task| !task.is_finished())
+    {
         return;
     }
     let result = (|| -> Result<()> {
