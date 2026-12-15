@@ -51,7 +51,7 @@ pub fn configure(c:&mut Value,v:&Value)->Result<()>{
  let alt=&c["exits"][dst];
  ensure!(dst!=n&&alt.is_object()&&mode(c,dst)=="normal"&&(e["dedicated"]==true)==(alt["dedicated"]==true)&&(e["protected"]==true)==(alt["protected"]==true)&&(!engine::supports6(e)||engine::supports6(alt)),"替代出口类别、双栈能力或状态不匹配");
  }
- c["limits"][n]=json!({"mode":m,"pool":pool,"max":max,"reserve":reserve,"weight":weight,"to":dst,"manual":v["manual"]!=false,"auto":v["auto"]!=false,"pinned":v["pinned"]==true});
+ c["limits"][n]=json!({"mode":m,"pool":pool,"max":max,"reserve":reserve,"weight":weight,"to":dst,"manual":v["manual"]!=false,"auto":v["auto"]!=false});
  refresh(c);Ok(())
 }
 pub fn allocate(c:&mut Value,v:&Value,reports:&std::collections::BTreeMap<String,Value>)->Result<Value>{

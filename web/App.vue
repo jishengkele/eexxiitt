@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {ref,computed} from 'vue'
+import Ops from './Ops.vue'
 import Policy from './Policy.vue'
 const dual=ref(false),strict=ref(false)
 const allowed=ref<string[]>([]),project=ref('default'),keep=ref(false),native=ref(false)
@@ -67,10 +68,11 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template>
 <main v-if="ready&&!status" class="login"><small>SHLII / EXIT</small><h1>宿主机管理</h1><p>输入 SSH 终端生成的一次性令牌</p><form @submit.prevent="submit('login',{token:token.trim()})"><input v-model="token" type="password" placeholder="临时 Token" autocomplete="off" required><button :disabled="busy||!token.trim()">验证并进入</button></form><p role="alert">{{msg}}</p></main>
 <main v-if="status"><header><strong>Shlii <i>Exit</i></strong><span :class="{warn:left<300}">授权剩余 {{ttl}}</span><button class="soft" @click="closePanel">关闭面板</button></header>
-<nav><button v-for="x in ['实例管理','落地出口','分流管理','操作记录']" :class="{soft:tab!==x}" @click="tab=x;msg=''">{{x}}</button></nav>
+<nav><button v-for="x in ['运行总览','实例管理','落地出口','健康中心','网络异常','资源池','维护管理','流量统计','分流管理','操作记录']" :class="{soft:tab!==x}" @click="tab=x;msg=''">{{x}}</button></nav>
 <h1>{{tab}}</h1><p role="alert">{{msg}}</p>
 <section><b>{{status.instances.length}} 台实例</b><span>{{Object.keys(status.bindings).length}} 台已接管</span><span>{{status.exits.length}} 个出口</span><button class="soft" @click="submit('sync')" :disabled="busy">同步列表</button></section>
-<Policy v-if="tab==='分流管理'" :api="api" :status="status" :selected="selected"/>
+<Ops v-if="['运行总览','健康中心','网络异常','资源池','维护管理','流量统计'].includes(tab)" :key="tab" :tab="tab" :api="api" :submit="submit" :status="status" :selected="selected" :release="release" :reidentify="reidentify"/>
+<Policy v-else-if="tab==='分流管理'" :api="api" :status="status" :selected="selected"/>
 <template v-else-if="tab==='实例管理'">
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select>
@@ -86,7 +88,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button class="soft" :disabled="busy" @click="submit('status')">刷新状态</button></section>
 <article v-if="Object.keys(status.holds||{}).length"><b>网络异常隔离</b><p>已接管实例暂停主动出网。撤销切换凭据并尝试卸载 out。修复后人工复核，解除时恢复原绑定，自助权限需重新授权。</p><p v-for="(h,k) in status.holds">{{status.instances.find(i=>i.id===k)?.name||k}} · {{h.reason}} · {{status.clients?.[k]}} <button class="soft" :disabled="busy" @click="release(String(k))">复核并解除</button> <button v-if="status.bindings[k]" :disabled="busy" class="soft" @click="reidentify(String(k))">重新登记身份</button></p></article>
 <details><summary>用户自助出口 · out 权限与安装</summary>
-<p>正常实例自动预装只读 out。指定已接管的实例，授权列表须包含当前出口。用户只能切换默认出口。应用专用出口不可授权。</p>
+<section><button class="soft" v-for="pool in new Set(status.exits.map(e=>status.limits?.[e.name]?.pool).filter(Boolean))" @click="allowed=Array.from(new Set([...allowed,...status.exits.filter(e=>!e.dedicated&&status.limits?.[e.name]?.pool===pool).map(e=>e.name)]))">加入当前池成员 · {{pool}}</button></section><p>正常实例自动预装只读 out。指定已接管的实例，授权列表须包含当前出口。用户只能切换默认出口。应用专用出口不可授权。</p>
 <section><label v-for="n in ['direct',...status.exits.filter(e=>!e.dedicated).map(e=>e.name)]"><input type="checkbox" :value="n" v-model="allowed">{{label(n)}}</label></section>
 <section><button :disabled="busy||!selected.length||!allowed.length" @click="clients()">安装 / 重签 out</button><button class="soft" :disabled="busy||!selected.length" @click="clients(true)">撤销自助切换</button></section>
 <details><summary>按项目自动接管（默认关闭）</summary><p>适用于现有和未来的未接管实例，使用上方勾选的允许列表及当前选择的默认出口。已手动撤销的实例跳过。</p>

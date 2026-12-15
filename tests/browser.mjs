@@ -50,6 +50,11 @@ try{
  await page.getByRole('button',{name:'取消',exact:true}).click()
  await page.getByRole('button',{name:'应用规则库'}).click()
  await page.getByPlaceholder('自定义应用名称').waitFor()
+ for(const tab of ['运行总览','健康中心','网络异常','资源池','维护管理','流量统计']){
+  await page.getByRole('button',{name:tab,exact:true}).click()
+  await page.locator('.cards').waitFor()
+  await page.getByText('历史记录 · 最近 500 条').waitFor()
+ }
  assert.deepEqual(errors,[])
  console.log('Chromium HTTPS login, reload, inventory, exit form passed')
 }finally{await browser.close()}
