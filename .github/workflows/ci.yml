@@ -39,13 +39,13 @@ jobs:
           for script in shliiexit install.sh deploy.sh; do bash -n "$script"; done
           mkdir package
           cp target/release/shlii-exit package/shlii-exit-linux-amd64
-          cp install.sh deploy.sh shliiexit package/
+          cp install.sh deploy.sh shliiexit catalog.py apps.json V2FLY-LICENSE.txt package/
           cp target/x86_64-unknown-linux-musl/release/out package/out-linux-amd64
           version="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$version"; fi
           cd package
           echo "$version" > VERSION
-          sha256sum out-linux-amd64 VERSION install.sh deploy.sh shliiexit shlii-exit-linux-amd64 > SHA256SUMS
+          sha256sum apps.json catalog.py V2FLY-LICENSE.txt out-linux-amd64 VERSION install.sh deploy.sh shliiexit shlii-exit-linux-amd64 > SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -68,5 +68,5 @@ jobs:
         run: |
           sha256sum -c --strict SHA256SUMS
           test "$(cat VERSION)" = "$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Shlii Exit $GITHUB_REF_NAME" --notes 'Linux amd64 测试版。按 README 安装，输入 shliiexit 进入管理菜单，更新前自动备份已有数据库。' out-linux-amd64 VERSION SHA256SUMS install.sh deploy.sh shliiexit shlii-exit-linux-amd64
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Shlii Exit $GITHUB_REF_NAME" --notes 'Linux amd64 测试版。按 README 安装，输入 shliiexit 进入管理菜单，更新前自动备份已有数据库。' apps.json catalog.py V2FLY-LICENSE.txt out-linux-amd64 VERSION SHA256SUMS install.sh deploy.sh shliiexit shlii-exit-linux-amd64
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

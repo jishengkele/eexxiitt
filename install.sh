@@ -18,6 +18,7 @@ echo "拉取 Shlii Exit $tag"
 get "download/$tag/SHA256SUMS" SHA256SUMS
 files=(VERSION deploy.sh install.sh shliiexit shlii-exit-linux-amd64)
 if grep -q '  out-linux-amd64$' SHA256SUMS; then files+=(out-linux-amd64); fi
+if grep -q '  apps.json$' SHA256SUMS; then files+=(apps.json catalog.py V2FLY-LICENSE.txt); fi
 for name in "${files[@]}"; do
  get "download/$tag/$name" "$name"
 done

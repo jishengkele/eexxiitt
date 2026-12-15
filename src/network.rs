@@ -44,6 +44,7 @@ fn valid(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 fn rules(cfg: &Value) -> Result<String> {
+    policy::compile(cfg)?;
     for g in cfg["clients"].as_object().into_iter().flatten().map(|(_,g)|g){
         for n in g["allowed"].as_array().context("授权列表格式错误")?{
             let name=n.as_str().context("授权出口无效")?;
@@ -152,8 +153,7 @@ fn rules(cfg: &Value) -> Result<String> {
 }
 fn apply(c: &Value) -> Result<()> {
     let r = rules(c)?;
-    run("nft", &["-f", "-"], &r)?;
-    Ok(())
+    split::apply(c,r)
 }
 impl Manager {
     pub fn open() -> Result<Self> {
@@ -166,7 +166,11 @@ impl Manager {
             retries: Default::default(),
             cursor: 0,
         };
-        let c = m.read()?;
+        let mut c = m.read()?;
+        if c["bad"].is_object(){
+            c["bad"]=json!({});
+            m.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;
+        }
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
         }
@@ -247,6 +251,7 @@ impl Manager {
             .iter()
             .filter(|(name, e)| {
                 e["monitor"] == true
+                    || policy::uses(&state,name)
                     || e["ddns"] == true
                     || state["bindings"].as_object().unwrap().values().any(|b| {
                         b["target"].as_str() == Some(name.as_str()) && b["backup"].is_string()
@@ -357,6 +362,7 @@ impl Manager {
         if count >= 2 {
             let old = self.read()?;
             let mut c = old.clone();
+            if policy::uses(&old,name){c["bad"][name]=json!(!ok);}
             let mut tested = std::collections::BTreeMap::new();
             for b in c["bindings"].as_object_mut().unwrap().values_mut() {
                 if b["target"] != name || (b["failed_over"] == true) != ok {
@@ -432,6 +438,20 @@ impl Manager {
         let exits = old["exits"].as_object().unwrap();
         let mut remove = None;
         match op {
+            "library"=>return Ok(policy::library(&c)),
+            "diagnose"=>return policy::explain(&c,&v),
+            "stats"=>return Ok(json!({"hits":split::stats()})),
+            "refresh_catalog"=>{
+                let script=std::env::var("SHLII_CATALOG").unwrap_or_else(|_|"/usr/local/lib/shlii-exit/catalog.py".into());
+                run("python3",&[&script],"")?;
+                return Ok(policy::library(&c))
+            }
+            "govern"|"preview"=>{
+                policy::configure(&mut c,&v)?;
+                let (_,result)=policy::compile(&c)?;
+                if op=="preview"{return Ok(result)}
+                apply(&c)?;
+            }
             "probe" => {
                 self.test_exit(name, exits.get(name).context("未知出口")?, true)?;
                 return Ok(self.reports[name].clone());
@@ -440,7 +460,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
@@ -557,7 +577,7 @@ impl Manager {
                 let target = field(&v, "target")?;
                 for id in ids {
                     let key = id.as_str().filter(|s| !s.is_empty()).context("缺少 UUID")?;
-                    if target == "direct" && v["rules"].as_array().is_none_or(Vec::is_empty) {
+                    if target == "direct" && v["managed"]!=true && v["rules"].as_array().is_none_or(Vec::is_empty) {
                         if let Some(clients)=c["clients"].as_object_mut(){clients.remove(key);}
                         c["bindings"].as_object_mut().unwrap().remove(key);
                         continue;

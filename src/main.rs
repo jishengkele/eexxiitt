@@ -12,6 +12,8 @@ mod guest;
 mod health;
 mod network;
 mod panel;
+mod policy;
+mod split;
 mod relay;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";

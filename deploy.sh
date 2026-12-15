@@ -35,7 +35,7 @@ if [[ ! -x $dir/sing-box ]] || ! "$dir/sing-box" version | grep '^sing-box versi
 fi
 id shlii-panel &>/dev/null || useradd -r -U -M -s /usr/sbin/nologin shlii-panel
 install -d -m700 /var/lib/shlii-exit
-files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@}.service)
+files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@}.service)
 for path in "${files[@]}"; do
  if [[ -e $path || -L $path ]]; then cp -a --parents "$path" "$tmp"; fi
 done
@@ -52,6 +52,7 @@ rollback() {
 }
 trap rollback ERR
 install -m755 out-linux-amd64 "$dir/out"
+install -m644 apps.json catalog.py V2FLY-LICENSE.txt "$dir/"
 for file in shliiexit shlii-exit; do
  source=$file
  if [[ $file == shlii-exit ]];then source=shlii-exit-linux-amd64;fi

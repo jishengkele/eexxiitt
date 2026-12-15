@@ -1,0 +1,933 @@
+{
+  "openai_chatgpt": {
+    "name": "OpenAI / ChatGPT",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "ai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "oaistatsig.com",
+      "oaiusercontent.com",
+      "openai.com",
+      "openaimerge.com",
+      "sora.com"
+    ],
+    "networks": []
+  },
+  "anthropic_claude": {
+    "name": "Anthropic / Claude",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "anthropic.com",
+      "clau.de",
+      "claude.ai",
+      "claude.com",
+      "claudemcpclient.com",
+      "claudemcpcontent.com",
+      "claudeusercontent.com"
+    ],
+    "networks": []
+  },
+  "google_gemini": {
+    "name": "Google Gemini",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "=ai.google.dev",
+      "=aistudio.google.com",
+      "=alkalimakersuite-pa.clients6.google.com",
+      "=bard.google.com",
+      "=gemini.google.com",
+      "=generativelanguage.googleapis.com",
+      "=makersuite.google.com",
+      "=notebooklm.google.com",
+      "=proactivebackend-pa.googleapis.com",
+      "generativeai.google",
+      "notebooklm.google"
+    ],
+    "networks": []
+  },
+  "microsoft_copilot": {
+    "name": "Microsoft Copilot",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "=edgeservices.bing.com",
+      "=sydney.bing.com",
+      "copilot.cloud.microsoft",
+      "copilot.microsoft.com"
+    ],
+    "networks": []
+  },
+  "github_copilot": {
+    "name": "GitHub Copilot",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "=api.githubcopilot.com",
+      "=copilot-proxy.githubusercontent.com",
+      "githubcopilot.com"
+    ],
+    "networks": []
+  },
+  "perplexity": {
+    "name": "Perplexity",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "perplexity.ai",
+      "pplx.ai"
+    ],
+    "networks": []
+  },
+  "xai_grok": {
+    "name": "xAI / Grok",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "grok.com",
+      "x.ai"
+    ],
+    "networks": []
+  },
+  "deepseek": {
+    "name": "DeepSeek",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "deepseek.ai",
+      "deepseek.com"
+    ],
+    "networks": []
+  },
+  "meta_ai": {
+    "name": "Meta AI",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "meta.ai"
+    ],
+    "networks": []
+  },
+  "cursor": {
+    "name": "Cursor",
+    "category": "人工智能与 AI 工具",
+    "domains": [
+      "cursor-cdn.com",
+      "cursor.com",
+      "cursor.sh",
+      "cursorapi.com"
+    ],
+    "networks": []
+  },
+  "x_twitter": {
+    "name": "X（原 Twitter）",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "periscope.tv",
+      "pscp.tv",
+      "t.co",
+      "tweetdeck.com",
+      "twimg.co",
+      "twimg.com",
+      "twitpic.com",
+      "twitter.com",
+      "twitteroauth.com",
+      "twitterstat.us",
+      "twtrdns.net",
+      "twttr.com",
+      "twttr.net",
+      "twvid.com",
+      "x.com"
+    ],
+    "networks": []
+  },
+  "facebook_messenger": {
+    "name": "Facebook / Messenger",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "facebook.com",
+      "facebook.net",
+      "fb.com",
+      "fb.me",
+      "fbcdn.com",
+      "fbcdn.net",
+      "fbsbx.com",
+      "messenger.com"
+    ],
+    "networks": []
+  },
+  "instagram": {
+    "name": "Instagram",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "cdninstagram.com",
+      "instagr.am",
+      "instagram.com"
+    ],
+    "networks": []
+  },
+  "threads": {
+    "name": "Threads",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "threads.net"
+    ],
+    "networks": []
+  },
+  "tiktok": {
+    "name": "TikTok",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "ibytedtos.com",
+      "muscdn.com",
+      "musical.ly",
+      "tiktok.com",
+      "tiktokcdn-us.com",
+      "tiktokcdn.com",
+      "tiktokv.com"
+    ],
+    "networks": []
+  },
+  "snapchat": {
+    "name": "Snapchat",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "sc-cdn.net",
+      "snap.com",
+      "snapchat.com",
+      "snapkit.com"
+    ],
+    "networks": []
+  },
+  "whatsapp": {
+    "name": "WhatsApp",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "wa.me",
+      "whatsapp.biz",
+      "whatsapp.com",
+      "whatsapp.net"
+    ],
+    "networks": []
+  },
+  "telegram": {
+    "name": "Telegram",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "t.me",
+      "tdesktop.com",
+      "telegra.ph",
+      "telegram-cdn.org",
+      "telegram.me",
+      "telegram.org",
+      "telesco.pe"
+    ],
+    "networks": [
+      "149.154.160.0/20",
+      "185.76.151.0/24",
+      "91.105.192.0/23",
+      "91.108.12.0/22",
+      "91.108.16.0/22",
+      "91.108.20.0/22",
+      "91.108.4.0/22",
+      "91.108.56.0/22",
+      "91.108.8.0/22",
+      "2001:67c:4e8::/48",
+      "2001:b28:f23c::/48",
+      "2001:b28:f23d::/48",
+      "2001:b28:f23f::/48",
+      "2a0a:f280::/32"
+    ]
+  },
+  "discord": {
+    "name": "Discord",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "dis.gd",
+      "discord.com",
+      "discord.gg",
+      "discord.media",
+      "discordapp.com",
+      "discordapp.net",
+      "discordcdn.com",
+      "discordstatus.com"
+    ],
+    "networks": []
+  },
+  "signal": {
+    "name": "Signal",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "signal.art",
+      "signal.group",
+      "signal.org",
+      "whispersystems.org"
+    ],
+    "networks": []
+  },
+  "line": {
+    "name": "LINE",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "lin.ee",
+      "line-apps.com",
+      "line-cdn.net",
+      "line-scdn.net",
+      "line.me"
+    ],
+    "networks": []
+  },
+  "kakaotalk": {
+    "name": "KakaoTalk",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "kakao.co.kr",
+      "kakao.com",
+      "kakaocdn.net",
+      "kakaocorp.com",
+      "kakaotalk.com"
+    ],
+    "networks": []
+  },
+  "google_chat": {
+    "name": "Google Chat",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "=chat.google.com",
+      "=chat.googleusercontent.com"
+    ],
+    "networks": []
+  },
+  "zalo": {
+    "name": "Zalo",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "zalo.me",
+      "zaloapp.com"
+    ],
+    "networks": []
+  },
+  "viber": {
+    "name": "Viber",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "viber.com"
+    ],
+    "networks": []
+  },
+  "imo": {
+    "name": "imo",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "imo.im",
+      "imoapp.com"
+    ],
+    "networks": []
+  },
+  "botim": {
+    "name": "BOTIM",
+    "category": "社交媒体与即时通讯",
+    "domains": [
+      "botim.com",
+      "botim.me"
+    ],
+    "networks": []
+  },
+  "tinder": {
+    "name": "Tinder",
+    "category": "交友与社交发现",
+    "domains": [
+      "gotinder.com",
+      "tinder.com",
+      "tinderstatic.com"
+    ],
+    "networks": []
+  },
+  "bumble": {
+    "name": "Bumble",
+    "category": "交友与社交发现",
+    "domains": [
+      "bumble.com",
+      "bumblecdn.com"
+    ],
+    "networks": []
+  },
+  "hinge": {
+    "name": "Hinge",
+    "category": "交友与社交发现",
+    "domains": [
+      "hinge.co",
+      "hinge.com"
+    ],
+    "networks": []
+  },
+  "badoo": {
+    "name": "Badoo",
+    "category": "交友与社交发现",
+    "domains": [
+      "badoo.com",
+      "badoocdn.com"
+    ],
+    "networks": []
+  },
+  "tantan": {
+    "name": "Tantan",
+    "category": "交友与社交发现",
+    "domains": [
+      "tantanapp.com"
+    ],
+    "networks": []
+  },
+  "momo": {
+    "name": "Momo",
+    "category": "交友与社交发现",
+    "domains": [
+      "immomo.com"
+    ],
+    "networks": []
+  },
+  "soul": {
+    "name": "Soul",
+    "category": "交友与社交发现",
+    "domains": [
+      "soulapp.cn"
+    ],
+    "networks": []
+  },
+  "litmatch": {
+    "name": "Litmatch",
+    "category": "交友与社交发现",
+    "domains": [
+      "litmatchapp.com"
+    ],
+    "networks": []
+  },
+  "okcupid": {
+    "name": "OkCupid",
+    "category": "交友与社交发现",
+    "domains": [
+      "okccdn.com",
+      "okcupid.com"
+    ],
+    "networks": []
+  },
+  "match": {
+    "name": "Match",
+    "category": "交友与社交发现",
+    "domains": [
+      "match.com",
+      "matchcdn.com"
+    ],
+    "networks": []
+  },
+  "plenty_of_fish": {
+    "name": "Plenty of Fish",
+    "category": "交友与社交发现",
+    "domains": [
+      "plentyoffish.com",
+      "pof.com"
+    ],
+    "networks": []
+  },
+  "grindr": {
+    "name": "Grindr",
+    "category": "交友与社交发现",
+    "domains": [
+      "grindr.com",
+      "grindr.mobi"
+    ],
+    "networks": []
+  },
+  "teamviewer": {
+    "name": "TeamViewer",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "teamviewer.cn",
+      "teamviewer.com",
+      "teamviewer.us"
+    ],
+    "networks": []
+  },
+  "anydesk": {
+    "name": "AnyDesk",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "anydesk.com"
+    ],
+    "networks": []
+  },
+  "rustdesk": {
+    "name": "RustDesk",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "rustdesk.com"
+    ],
+    "networks": []
+  },
+  "connectwise_screenconnect": {
+    "name": "ConnectWise ScreenConnect",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "connectwise.com",
+      "screenconnect.com"
+    ],
+    "networks": []
+  },
+  "splashtop": {
+    "name": "Splashtop",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "splashtop.com",
+      "splashtop.eu"
+    ],
+    "networks": []
+  },
+  "logmein_goto": {
+    "name": "LogMeIn / GoTo",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "goto.com",
+      "gotomeeting.com",
+      "logmein.com"
+    ],
+    "networks": []
+  },
+  "zoho_assist": {
+    "name": "Zoho Assist",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "zohoassist.com"
+    ],
+    "networks": []
+  },
+  "chrome_remote_desktop": {
+    "name": "Chrome Remote Desktop",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "=remotedesktop.google.com"
+    ],
+    "networks": []
+  },
+  "microsoft_quick_assist": {
+    "name": "Microsoft Quick Assist",
+    "category": "远程控制与技术支持工具",
+    "domains": [
+      "=remoteassistance.support.services.microsoft.com"
+    ],
+    "networks": []
+  },
+  "paypal": {
+    "name": "PayPal",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "paypal.com",
+      "paypal.me",
+      "paypalobjects.com"
+    ],
+    "networks": []
+  },
+  "cash_app": {
+    "name": "Cash App",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "cash.app",
+      "cashapp.com"
+    ],
+    "networks": []
+  },
+  "zelle": {
+    "name": "Zelle",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "zelle.com",
+      "zellepay.com"
+    ],
+    "networks": []
+  },
+  "venmo": {
+    "name": "Venmo",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "venmo.com"
+    ],
+    "networks": []
+  },
+  "wise_transferwise": {
+    "name": "Wise / TransferWise",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "transferwise.com",
+      "wise.com"
+    ],
+    "networks": []
+  },
+  "revolut": {
+    "name": "Revolut",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "revolut.com"
+    ],
+    "networks": []
+  },
+  "skrill": {
+    "name": "Skrill",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "skrill.com"
+    ],
+    "networks": []
+  },
+  "neteller": {
+    "name": "Neteller",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "neteller.com"
+    ],
+    "networks": []
+  },
+  "payoneer": {
+    "name": "Payoneer",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "payoneer.com"
+    ],
+    "networks": []
+  },
+  "western_union": {
+    "name": "Western Union",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "westernunion.com"
+    ],
+    "networks": []
+  },
+  "moneygram": {
+    "name": "MoneyGram",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "moneygram.com"
+    ],
+    "networks": []
+  },
+  "paysafecard": {
+    "name": "Paysafecard",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "paysafecard.com"
+    ],
+    "networks": []
+  },
+  "remitly": {
+    "name": "Remitly",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "remitly.com"
+    ],
+    "networks": []
+  },
+  "airwallex": {
+    "name": "Airwallex",
+    "category": "支付、汇款与数字银行",
+    "domains": [
+      "airwallex.com"
+    ],
+    "networks": []
+  },
+  "binance": {
+    "name": "Binance（含 Wallet / Pay）",
+    "category": "加密货币交易所",
+    "domains": [
+      "binance.com",
+      "binance.info",
+      "binance.me",
+      "binance.us",
+      "bnbstatic.com",
+      "bntrace.com"
+    ],
+    "networks": []
+  },
+  "coinbase": {
+    "name": "Coinbase（含 Wallet / Payments）",
+    "category": "加密货币交易所",
+    "domains": [
+      "coinbase.com",
+      "coinbaseassets.com"
+    ],
+    "networks": []
+  },
+  "okx": {
+    "name": "OKX（含 Wallet）",
+    "category": "加密货币交易所",
+    "domains": [
+      "okcoin.com",
+      "okx.com"
+    ],
+    "networks": []
+  },
+  "bybit": {
+    "name": "Bybit",
+    "category": "加密货币交易所",
+    "domains": [
+      "bybit.com",
+      "bybitglobal.com",
+      "bytick.com"
+    ],
+    "networks": []
+  },
+  "bitget": {
+    "name": "Bitget（含 Wallet）",
+    "category": "加密货币交易所",
+    "domains": [
+      "bitget.com",
+      "bitgetapp.com"
+    ],
+    "networks": []
+  },
+  "htx_huobi": {
+    "name": "HTX / Huobi",
+    "category": "加密货币交易所",
+    "domains": [
+      "htx.com",
+      "huobi.com"
+    ],
+    "networks": []
+  },
+  "kraken": {
+    "name": "Kraken",
+    "category": "加密货币交易所",
+    "domains": [
+      "kraken.com",
+      "kraken.tech"
+    ],
+    "networks": []
+  },
+  "kucoin": {
+    "name": "KuCoin",
+    "category": "加密货币交易所",
+    "domains": [
+      "kucoin.com",
+      "kucoin.plus"
+    ],
+    "networks": []
+  },
+  "gate_io": {
+    "name": "Gate.io",
+    "category": "加密货币交易所",
+    "domains": [
+      "gate.com",
+      "gate.io"
+    ],
+    "networks": []
+  },
+  "crypto_com": {
+    "name": "Crypto.com（含 Onchain / Pay）",
+    "category": "加密货币交易所",
+    "domains": [
+      "crypto.com",
+      "crypto.org"
+    ],
+    "networks": []
+  },
+  "mexc": {
+    "name": "MEXC",
+    "category": "加密货币交易所",
+    "domains": [
+      "mexc.co",
+      "mexc.com"
+    ],
+    "networks": []
+  },
+  "gemini_exchange": {
+    "name": "Gemini Exchange",
+    "category": "加密货币交易所",
+    "domains": [
+      "gemini.com"
+    ],
+    "networks": []
+  },
+  "bitstamp": {
+    "name": "Bitstamp",
+    "category": "加密货币交易所",
+    "domains": [
+      "bitstamp.com",
+      "bitstamp.net"
+    ],
+    "networks": []
+  },
+  "bitfinex": {
+    "name": "Bitfinex",
+    "category": "加密货币交易所",
+    "domains": [
+      "bitfinex.com"
+    ],
+    "networks": []
+  },
+  "upbit": {
+    "name": "Upbit",
+    "category": "加密货币交易所",
+    "domains": [
+      "upbit.com"
+    ],
+    "networks": []
+  },
+  "bithumb": {
+    "name": "Bithumb",
+    "category": "加密货币交易所",
+    "domains": [
+      "bithumb.com"
+    ],
+    "networks": []
+  },
+  "coinex": {
+    "name": "CoinEx",
+    "category": "加密货币交易所",
+    "domains": [
+      "coinex.com"
+    ],
+    "networks": []
+  },
+  "metamask": {
+    "name": "MetaMask",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "metamask.io"
+    ],
+    "networks": []
+  },
+  "trust_wallet": {
+    "name": "Trust Wallet",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "trustwallet.com"
+    ],
+    "networks": []
+  },
+  "tronlink": {
+    "name": "TronLink",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "tronlink.info",
+      "tronlink.org"
+    ],
+    "networks": []
+  },
+  "phantom": {
+    "name": "Phantom",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "phantom.app",
+      "phantom.com"
+    ],
+    "networks": []
+  },
+  "ledger": {
+    "name": "Ledger",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "ledger.com",
+      "ledgerwallet.com"
+    ],
+    "networks": []
+  },
+  "trezor": {
+    "name": "Trezor",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "trezor.io"
+    ],
+    "networks": []
+  },
+  "exodus": {
+    "name": "Exodus",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "exodus.com"
+    ],
+    "networks": []
+  },
+  "blockchain_com": {
+    "name": "Blockchain.com",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "blockchain.com",
+      "blockchain.info"
+    ],
+    "networks": []
+  },
+  "tokenpocket": {
+    "name": "TokenPocket",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "tokenpocket.pro"
+    ],
+    "networks": []
+  },
+  "imtoken": {
+    "name": "imToken",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "imtoken.com",
+      "token.im"
+    ],
+    "networks": []
+  },
+  "safe_gnosis_safe": {
+    "name": "Safe / Gnosis Safe",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "gnosis-safe.io",
+      "safe.global"
+    ],
+    "networks": []
+  },
+  "uniswap": {
+    "name": "Uniswap",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "uniswap.org"
+    ],
+    "networks": []
+  },
+  "pancakeswap": {
+    "name": "PancakeSwap",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "pancakeswap.finance"
+    ],
+    "networks": []
+  },
+  "oneinch": {
+    "name": "1inch",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "1inch.io"
+    ],
+    "networks": []
+  },
+  "bitpay": {
+    "name": "BitPay",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "bitpay.com"
+    ],
+    "networks": []
+  },
+  "moonpay": {
+    "name": "MoonPay",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "moonpay.com"
+    ],
+    "networks": []
+  },
+  "ramp_network": {
+    "name": "Ramp Network",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "ramp.network"
+    ],
+    "networks": []
+  },
+  "transak": {
+    "name": "Transak",
+    "category": "加密货币钱包与链上应用",
+    "domains": [
+      "transak.com"
+    ],
+    "networks": []
+  }
+}
