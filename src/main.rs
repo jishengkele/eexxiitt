@@ -64,6 +64,16 @@ fn list() -> Result<Value> {
                     }
                 }
             }
+            row["port"] = cfg[format!("volatile.{key}.host_name")].clone();
+            if let Some(n) = i["state"]["network"].as_object() {
+                for dev in n.values().filter(|dev| dev["hwaddr"] == mac) {
+                    if let Some(a) = dev["addresses"].as_array() {
+                        if let Some(addr) = a.iter().find(|a| a["family"] == "inet6" && a["scope"] == "global") {
+                            row["ip6"] = addr["address"].clone();
+                        }
+                    }
+                }
+            }
             row["ip"] = json!(ip);
             row["mac"] = json!(mac);
             row["bridge"] = json!(bridge);

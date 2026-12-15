@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {ref,computed} from 'vue'
 import Policy from './Policy.vue'
+const dual=ref(false),strict=ref(false)
 const allowed=ref<string[]>([]),project=ref('default'),keep=ref(false),native=ref(false)
 function clients(clear=false){
  if(confirm((clear?'撤销并移除 out':'安装或更新 out，重新签发凭据')+' · '+selected.value.length+' 台？'))submit('clients',{ids:selected.value,allowed:clear?[]:allowed.value})
@@ -39,7 +40,7 @@ async function submit(op:string,data:any={}){
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
 function bind(){
- if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 DNS 设置与 IPv4 分流规则？有规则或启用代理时将阻断主动 IPv6，纯直连按勾选项处理。'))submit('bind',{managed:keep.value,native:keep.value&&native.value,ids:selected.value,target:target.value,dns:['direct','block'].includes(target.value)?'':dns.value.trim(),backup:['direct','block'].includes(target.value)?'':backup.value,rules:rules.value})
+ if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 DNS 设置与 IPv4 分流规则？新配置会覆盖双栈及严格模式设置。严格模式未命中许可的连接将被阻断。'))submit('bind',{dual:dual.value,strict:strict.value,managed:keep.value,native:keep.value&&native.value,ids:selected.value,target:target.value,dns:['direct','block'].includes(target.value)?'':dns.value.trim(),backup:['direct','block'].includes(target.value)?'':backup.value,rules:rules.value})
 }
 function replaceExit(e:any){
  name.value=e.name
@@ -68,7 +69,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label v-if="!['direct','block'].includes(target)">出口 DNS（可选）<input v-model="dns" placeholder="IPv4 地址，留空保持系统解析"></label>
 <small v-if="dns&&!['direct','block'].includes(target)">TCP/UDP 53 优先走当前主备出口，会覆盖内网 DNS 和 CIDR 规则。请确保出口支持 UDP。</small>
 <small v-if="backup">主出口将定期访问 Cloudflare 测试，连续两次失败后尝试备用，连续两次恢复后回切。</small>
-<button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
+<label><input type="checkbox" v-model="dual">双栈分流（要求实例和出口支持 IPv6）</label><label><input type="checkbox" v-model="strict">严格白名单</label><p v-if="strict">仅允许已匹配的应用虚拟地址。禁止未知域名、原始地址、853 和 UDP 443。先配置应用许可，避免实例断网。不能鉴别同地址隧道内的加密内容。</p><button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
 <section>
 <label v-if="target==='direct'"><input type="checkbox" v-model="keep">直连仍受管</label><label v-if="keep&&target==='direct'"><input type="checkbox" v-model="native">无 DNS 和分流规则时保留原生双栈</label>
 <button class="soft" :disabled="busy||!selected.length" @click="submit('default',{ids:selected,target,backup:['direct','block'].includes(target)?'':backup})">仅改默认与备用</button>
@@ -84,7 +85,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section v-for="(r,i) in rules"><input v-model="r.cidr" placeholder="192.0.2.0/24"><select v-model="r.target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button class="soft" @click="rules.splice(i,1)">移除</button></section>
 <button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连、未启用 out、未勾选仍受管且无规则时解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
-<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.native">纯直连保留双栈</small><small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-if="status.bindings[i.id]?.dns">DNS · {{status.bindings[i.id].dns}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}<small v-if="status.allowed?.[i.id]">out · {{status.clients?.[i.id]||'等待同步'}}<br>{{status.allowed[i.id].map(label).join('、')}}</small></td></tr></tbody></table></article>
+<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.dual">双栈 · {{i.ip6}}</small><small v-if="status.bindings[i.id]?.strict">严格白名单</small><small v-if="status.bindings[i.id]?.native">纯直连保留双栈</small><small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-if="status.bindings[i.id]?.dns">DNS · {{status.bindings[i.id].dns}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}<small v-if="status.allowed?.[i.id]">out · {{status.clients?.[i.id]||'等待同步'}}<br>{{status.allowed[i.id].map(label).join('、')}}</small></td></tr></tbody></table></article>
 </template>
 <template v-else-if="tab==='操作记录'">
 <article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
@@ -105,7 +106,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label>
 <label>自签证书或 CA 公共证书（可选）<textarea v-model.trim="form.certificate" rows="4" maxlength="16384" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>
 <small>仅信任从落地机核对过的 PEM 公共证书，切勿粘贴私钥。留空使用系统信任库。替换时需重新填写。</small></template>
-<template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
+<template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>隧道 IPv6 / CIDR（选填）<input v-model="form.address6"></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
 <label><input type="checkbox" v-model="form.monitor"> 定期探测 IPv4 出网</label>
 <label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪 A 记录（含出网探测）</label>
 <p v-if="form.monitor||form.ddns">启用后会经该出口访问 Cloudflare Trace，候选出口探测失败时保留旧配置。</p>

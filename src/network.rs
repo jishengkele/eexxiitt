@@ -266,7 +266,7 @@ impl Manager {
                     .iter()
                     .find(|r| r["id"] == *id && r["status"] == "Running")
                 {
-                    for key in ["ip", "bridge", "mac", "name", "project"] {
+                    for key in ["ip", "ip6", "port", "bridge", "mac", "name", "project"] {
                         if i[key].as_str().is_some_and(|s| !s.is_empty()) {
                             b[key] = i[key].clone();
                         }
@@ -747,7 +747,7 @@ impl Manager {
                 for id in ids {
                     let key = id.as_str().filter(|s| !s.is_empty()).context("缺少 UUID")?;
                     if target == "direct"
-                        && v["managed"] != true
+                        && v["managed"] != true && v["dual"]!=true && v["strict"]!=true
                         && !c["clients"][key].is_object()
                         && v["rules"].as_array().is_none_or(Vec::is_empty)
                     {
@@ -776,6 +776,8 @@ impl Manager {
                     if let Some(dns) = v["dns"].as_str().filter(|s| !s.is_empty()) {
                         b["dns"] = json!(dns);
                     }
+                    b["dual"] = json!(v["dual"] == true);
+                    b["strict"] = json!(v["strict"] == true);
                     b["native"] = json!(target == "direct" && v["native"] == true);
                     b["target"] = json!(target);
                     if let Some(backup) = v["backup"].as_str().filter(|s| !s.is_empty()) {

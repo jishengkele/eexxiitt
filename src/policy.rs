@@ -218,6 +218,11 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
             && (backup.is_empty() || c["exits"][backup].is_object()), "出口组 {name} 主备无效");
     }
     ensure!(entries(&g["rules"]).count() <= 128, "策略上限 128 条");
+    for (id,b) in c["bindings"].as_object().into_iter().flatten() {
+        if b["strict"] == true || b["dual"] == true {
+            plans.insert(id.clone(), Plan::default());
+        }
+    }
     let mut order: Vec<_> = entries(&g["rules"]).collect();
     order.sort_by_key(|r| r["target"] != "block");
     for (rank, r) in order.iter().enumerate() {
@@ -317,7 +322,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
                 }
                 for net in entries(&a["networks"]) {
                     let n: ipnet::IpNet = net.as_str().context("网段格式")?.parse()?;
-                    if matches!(n, ipnet::IpNet::V4(_)) {
+                    if n.prefix_len() > 0 {
                         p.nets.push((n.to_string(), dest.into()));
                     }
                 }
@@ -340,7 +345,7 @@ pub fn explain(c: &Value, v: &Value) -> Result<Value> {
     ensure!(valid_domain(&d), "域名格式");
     let (plans, _) = compile(c)?;
     let hit = plans.get(id).and_then(|p| p.lookup(&d));
-    let target = hit.map_or(actual(b), |h| h.0);
+    let target = hit.map_or(if b["strict"]==true {"block"} else {actual(b)}, |h| h.0);
     Ok(
         json!({"target":target,"app":hit.map(|h|h.1),"default":actual(b),"rules":plans.get(id).map(|p|&p.rules),"domain":d}),
     )
