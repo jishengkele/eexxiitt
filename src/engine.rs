@@ -76,8 +76,12 @@ fn ip(a: &[&str]) -> Result<String> {
 pub fn mark(n: u64) -> u64 {
     12000 + n
 }
-fn endpoint(e:&Value)->Result<&str>{
-    if e["resolved"].is_string(){field(e,"resolved")}else{field(e,"server")}
+fn endpoint(e: &Value) -> Result<&str> {
+    if e["resolved"].is_string() {
+        field(e, "resolved")
+    } else {
+        field(e, "server")
+    }
 }
 fn wg(e: &Value, dev: &str) -> Result<()> {
     let dest = (endpoint(e)?, e["port"].as_u64().unwrap() as u16)
@@ -106,7 +110,7 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
 pub fn stop(n: u64, kind: &str) {
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
-    let _ = ip(&["rule","del","pref",&t,"oif",&dev,"lookup",&t]);
+    let _ = ip(&["rule", "del", "pref", &t, "oif", &dev, "lookup", &t]);
     let _ = ip(&["rule", "del", "pref", &t, "fwmark", &t, "lookup", &t]);
     if kind == "wg" {
         let _ = ip(&["link", "del", &dev]);
@@ -212,7 +216,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         ip(&[
             "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
         ])?;
-        ip(&["rule","add","pref",&t,"oif",&dev,"lookup",&t])?;
+        ip(&["rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
         ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         if let Some(rate) = e["mbps"].as_u64().filter(|r| *r > 0) {
             ensure!(rate <= 100000, "限速超出范围");

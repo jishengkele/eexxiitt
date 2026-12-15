@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use std::{collections::BTreeSet, net::Ipv4Addr};
 pub struct Manager {
     db: Connection,
-    reports: std::collections::BTreeMap<String,Value>,
+    reports: std::collections::BTreeMap<String, Value>,
     cursor: usize,
 }
 pub fn check() -> Result<()> {
@@ -52,7 +52,12 @@ fn rules(cfg: &Value) -> Result<String> {
                 paths.push((format!(" ip daddr {cidr}"), field(r, "target")?));
             }
         }
-        paths.push((String::new(), field(b, "target")?));
+        let primary=field(b,"target")?;
+        let actual=if let Some(backup)=b["backup"].as_str().filter(|s|!s.is_empty()){
+            ensure!(primary!=backup && slot(&cfg["exits"][primary])>0 && slot(&cfg["exits"][backup])>0,"主备出口必须存在且不同");
+            if b["failed_over"]==true{backup}else{primary}
+        }else{primary};
+        paths.push((String::new(),actual));
         for (cond, target) in paths {
             let key = format!("{base}{cond}");
             match target {
@@ -88,7 +93,11 @@ impl Manager {
     pub fn open() -> Result<Self> {
         let db = Connection::open(format!("{DATA}/state.db"))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
-        let m = Self { db, reports: Default::default(), cursor: 0 };
+        let m = Self {
+            db,
+            reports: Default::default(),
+            cursor: 0,
+        };
         let c = m.read()?;
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
@@ -157,55 +166,105 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn next_check(&mut self)->Result<()> {
-        let state=self.read()?;
-        let monitored:Vec<_>=state["exits"].as_object().unwrap().iter()
-            .filter(|(_,e)|e["monitor"]==true || e["ddns"]==true).collect();
-        if !monitored.is_empty(){
-            let (name,e)=monitored[self.cursor%monitored.len()];
-            self.cursor=self.cursor.wrapping_add(1);
-            self.test_exit(name,e)?;
+    pub fn next_check(&mut self) -> Result<()> {
+        let state = self.read()?;
+        let monitored: Vec<_> = state["exits"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, e)| e["monitor"] == true || e["ddns"] == true ||
+                state["bindings"].as_object().unwrap().values().any(|b| b["target"].as_str()==Some(name.as_str()) && b["backup"].is_string()))
+            .collect();
+        if !monitored.is_empty() {
+            let (name, e) = monitored[self.cursor % monitored.len()];
+            self.cursor = self.cursor.wrapping_add(1);
+            self.test_exit(name, e)?;
         }
         Ok(())
     }
-    fn test_exit(&mut self,name:&str,e:&Value)->Result<()>{
-        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-        let mut report=json!({"checked":stamp});
-        if e["ddns"]==true{
-            let previous=field(e,"resolved")?;
-            match health::resolve(field(e,"server")?,previous){
-                Err(_)=>report["dns"]=json!("解析失败，保留原地址"),
-                Ok(address) if address!=previous=>{
-                    report["dns"]=json!(address);
-                    let update=if e["kind"]=="wg"{
-                        let n=slot(e);
-                        let dev=format!("sle{n}");
-                        let key=field(e,"public")?;
-                        let set=|a:&str|run("wg",&["set",&dev,"peer",key,"endpoint",&format!("{}:{}",a,e["port"])],"");
-                        let mut c=self.read()?;
-                        c["exits"][name]["resolved"]=json!(address);
-                        let switch=(||->Result<()>{
+    fn test_exit(&mut self, name: &str, e: &Value) -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let mut report = json!({"checked":stamp});
+        if e["ddns"] == true {
+            let previous = field(e, "resolved")?;
+            match health::resolve(field(e, "server")?, previous) {
+                Err(_) => report["dns"] = json!("解析失败，保留原地址"),
+                Ok(address) if address != previous => {
+                    report["dns"] = json!(address);
+                    let update = if e["kind"] == "wg" {
+                        let n = slot(e);
+                        let dev = format!("sle{n}");
+                        let key = field(e, "public")?;
+                        let set = |a: &str| {
+                            run(
+                                "wg",
+                                &[
+                                    "set",
+                                    &dev,
+                                    "peer",
+                                    key,
+                                    "endpoint",
+                                    &format!("{}:{}", a, e["port"]),
+                                ],
+                                "",
+                            )
+                        };
+                        let mut c = self.read()?;
+                        c["exits"][name]["resolved"] = json!(address);
+                        let switch = (|| -> Result<()> {
                             set(&address)?;
                             health::probe(n)?;
-                            self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;
+                            self.db
+                                .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
                             Ok(())
                         })();
-                        if switch.is_err(){set(previous)?;}
+                        if switch.is_err() {
+                            set(previous)?;
+                        }
                         switch
-                    }else{
-                        self.dispatch(json!({"op":"replace","name":name,"exit":e})).map(|_|())
+                    } else {
+                        self.dispatch(json!({"op":"replace","name":name,"exit":e}))
+                            .map(|_| ())
                     };
-                    if update.is_err(){report["warning"]=json!("更新失败，保留原地址")}
-                },
-                Ok(address)=>report["dns"]=json!(address)
+                    if let Err(err)=update {
+                        eprintln!("DDNS {name} 更新未提交 {err}");
+                        report["warning"] = json!("更新失败，保留原地址")
+                    }
+                }
+                Ok(address) => report["dns"] = json!(address),
             }
         }
-        let n=slot(&self.read()?["exits"][name]);
-        match health::probe(n){
-            Ok(info)=>report["result"]=info,
-            Err(_)=>report["error"]=json!("探测失败")
+        let n = slot(&self.read()?["exits"][name]);
+        match health::probe(n) {
+            Ok(info) => report["result"] = info,
+            Err(_) => report["error"] = json!("探测失败"),
         }
+        let ok=report["result"].is_object();
+        let count_key=if ok{"successes"}else{"failures"};
+        let count=self.reports.get(name).and_then(|r|r[count_key].as_u64()).unwrap_or(0)+1;
+        report[count_key]=json!(count);
         self.reports.insert(name.into(),report);
+        if count>=2{
+            let old=self.read()?;
+            let mut c=old.clone();
+            let mut tested=std::collections::BTreeMap::new();
+            for b in c["bindings"].as_object_mut().unwrap().values_mut(){
+                if b["target"]!=name || (b["failed_over"]==true)!=ok {continue}
+                if let Some(backup)=b["backup"].as_str(){
+                    if !ok && !*tested.entry(backup.to_owned()).or_insert_with(||health::probe(slot(&old["exits"][backup])).is_ok()){continue}
+                    b["failed_over"]=json!(!ok);
+                }
+            }
+            if old!=c{
+                apply(&c)?;
+                if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){
+                    apply(&old)?;return Err(err.into())
+                }
+                eprintln!("主备状态变化 {name} 使用备用 {}",!ok);
+            }
+        }
         Ok(())
     }
     pub fn dispatch(&mut self, v: Value) -> Result<Value> {
@@ -217,8 +276,8 @@ impl Manager {
         let mut remove = None;
         match op {
             "probe" => {
-                self.test_exit(name,exits.get(name).context("未知出口")?)?;
-                return Ok(self.reports[name].clone())
+                self.test_exit(name, exits.get(name).context("未知出口")?)?;
+                return Ok(self.reports[name].clone());
             }
             "status" => {
                 let mut out = vec![];
@@ -229,12 +288,12 @@ impl Manager {
                 return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out}));
             }
             "policy" => {
-                let ids=v["ids"].as_array().context("缺少实例")?;
-                ensure!(!ids.is_empty(),"请选择实例");
+                let ids = v["ids"].as_array().context("缺少实例")?;
+                ensure!(!ids.is_empty(), "请选择实例");
                 for id in ids {
-                    let key=id.as_str().context("无效实例 ID")?;
-                    ensure!(c["bindings"][key].is_object(),"请先接管实例");
-                    c["bindings"][key]["rules"]=v["rules"].clone();
+                    let key = id.as_str().context("无效实例 ID")?;
+                    ensure!(c["bindings"][key].is_object(), "请先接管实例");
+                    c["bindings"][key]["rules"] = v["rules"].clone();
                 }
                 apply(&c)?
             }
@@ -243,12 +302,15 @@ impl Manager {
                 return Ok(json!({"ok":true}));
             }
             "create" | "replace" => {
-                ensure!(valid(name)&&!matches!(name,"block"|"direct"),"无效的出口名称");
-                if op=="replace"{
-                    let previous=exits.get(name).context("要替换的出口不存在")?;
-                    remove=Some((slot(previous),field(previous,"kind")?));
-                }else{
-                    ensure!(!exits.contains_key(name),"出口名称重复");
+                ensure!(
+                    valid(name) && !matches!(name, "block" | "direct"),
+                    "无效的出口名称"
+                );
+                if op == "replace" {
+                    let previous = exits.get(name).context("要替换的出口不存在")?;
+                    remove = Some((slot(previous), field(previous, "kind")?));
+                } else {
+                    ensure!(!exits.contains_key(name), "出口名称重复");
                 }
                 let n = (1..=512)
                     .find(|n| !exits.values().any(|e| slot(e) == *n))
@@ -257,21 +319,21 @@ impl Manager {
                 ensure!(e.is_object(), "出口参数错误");
                 e["slot"] = json!(n);
                 e.as_object_mut().unwrap().remove("resolved");
-                if e["ddns"]==true{
-                    let host=field(&e,"server")?;
-                    ensure!(host.parse::<std::net::IpAddr>().is_err(),"DDNS 需要域名");
-                    e["resolved"]=json!(health::resolve(host,"")?);
+                if e["ddns"] == true {
+                    let host = field(&e, "server")?;
+                    ensure!(host.parse::<std::net::IpAddr>().is_err(), "DDNS 需要域名");
+                    e["resolved"] = json!(health::resolve(host, "")?);
                 }
                 engine::start(n, &e)?;
-                if (e["monitor"]==true || e["ddns"]==true) && health::probe(n).is_err(){
-                    engine::stop(n,field(&e,"kind")?);
+                if (e["monitor"] == true || e["ddns"] == true) && health::probe(n).is_err() {
+                    engine::stop(n, field(&e, "kind")?);
                     bail!("候选出口未通过实际出网探测，未应用")
                 }
                 c["exits"][name] = e;
-                if op=="replace"{
-                    if let Err(err)=apply(&c){
-                        engine::stop(n,field(&c["exits"][name],"kind")?);
-                        return Err(err)
+                if op == "replace" {
+                    if let Err(err) = apply(&c) {
+                        engine::stop(n, field(&c["exits"][name], "kind")?);
+                        return Err(err);
                     }
                 }
             }
@@ -300,6 +362,9 @@ impl Manager {
                     ensure!(row["status"] == "Running", "实例不在运行中");
                     let mut b = row.clone();
                     b["target"] = json!(target);
+                    if let Some(backup)=v["backup"].as_str().filter(|s|!s.is_empty()){
+                        b["backup"]=json!(backup);
+                    }
                     b["rules"] = v["rules"].clone();
                     c["bindings"][key] = b;
                 }
@@ -311,16 +376,18 @@ impl Manager {
             .db
             .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
         {
-            if matches!(op,"bind"|"policy"|"replace") {
+            if matches!(op, "bind" | "policy" | "replace") {
                 apply(&old)?
             }
-            if op == "create" || op=="replace" {
+            if op == "create" || op == "replace" {
                 let e = &c["exits"][name];
                 engine::stop(slot(e), field(e, "kind")?)
             }
             return Err(e.into());
         }
-        if matches!(op,"delete"|"replace"){self.reports.remove(name);}
+        if matches!(op, "delete" | "replace") {
+            self.reports.remove(name);
+        }
         if let Some((n, k)) = remove {
             engine::stop(n, k)
         }

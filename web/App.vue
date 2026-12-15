@@ -2,6 +2,7 @@
 import {ref,computed} from 'vue'
 const status=ref<any>(), token=ref(''), msg=ref(''), query=ref(''), busy=ref(false), left=ref(0), tab=ref('实例管理')
 const replacing=ref(false)
+const backup=ref('')
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 const protocols:any={ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
@@ -23,14 +24,14 @@ async function submit(op:string,data:any={}){
  busy.value=true;msg.value=''
  try{
  if(op!=='status')await api(op,data)
- if(op==='bind'){selected.value=[];rules.value=[];target.value='direct'}
+ if(op==='bind'){selected.value=[];rules.value=[];target.value='direct';backup.value=''}
  if(op==='create'||op==='replace'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
  if(!['status','login','probe'].includes(op))msg.value='配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
 function bind(){
- if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 IPv4 分流规则？受管实例的主动 IPv6 转发将被阻断。'))submit('bind',{ids:selected.value,target:target.value,rules:rules.value})
+ if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 IPv4 分流规则？受管实例的主动 IPv6 转发将被阻断。'))submit('bind',{ids:selected.value,target:target.value,backup:['direct','block'].includes(target.value)?'':backup.value,rules:rules.value})
 }
 function replaceExit(e:any){
  name.value=e.name
@@ -54,12 +55,14 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template v-if="tab==='实例管理'">
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select>
+<select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
+<small v-if="backup">主出口将定期访问 Cloudflare 测试，连续两次失败后尝试备用，连续两次恢复后回切。</small>
 <button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
 <details><summary>IPv4 分流 · 按顺序优先匹配（{{rules.length}}）</summary>
 <section v-for="(r,i) in rules"><input v-model="r.cidr" placeholder="192.0.2.0/24"><select v-model="r.target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button class="soft" @click="rules.splice(i,1)">移除</button></section>
 <button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连且不含规则会解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
-<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
+<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <button v-if="!form" @click="form={kind:'ss',method:'aes-256-gcm',path:'/',mbps:0}">＋ 添加落地</button>

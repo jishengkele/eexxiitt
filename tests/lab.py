@@ -18,7 +18,7 @@ ids=[byname[n]['id'] for n in guests]
 assert len(set(ids))==4 and all(ids) and not state['exits'] and not state['bindings']
 assert not Path('/run/netns/sle-lab').exists()
 assert not Path('/sys/class/net/sle-lab0').exists()
-assert not run('ip','route','show','192.0.2.0/30')
+assert not run('ip','route','show','192.0.2.0/28')
 ns=['ip','netns','exec','sle-lab']
 procs=[]
 def cmd(s):return run(*s.split())
@@ -40,11 +40,13 @@ try:
     assert all(ping(n) for n in guests)
     cmd('ip netns add sle-lab')
     cmd('ip link add sle-lab0 type veth peer name sle-peer netns sle-lab')
-    cmd('ip addr add 192.0.2.1/30 dev sle-lab0')
+    cmd('ip addr add 192.0.2.1/28 dev sle-lab0')
     cmd('ip link set sle-lab0 up')
     inside('ip link set lo up')
-    inside('ip addr add 192.0.2.2/30 dev sle-peer')
+    inside('ip addr add 192.0.2.2/28 dev sle-peer')
     inside('ip link set sle-peer up')
+    inside('ip addr add 192.0.2.9/32 dev sle-peer')
+    cmd('ping -c1 -W2 192.0.2.9')
     proc('python3','-c',"""import http.server
 class H(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
@@ -107,7 +109,7 @@ print(s.recv(64).decode())""")
     password=secrets.token_urlsafe(20)
     user=str(uuid.uuid4())
     conf={'inbounds':[
-      dict(type='shadowsocks',tag='ss',listen='192.0.2.2',listen_port=5931,method='aes-256-gcm',password=password),
+      dict(type='shadowsocks',tag='ss',listen='0.0.0.0',listen_port=5931,method='aes-256-gcm',password=password),
       dict(type='socks',tag='socks',listen='192.0.2.2',listen_port=5932,users=[dict(username='lab',password=password)]),
       dict(type='vless',tag='tcp',listen='192.0.2.2',listen_port=5933,users=[dict(uuid=user)])],
       'outbounds':[{'type':'direct'}]}
@@ -126,6 +128,30 @@ print(s.recv(64).decode())""")
     path.write_text(json.dumps(conf))
     run(*ns,binary,'check','-c',str(path))
     proc(binary,'run','-c',str(path))
+    if os.getenv('LAB_HEALTH'):
+        dns=Path('/run/shlii-lab-dns/answer')
+        dns.write_text('192.0.2.2 STREAM\n')
+        node=dict(kind='ss',server='lab.invalid',port=5931,method='aes-256-gcm',password=password,ddns=True)
+        rpc('create',name='lab',exit=node)
+        bind('lab')
+        def current():
+            return rpc('status')['exits'][0]['resolved']
+        assert current()=='192.0.2.2'
+        dns.write_text('127.0.0.1 STREAM\n')
+        assert rpc('probe',name='lab')['warning']
+        assert current()=='192.0.2.2' and probe(guests[0])=='192.0.2.2'
+        dns.write_text('')
+        assert '失败' in rpc('probe',name='lab')['dns']
+        assert current()=='192.0.2.2'
+        dns.write_text('192.0.2.9 STREAM\n')
+        diag=rpc('probe',name='lab')
+        address=current()
+        observed=probe(guests[2])
+        print('DDNS result',diag,address,observed)
+        assert diag['result']['ip']=='192.0.2.2'
+        assert address=='192.0.2.9' and observed=='192.0.2.2'
+        bind('direct');delete()
+        print('PASS DDNS stale, failed resolution, rejected unreachable, verified rotation')
     for port,kind in enumerate(('ss','socks5','vless','vless-ws'),5931):
         print('Testing',kind,flush=True)
         rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,sni='lab.invalid',path='/test'))
@@ -135,10 +161,25 @@ print(s.recv(64).decode())""")
             result=probe(guest)
             assert result=='192.0.2.2',(kind,guest,result[:45])
         udp_probe()
+        if os.getenv('LAB_HEALTH'):
+            assert rpc('probe',name='lab')['result']['ip']=='192.0.2.2'
         if kind=='ss':
             second=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password)
             rpc('create',name='other',exit=second)
             bind('other',[ids[3]])
+            if os.getenv('LAB_HEALTH'):
+                rpc('bind',ids=[ids[0]],target='lab',backup='other')
+                run('systemctl','stop','shlii-proxy@1')
+                for _ in range(2):
+                    assert rpc('probe',name='lab')['error']
+                assert rpc('status')['bindings'][ids[0]]['failed_over']
+                assert probe(guests[0])=='192.0.2.2' and not probe(guests[1])
+                run('systemctl','start','shlii-proxy@1')
+                time.sleep(.5)
+                rpc('sync')
+                for _ in range(2): assert rpc('probe',name='lab')['result']
+                assert not rpc('status')['bindings'][ids[0]]['failed_over']
+                print('PASS verified standby and automatic return')
             try:rpc('replace',name='lab',exit={'kind':'ss','port':0,'server':'invalid'})
             except RuntimeError:pass
             else:raise AssertionError('invalid replace')
