@@ -28,7 +28,7 @@ jobs:
             Cargo.lock
             src/
             out/src/
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked
       - name: Browser smoke
         run: |

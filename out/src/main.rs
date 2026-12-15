@@ -1,3 +1,4 @@
+mod ui;
 use anyhow::{ensure, Context, Result};
 use ring::hmac;
 use serde_json::{json, Value};
@@ -79,76 +80,33 @@ fn main() -> Result<()> {
                 },
         "用法：out | out list | out current | out use 编号或名称"
     );
-    loop {
-        let v = query("")?;
-        let now = v["current"].as_str().unwrap_or("-");
-        println!("\nShlii Exit  ·  当前出口：{}", label(now));
-        if v["readonly"] == true {
-            ensure!(op != "use", "管理员未开放出口切换");
-            println!("管理员暂未开放自助切换。");
-            if op.is_empty() {
-                let _ = input("   0   退出\n按回车退出：")?;
-            }
-            break;
-        }
-        if op == "current" {
-            break;
-        }
-        let rows = v["items"].as_array().context("列表不可用")?;
-        if op != "use" {
-            for (i, r) in rows.iter().enumerate() {
-                let n = r["name"].as_str().unwrap_or("");
-                println!(
-                    " {:>3}   {:<24} {}",
-                    i + 1,
-                    label(n),
-                    if r["up"] != true {
-                        "不可用"
-                    } else if n == now {
-                        "当前使用"
-                    } else {
-                        "可选"
-                    }
-                )
-            }
-        }
-        if op == "list" {
-            break;
-        }
-        let raw = if op == "use" {
-            args[1].clone()
-        } else {
-            input("   0   退出\n请选择出口：")?
-        };
-        if raw.is_empty() || raw == "0" {
-            break;
-        }
-        let chosen = if let Ok(i) = raw.parse::<usize>() {
-            rows.get(i.wrapping_sub(1))
-        } else {
-            rows.iter().find(|r| r["name"] == raw)
-        };
-        let Some(row) = chosen else {
-            if op == "use" {
-                anyhow::bail!("出口不在授权列表")
-            }
-            println!("无效选项");
-            continue;
-        };
-        ensure!(row["up"] == true, "出口不可用");
-        let name = row["name"].as_str().context("无效出口")?;
-        if op.is_empty()
-            && input(&format!("切换到 {}？[Y/n] ", label(name)))?
-                .to_lowercase()
-                .starts_with('n')
-        {
-            continue;
-        }
-        query(name)?;
-        println!("出口切换成功：{}", label(name));
-        if op == "use" {
-            break;
-        }
+    if op.is_empty(){return ui::menu()}
+    let v=query("")?;
+    let now=v["current"].as_str().unwrap_or("-");
+    println!("\nShlii Exit  ·  当前出口：{}",label(now));
+    if v["readonly"]==true{
+        ensure!(op!="use","管理员未开放出口切换");
+        println!("管理员暂未开放自助切换。");
+        return Ok(());
     }
+    if op=="current"{return Ok(())}
+    let rows=v["items"].as_array().context("列表不可用")?;
+    if op=="list"{
+        for (i,r) in rows.iter().enumerate(){
+            let name=r["name"].as_str().unwrap_or("");
+            println!(" {:>3}   {:<24} {}",i+1,label(name),if r["up"]!=true{"不可用"}else if name==now{"当前使用"}else{"可选"});
+        }
+        return Ok(())
+    }
+    let raw=&args[1];
+    if raw.is_empty()||raw=="0"{return Ok(())}
+    let row=match raw.parse::<usize>(){
+        Ok(i)=>rows.get(i.wrapping_sub(1)),
+        Err(_)=>rows.iter().find(|r|r["name"]==raw.as_str())
+    }.context("出口不在授权列表")?;
+    ensure!(row["up"]==true,"出口不可用");
+    let name=row["name"].as_str().context("无效出口")?;
+    query(name)?;
+    println!("出口切换成功：{}",label(name));
     Ok(())
 }
