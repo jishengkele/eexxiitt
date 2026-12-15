@@ -256,6 +256,21 @@ fn last_slot_is_reserved_once(){
     assert!(room(&c,"a",true));
 }
 #[test]
+fn subscriptions_and_drain(){
+ let mut c=json!({"bindings":{"u":{"target":"a"}},"clients":{"u":{"explicit":["a"],"subscriptions":["P"]}},"exits":{"a":{},"b":{},"x":{"dedicated":true}},"limits":{"b":{"pool":"P"},"x":{"pool":"P"}}});
+ let v=json!({"name":"a","max":3,"reserve":0,"weight":1,"mode":"maintenance","to":"@pool","pool":"P","batch":1});
+ configure(&mut c,&v).unwrap();
+ assert_eq!(c["clients"]["u"]["allowed"],json!(["a","b"]));
+ assert_eq!(c["limits"]["a"]["to"],"b");
+ assert_eq!(policy::actual(&c["bindings"]["u"]),"a");
+ c["limits"]["a"]["waiting"]=json!([]);
+ refresh(&mut c);
+ assert_eq!(policy::actual(&c["bindings"]["u"]),"b");
+ c["limits"]["b"]["locked"]=json!(true);
+ refresh(&mut c);
+ assert_eq!(policy::actual(&c["bindings"]["u"]),"block");
+}
+#[test]
 fn slots() {
     let mut c = json!({"bindings":{"u":{"target":"a"}},"exits":{"a":{},"b":{}}});
     configure(

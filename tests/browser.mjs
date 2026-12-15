@@ -53,6 +53,9 @@ try{
  for(const tab of ['运行总览','健康中心','网络异常','资源池','维护管理','流量统计']){
   await page.getByRole('button',{name:tab,exact:true}).click()
   await page.locator('.cards').waitFor()
+  if(tab==='资源池') await page.getByText('最少用户',{exact:true}).waitFor({state:'attached'})
+  if(tab==='网络异常') await page.getByText('异常档案',{exact:false}).waitFor()
+  if(tab==='流量统计') await page.getByText('365 天',{exact:true}).waitFor({state:'attached'})
   await page.getByText('历史记录 · 最近 500 条').waitFor()
  }
  assert.deepEqual(errors,[])

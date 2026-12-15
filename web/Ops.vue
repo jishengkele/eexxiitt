@@ -5,6 +5,11 @@ const history=ref<any>({bytes:[],events:[],hits:[]}),name=ref(''),hours=ref(24),
 const edit=ref<any>(),pool=ref(''),weighted=ref(false),rate=ref({seconds:60,hour:10,day:0,...p.status.rate})
 const exits=computed(()=>p.status.exits.filter((e:any)=>[e.name,e.kind,e.state,p.status.limits?.[e.name]?.pool].join(' ').toLowerCase().includes(search.value.toLowerCase())))
 const pools=computed(()=>[...new Set<string>(p.status.exits.map((e:any)=>p.status.limits?.[e.name]?.pool).filter(Boolean))])
+const strategy=ref('load'),fixed=ref(''),note=ref(''),caseId=ref('')
+const availability=(id:string)=>{const a=history.value.availability?.[id];return a?.total?(100*a.ok/a.total).toFixed(2)+'% · '+a.ok+'/'+a.total:'暂无样本'}
+async function annotate(){
+ try{await p.api('case_note',{id:caseId.value,note:note.value});note.value='';name.value=caseId.value;await load()}catch(e:any){error.value=e.message}
+}
 const tags:any={normal:'正常',pause:'暂停新增',maintenance:'维护中'}
 const guest=(id:any)=>p.status.instances.find((i:any)=>i.id===id)?.name||id
 const when=(t:number)=>new Date(t*1000).toLocaleString()
@@ -12,7 +17,7 @@ const fmt=(n:number)=>n>1048576?(n/1048576).toFixed(2)+' MiB':(n/1024).toFixed(1
 const summary=computed(()=>[["运行实例",p.status.instances.filter((i:any)=>i.status==='Running').length],["只读 out",Object.values(p.status.clients||{}).filter(x=>x==='只读').length],["出口故障",p.status.exits.filter((e:any)=>e.state==='故障').length],["当前隔离",Object.keys(p.status.holds||{}).length],["维护中",Object.values(p.status.limits||{}).filter((l:any)=>l.mode==='maintenance').length]])
 const totals=computed(()=>{const m=new Map();for(const r of history.value.bytes)if(r.pool){let x=m.get(r.pool)||{kind:'资源池',id:r.pool,up:0,down:0};x.up+=r.up;x.down+=r.down;m.set(r.pool,x)}return [...m.values(),...history.value.bytes]})
 async function load(){
- try{history.value=await p.api('history',{hours:hours.value,name:name.value,kind:p.tab==='健康中心'?'探测':p.tab==='网络异常'?'隔离':''});error.value=''}catch(e:any){error.value=e.message}
+ try{history.value=await p.api('history',{hours:hours.value,name:name.value,kind:p.tab==='健康中心'?'探测':p.tab==='网络异常'&&!name.value?'隔离':''});error.value=''}catch(e:any){error.value=e.message}
 }
 watch([()=>p.tab,hours,name],load,{immediate:true})
 const timer=setInterval(()=>{if(!document.hidden&&!working.value&&!edit.value){p.submit('status');load()}},30000)
@@ -22,7 +27,7 @@ async function plan(op:string,data:any){
  working.value=true
  try{const r=await p.api(op,{...data,preview:true})
  const rows=Object.entries(r.changes)
- if(confirm('默认出口变更 '+rows.length+' 台，主备或网段引用 '+r.dependencies+' 台，涉及应用策略 '+r.refs+' 条。确认提交？\n'+rows.slice(0,20).map(([id,n])=>guest(id)+' → '+n).join('\n'))){
+ if(confirm('默认出口变更 '+rows.length+' 台，主备或网段引用 '+r.dependencies+' 台，涉及应用策略 '+r.refs+' 条。'+(r.destination&&data.mode==='maintenance'?'维护去向 '+r.destination+'。':'')+'确认提交？\n'+rows.slice(0,20).map(([id,n])=>guest(id)+' → '+n).join('\n'))){
  await p.api(op,{...data,confirm:r.changes});edit.value=null;await p.submit('status');await load()
  }}catch(e:any){error.value=e.message}finally{working.value=false}
 }
@@ -37,8 +42,10 @@ function exportLog(){
 <template>
 <div class="ops">
 <div class="cards"><article v-for="[title,n] in summary"><small>{{title}}</small><strong>{{n}}</strong></article></div>
-<section><select v-model="hours"><option v-for="h in [1,6,24,168,720,2160]" :value="h">{{h<24?h+' 小时':h/24+' 天'}}</option></select><button class="soft" @click="submit('status');load()">刷新</button><button class="soft" @click="exportLog">导出当前事件</button><span role="alert">{{error}}</span></section>
+<section><select v-model="hours"><option v-for="h in tab==='流量统计'?[1,6,24,168,720,2160,8760]:[1,6,24,168,720,2160]" :value="h">{{h<24?h+' 小时':h/24+' 天'}}</option></select><button class="soft" @click="submit('status');load()">刷新</button><button class="soft" @click="exportLog">导出当前事件</button><span role="alert">{{error}}</span></section>
 <template v-if="tab==='网络异常'">
+<article><b>异常档案 · 按 UUID 归档</b><table><thead><tr><th>实例</th><th>风险</th><th>7 天 / 90 天</th><th>最近异常</th><th>处置</th></tr></thead><tbody><tr v-for="(r,id) in history.risk"><td>{{guest(id)}}<small>{{id}}</small></td><td>{{r.week>=3?'高 · 重复发生':status.holds?.[id]?'待复核':'已离开隔离列表'}}</td><td>{{r.week}} / {{r.total}}</td><td>{{when(r.last)}}</td><td><button class="soft" @click="caseId=String(id);name=caseId">打开档案</button></td></tr></tbody></table>
+<form v-if="caseId" @submit.prevent="annotate"><label>{{guest(caseId)}}<input v-model.trim="note" required maxlength="160" placeholder="复核结论或处置备注"></label><button>追加记录</button><button type="button" class="soft" @click="name='';caseId=''">全部档案</button></form></article>
 <article v-if="!Object.keys(status.holds||{}).length">当前没有隔离实例</article>
 <article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?'受管隔离':'仅撤销客户端'}} · out {{status.clients[id]||'等待确认'}}</p>
 <p>登记 {{h.previous?.ip}} / {{h.previous?.mac}} · 原出口 {{h.previous?.target}}</p>
@@ -46,27 +53,29 @@ function exportLog(){
 <button class="soft" @click="submit('sync')">重新检查</button> <button v-if="status.bindings[id]" class="soft" @click="reidentify(String(id))">重新登记</button> <button @click="release(String(id))">复核解除</button></article>
 </template>
 <template v-else-if="tab==='流量统计'">
-<p>接口增量按 5 分钟汇总，保留 30 天。实例含直连及内网，出口含探测流量。各维度请勿相加。</p>
+<p>5 分钟明细保留 30 天，按 UTC 日归档至一年。应用按受控 DNS 虚拟地址计量转发字节，不含无法归属的直连及纯网段流量。实例含直连及内网，出口含探测流量。各维度请勿相加。</p>
 <article><select v-model="name"><option value="">全部出口趋势</option><option v-for="r in history.bytes" :value="r.id">{{guest(r.id)}}</option></select><div class="trend"><span v-for="t in history.trend" :style="{background:'#138a78',height:(2+88*(t[1]+t[2])/Math.max(1,...history.trend.map(x=>x[1]+x[2])))+'px'}" :title="when(t[0])+' '+fmt(t[1]+t[2])"></span></div></article>
-<article><table><thead><tr><th>维度</th><th>对象</th><th>实时 ↑ / ↓ Mbps</th><th>上传</th><th>下载</th><th>总量</th></tr></thead><tbody><tr v-for="r in totals"><td>{{r.kind}}</td><td>{{guest(r.id)}}</td><td>{{history.live?.[r.id]?.map(x=>x.toFixed(3)).join(" / ")||"—"}}</td><td>{{fmt(r.up)}}</td><td>{{fmt(r.down)}}</td><td><meter :value="r.up+r.down" :max="Math.max(1,...totals.map(x=>x.up+x.down))"/> {{fmt(r.up+r.down)}}</td></tr></tbody></table></article>
+<article class="ledger"><table><thead><tr><th>维度</th><th>对象</th><th>实时 ↑ / ↓ Mbps</th><th>上传</th><th>下载</th><th>总量</th></tr></thead><tbody><tr v-for="r in totals"><td>{{r.kind}}</td><td>{{guest(r.id)}}</td><td>{{history.live?.[r.id]?.map(x=>x.toFixed(3)).join(" / ")||"—"}}</td><td>{{fmt(r.up)}}</td><td>{{fmt(r.down)}}</td><td><meter :value="r.up+r.down" :max="Math.max(1,...totals.map(x=>x.up+x.down))"/> {{fmt(r.up+r.down)}}</td></tr></tbody></table></article>
 <details><summary>应用 DNS 命中 · 本次启动以来</summary><p v-for="r in history.hits">{{guest(r.id)}} · {{r.app}} · {{r.queries}} 次</p></details>
 </template>
 <template v-else>
 <section><input v-model="search" placeholder="搜索出口、协议、资源池"><button :disabled="working" @click="check(exits)">检测筛选结果</button></section>
-<article v-if="tab==='资源池'"><b>按资源池批量分配 · 在实例管理中选择受管实例</b><section><select v-model="pool"><option value="">选择池</option><option v-for="n in pools">{{n}}</option></select><label><input type="checkbox" v-model="weighted">按权重均衡</label><button :disabled="working||!pool||!selected.length" @click="plan('allocate',{pool,weighted,ids:selected})">预览分配 {{selected.length}} 台</button></section>
+<article v-if="tab==='资源池'"><b>按资源池批量分配 · 在实例管理中选择受管实例</b><section><select v-model="pool"><option value="">选择池</option><option v-for="n in pools">{{n}}</option></select><select v-model="strategy"><option value="load">按占用率</option><option value="least">最少用户</option><option value="sticky">优先保留现有</option><option value="fixed">指定成员</option></select><select v-if="strategy==='fixed'" v-model="fixed"><option v-for="e in status.exits.filter(e=>status.limits?.[e.name]?.pool===pool)">{{e.name}}</option></select><label v-if="strategy==='load'"><input type="checkbox" v-model="weighted">按权重均衡</label><button :disabled="working||!pool||!selected.length" @click="plan('allocate',{pool,weighted:strategy==='load'&&weighted,strategy,fixed,ids:selected})">预览分配 {{selected.length}} 台</button></section>
 <details><summary>用户切换频率 · 0 不限制</summary><form @submit.prevent="submit('rate',rate)"><label v-for="(s,k) in {seconds:'冷却秒数',hour:'每小时次数',day:'每天次数'}">{{s}}<input required type="number" min="0" max="86400" v-model.number="rate[k]"></label><button>保存</button></form></details></article>
 <form v-if="edit" @submit.prevent="plan('limits',edit)">
 <b>{{edit.name}}</b><label>资源池名称<input v-model.trim="edit.pool"></label>
 <label v-for="(s,k) in {max:'名额 · 0 不限',reserve:'预留名额',weight:'权重',fail:'连续失败切换次数',recover:'连续成功回切次数'}">{{s}}<input type="number" required min="0" v-model.number="edit[k]"></label>
 <label><input type="checkbox" v-model="edit.manual">允许用户选择</label><label><input type="checkbox" v-model="edit.auto">允许均衡分配</label>
+<label>锁定实际出口 IPv4<input v-model.trim="edit.pin" placeholder="留空仅记录变化"></label><label v-if="edit.locked"><input type="checkbox" required v-model="edit.unlock">确认解除锁定并复测</label>
+<label v-if="edit.mode==='maintenance'">每轮排空台数<input type="number" min="0" max="500" v-model.number="edit.batch" placeholder="0 为一次完成"></label><label v-if="edit.mode==='normal'&&status.limits?.[edit.name]?.mode==='maintenance'">恢复观察秒数<input type="number" min="0" max="86400" v-model.number="edit.observe" placeholder="0 为验证后立即恢复"></label>
 <label>状态<select v-model="edit.mode"><option v-for="(t,m) in tags" :value="m">{{t}}</option></select></label>
-<label v-if="edit.mode==='maintenance'">维护期间<select v-model="edit.to"><option value="block">阻断此出口</option><option v-for="e in status.exits.filter(x=>x.name!==edit.name)" :value="e.name">{{e.name}}</option></select></label>
+<label v-if="edit.mode==='maintenance'">维护期间<select v-model="edit.to"><option value="@pool">同池自动接替</option><option value="block">阻断此出口</option><option v-for="e in status.exits.filter(x=>x.name!==edit.name)" :value="e.name">{{e.name}}</option></select></label>
 <button :disabled="working">预览并保存</button><button type="button" class="soft" @click="edit=null">取消</button></form>
 <article><table><thead><tr><th>出口 / 资源池</th><th>健康</th><th>维护</th><th>占用 / 名额</th><th>实际地址</th><th>能力</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}</td><td>{{tags[status.limits?.[e.name]?.mode||'normal']}}</td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><small v-for="(x,k) in e.health?.checks">{{k}} · {{x?x.ms+' ms':'失败'}}</small></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
+<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}<small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small></td><td>{{status.limits?.[e.name]?.locked?'地址锁定':tags[status.limits?.[e.name]?.mode||'normal']}}<small v-if="status.limits?.[e.name]?.waiting?.length">待迁 {{status.limits[e.name].waiting.length}}</small><small v-if="status.limits?.[e.name]?.until">观察至 {{when(status.limits[e.name].until)}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><small v-for="(x,k) in e.health?.checks">{{k}} · {{x?x.ms+' ms':'失败'}}</small></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
 </template>
 <article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
 <div v-if="tab==='健康中心'" class="trend"><span v-for="r in history.events.slice(0,100).reverse()" :style="{background:r.data.error?'#c65338':'#138a78',height:Math.min(90,8+(r.data.result?.ms||0)/5)+'px'}" :title="when(r.at)+' '+r.id+' '+(r.data.result?.ms??'失败')"></span></div>
-<details v-for="r in history.events"><summary>{{when(r.at)}} · {{r.kind}} · {{guest(r.id)}} · {{r.data.reason||r.data.error||r.data.result?.ip||''}}</summary><pre>{{JSON.stringify(r.data,null,2)}}</pre></details></article>
+<details v-for="r in history.events"><summary>{{when(r.at)}} · {{r.kind}} · {{guest(r.id)}} · {{r.data.note||r.data.reason||r.data.cause||r.data.error||r.data.result?.ip||''}}</summary><pre>{{JSON.stringify(r.data,null,2)}}</pre></details></article>
 </div>
 </template>

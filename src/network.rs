@@ -923,7 +923,7 @@ impl Manager {
                     .filter(|r| r["target"] == name || r["backup"] == name)
                     .count();
                 if v["preview"] == true {
-                    return Ok(json!({"changes":changes,"refs":refs,"dependencies":dependencies}));
+                    return Ok(json!({"changes":changes,"refs":refs,"dependencies":dependencies,"destination":c["limits"][name]["to"]}));
                 }
                 ensure!(v["confirm"] == changes, "分配结果已变化，请重新预览");
                 for n in check {
