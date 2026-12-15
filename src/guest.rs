@@ -96,7 +96,7 @@ fn serve(bridge: &str, addr: Ipv4Addr) -> Result<JoinHandle<()>> {
     let l = TcpListener::from_std(sock)?;
     let name = bridge.to_owned();
     Ok(tokio::spawn(async move {
-        let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+        let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(160));
         loop {
             let Ok((s, peer)) = l.accept().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -246,7 +246,7 @@ pub fn sync(c: &Value, force: bool) {
         let held = c["holds"][id].is_object();
         let mut job = row.clone();
         job["held"] = json!(held);
-        job["target"] = if b["failed_over"] == true {
+        job["target"] = if b["redirect"].is_string(){json!("维护中")}else if b["failed_over"] == true {
             json!("备用线路")
         } else {
             b["target"].clone()
@@ -388,12 +388,14 @@ pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, V
             } else {
                 health::state(&c["exits"][k], reports.get(k))
             };
-            json!({"name":name,"state":state,"up":state!="故障"})
+            let l=&c["limits"][k];
+ let state=if ops::mode(c,k)!="normal"{"维护中"}else if l["manual"]==false{"暂停自选"}else if b["target"]!=k&&!ops::room(c,k,false){"已满"}else{state};
+ json!({"name":name,"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
         })
         .collect();
     let active = policy::actual(b);
     let visible = items.iter().any(|r| r["name"] == active);
-    json!({"ok":true,"selected":b["target"],"current":if !visible && b["failed_over"]==true{"备用线路"}else{active},"failover":b["failed_over"]==true,"items":items})
+    json!({"ok":true,"selected":b["target"],"current":if !visible&&b["redirect"].is_string(){"维护中"}else if !visible && b["failed_over"]==true{"备用线路"}else{active},"failover":b["failed_over"]==true,"items":items})
 }
 
 // Event stream only requests reconciliation. All identities and privileges come

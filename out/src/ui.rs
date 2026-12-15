@@ -170,7 +170,7 @@ impl Screen {
             for (idx, r) in rows.iter().enumerate().skip(page * n).take(n) {
                 let name = r["name"].as_str().unwrap_or("-");
                 let (tag, tone) = if r["up"] != true {
-                    ("不可用", "91")
+                    (r["state"].as_str().unwrap_or("不可用"), "91")
                 } else if name == now {
                     ("使用中", "1;92")
                 } else {
@@ -183,7 +183,7 @@ impl Screen {
                 let id = format!("[{}]", idx + 1);
                 let slot = rows.len().to_string().len() + 2;
                 let room = self.width.saturating_sub(slot + 11).max(1);
-                let text = fit(label(name), room);
+                let display=if let Some(pool)=r["pool"].as_str().filter(|s|!s.is_empty()){format!("{pool} · {}",label(name))}else{label(name).to_string()};let text=fit(&display,room);
                 let _ = writeln!(
                     out,
                     "  {}{}  {}{}  {}",

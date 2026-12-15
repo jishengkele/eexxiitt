@@ -109,7 +109,7 @@ fn rules(cfg: &Value) -> Result<String> {
             ensure!(a.len() <= 128, "分流规则过多");
             for r in a {
                 let cidr: ipnet::Ipv4Net = field(r, "cidr")?.parse()?;
-                paths.push((format!(" ip daddr {cidr}"), field(r, "target")?));
+                paths.push((format!(" ip daddr {cidr}"), ops::route(cfg,field(r, "target")?)));
             }
         }
         let primary = field(b, "target")?;
@@ -128,7 +128,8 @@ fn rules(cfg: &Value) -> Result<String> {
         } else {
             primary
         };
-        if let Some(dns) = b["dns"].as_str() {
+        let actual=b["redirect"].as_str().unwrap_or(actual);
+        if let Some(dns) = b["dns"].as_str().filter(|_|actual!="block") {
             let resolver: Ipv4Addr = dns.parse().context("DNS 需要 IPv4 地址")?;
             ensure!(
                 !resolver.is_unspecified()
@@ -194,6 +195,7 @@ impl Manager {
         let db = Connection::open(format!("{DATA}/state.db"))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, op TEXT, subject TEXT, success INTEGER);")?;
+        metrics::start();
         let mut m = Self {
             db,
             reports: Default::default(),
@@ -240,6 +242,8 @@ impl Manager {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
             guard::scan(&mut c, rows);
+            metrics::sample(&c,rows);
+            for (id,h) in c["holds"].as_object().into_iter().flatten(){if !old["holds"][id].is_object(){metrics::record("隔离",id,h);}}
             if old["holds"] != c["holds"]
                 || (old["roster"] != c["roster"]
                     && c["bindings"]
@@ -279,6 +283,7 @@ impl Manager {
                     if !c["bindings"][id].is_object()
                         && guard::ready(row)
                         && !c["holds"][id].is_object()
+                        && ops::admit(&c,old["enroll"]["target"].as_str().unwrap_or("")).is_ok()
                         && c["excluded"][id] != true
                         && row["ip"]
                             .as_str()
@@ -296,7 +301,7 @@ impl Manager {
                     r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
                 })
             {
-                for k in ["holds", "misses", "excluded"] {
+                for k in ["holds", "misses", "excluded","switches"] {
                     if let Some(map) = c[k].as_object_mut() {
                         map.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
                     }
@@ -516,6 +521,7 @@ impl Manager {
             .unwrap_or(0)
             + 1;
         report[count_key] = json!(count);
+        metrics::record("探测",name,&report);
         self.reports.insert(name.into(), report);
         if count >= 2 {
             let old = self.read()?;
@@ -523,12 +529,19 @@ impl Manager {
             if policy::uses(&old, name) {
                 c["bad"][name] = json!(!ok);
             }
+            let mut extra=std::collections::BTreeMap::<String,u64>::new();
             let mut tested = std::collections::BTreeMap::new();
             for b in c["bindings"].as_object_mut().unwrap().values_mut() {
-                if b["target"] != name || (b["failed_over"] == true) != ok {
+                if b["redirect"].is_string() || b["target"] != name || (b["failed_over"] == true) != ok {
                     continue;
                 }
                 if let Some(backup) = b["backup"].as_str() {
+                    if !ok{
+ let cap=old["limits"][backup]["max"].as_u64().unwrap_or(0);
+ let delta=extra.entry(backup.to_string()).or_default();
+ if ops::mode(&old,backup)!="normal"||cap>0&&ops::used(&old,backup)+*delta>=cap{continue}
+ *delta+=1;
+ }
                     if !ok
                         && !*tested.entry(backup.to_owned()).or_insert_with(|| {
                             health::verify(slot(&old["exits"][backup]), &old["exits"][backup])
@@ -550,6 +563,7 @@ impl Manager {
                     return Err(err.into());
                 }
                 guest::sync(&c, false);
+                metrics::record("主备变化",name,&json!({"backup":!ok}));
                 eprintln!("主备状态变化 {name} 使用备用 {}", !ok);
             }
         }
@@ -573,6 +587,7 @@ impl Manager {
         };
         let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
+        if matches!(op.as_str(),"limits"|"allocate"|"rate"|"release_hold"|"reidentify"|"guest")&&!lookup{metrics::record(&op,&subject,&json!({"ok":result.is_ok()}));}
         if lookup {
             return result;
         }
@@ -627,6 +642,32 @@ impl Manager {
         }
         let mut remove = None;
         match op {
+ "history"=>return metrics::query(&v),
+ "rate"=>{
+ for k in ["seconds","day","hour"]{ensure!(v[k].as_u64().is_some_and(|x|x<=86400),"限制无效");}
+ c["rate"]=json!({"seconds":v["seconds"],"hour":v["hour"],"day":v["day"]});
+ }
+ "limits"|"allocate"=>{
+ let mut check=BTreeSet::new();
+ let mut changes=json!({});
+ if op=="limits"{
+ ops::configure(&mut c,&v)?;
+ let dst=ops::route(&c,name);
+ if dst!="block"&&dst!=name{check.insert(dst.to_owned());}
+ if ops::mode(&old,name)=="maintenance"&&ops::mode(&c,name)!="maintenance"{check.insert(name.to_owned());}
+ for (id,b) in c["bindings"].as_object().unwrap(){if policy::actual(b)!=policy::actual(&old["bindings"][id]){changes[id]=json!(policy::actual(b));}}
+ }else{
+ changes=ops::allocate(&mut c,&v,&self.reports)?;
+ for n in changes.as_object().unwrap().values(){check.insert(n.as_str().unwrap().to_string());}
+ }
+ ops::validate(&old,&c)?;
+ rules(&c)?;
+ let refs=c["govern"]["rules"].as_array().into_iter().flatten().filter(|r|r["target"]==name||r["backup"]==name).count();
+ if v["preview"]==true{return Ok(json!({"changes":changes,"refs":refs}));}
+ ensure!(v["confirm"]==changes,"分配结果已变化，请重新预览");
+ for n in check{let e=&c["exits"][&n];health::verify(slot(e),e)?;}
+ apply(&c)?;
+ }
             "reidentify" => {
                 guard::intervene(&mut c, &v)?;
                 apply(&c)?;
@@ -656,14 +697,14 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"limits":c["limits"],"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -733,6 +774,7 @@ impl Manager {
                     return Ok(guest::reply(&old, id, &self.reports));
                 }
                 let t = field(&v, "target")?;
+                if b["target"]!=t{ops::admit(&old,t)?;ensure!(old["limits"][t]["manual"]!=false,"禁止自选");}
                 ensure!(
                     auth["allowed"]
                         .as_array()
@@ -777,6 +819,9 @@ impl Manager {
                     b["backup"] = b["standby"].clone();
                 }
                 b["target"] = json!(t);
+                ops::throttle(&mut c,id)?;
+                ops::refresh(&mut c);
+                ops::validate(&old,&c)?;
                 apply(&c)?;
             }
             "dns" | "default" => {
@@ -800,6 +845,7 @@ impl Manager {
                                 "请先调整或撤销 out 权限"
                             );
                         }
+                        if b["target"]!=v["target"]{ops::admit(&old,field(&v,"target")?)?;}
                         b["target"] = v["target"].clone();
                         for k in ["standby", "home", "backup", "failed_over"] {
                             b.as_object_mut().unwrap().remove(k);
@@ -809,6 +855,7 @@ impl Manager {
                         }
                     }
                 }
+                ops::refresh(&mut c);ops::validate(&old,&c)?;
                 apply(&c)?;
             }
             "policy" => {
@@ -885,6 +932,8 @@ impl Manager {
                 }
             }
             "delete" => {
+                ensure!(ops::mode(&old,name)=="normal"&&!old["limits"].as_object().into_iter().flatten().any(|(_,l)|l["to"]==name),"请先结束维护");
+                if let Some(m)=c["limits"].as_object_mut(){m.remove(name);}
                 let e = exits.get(name).context("未知出口")?;
                 c["exits"].as_object_mut().unwrap().remove(name);
                 rules(&c)?;
@@ -928,6 +977,7 @@ impl Manager {
                     if let Some(allowed) = c["clients"][key]["allowed"].as_array() {
                         ensure!(allowed.contains(&v["target"]), "请先调整或撤销 out 权限");
                     }
+                    if old["bindings"][key]["target"]!=target{ops::admit(&c,target)?;}
                     let mut b = row.clone();
                     if let Some(dns) = v["dns"].as_str().filter(|s| !s.is_empty()) {
                         b["dns"] = json!(dns);
@@ -942,6 +992,7 @@ impl Manager {
                     b["rules"] = v["rules"].clone();
                     c["bindings"][key] = b;
                 }
+                ops::refresh(&mut c);ops::validate(&old,&c)?;
                 apply(&c)?
             }
             _ => bail!("不支持的操作"),
@@ -952,7 +1003,7 @@ impl Manager {
         {
             if matches!(
                 op,
-                "dns"
+                "dns" | "allocate" | "limits"
                     | "default"
                     | "bind"
                     | "policy"
@@ -982,13 +1033,13 @@ impl Manager {
         }
         if matches!(
             op,
-            "govern" | "bind" | "dns" | "default" | "guest" | "replace"
+            "limits"|"allocate"|"govern" | "bind" | "dns" | "default" | "guest" | "replace"
         ) {
             guest::refresh_resolvers(&old, &c);
         }
         if matches!(
             op,
-            "clients" | "bind" | "enroll" | "release_hold" | "reidentify" | "default"
+            "limits"|"allocate"|"guest"|"clients" | "bind" | "enroll" | "release_hold" | "reidentify" | "default"
         ) {
             guest::sync(&c, false);
         }
