@@ -9,6 +9,7 @@ use std::{
 };
 mod engine;
 mod guest;
+mod guard;
 mod health;
 mod network;
 mod panel;
@@ -77,7 +78,9 @@ fn list() -> Result<Value> {
             row["ip"] = json!(ip);
             row["mac"] = json!(mac);
             row["bridge"] = json!(bridge);
+            guard::observe(&mut row,&i["state"]["network"],d);
         }
+        if nics.len()!=1 {row["risk"]=json!("Incus 网卡数量异常");}
         all.push(row)
     }
     Ok(Value::Array(all))
@@ -113,7 +116,7 @@ fn serve() -> Result<()> {
             .as_millis()
             .max(1);
         let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
-        if last.elapsed() >= Duration::from_secs(60) {
+        if last.elapsed() >= Duration::from_secs(12) {
             if let Err(e) = manager.reconcile() {
                 eprintln!("同步异常 {e}")
             }

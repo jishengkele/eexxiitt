@@ -109,9 +109,28 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     let (plans, _) = policy::compile(c)?;
     let mut layer2 = String::new();
     let mut peers=String::new();
+    let mut deny=String::new();
+    for (_,b) in c["bindings"].as_object().into_iter().flatten(){
+        if let Some(port)=b["port"].as_str().filter(|p|!p.is_empty()){
+            ensure!(port.len()<=15 && port.bytes().all(|v|v.is_ascii_alphanumeric()||b"_.-".contains(&v)),"端口名无效");
+            let ip:Ipv4Addr=engine::field(b,"ip")?.parse()?;
+            let mac=engine::field(b,"mac")?;
+            if b["held"]==true || b["native"]!=true || b["target"]!="direct" {
+                layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\niifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
+            }
+            if b["held"]==true{
+                let bridge=engine::field(b,"bridge")?;
+                deny+=&format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
+            }
+        }
+    }
+    if !deny.is_empty(){
+        text+=&format!("table inet shlii_exit {{ chain quarantine {{ type filter hook prerouting priority -145; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{deny} }}\n}}\n");
+    }
     text = format!("add table bridge shlii_source\ndelete table bridge shlii_source\n{text}");
     let mut st = STATE.lock().unwrap();
     if plans.is_empty() {
+        if !layer2.is_empty(){text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\n}}\n");}
         run("nft", &["-f", "-"], &text)?;
         for (_, h) in st.handles.drain() {
             h.abort()

@@ -152,7 +152,9 @@ fn install(id: &str, b: &Value, key: &str, addr: Ipv4Addr) -> Result<()> {
         std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
     let bin = fs::read(path).context("缺少 out 安装包")?;
     let hash = hex::encode(Sha256::digest(&bin));
-    let conf=json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash}).to_string();
+    let conf=if key.is_empty(){
+        json!({"id":id,"readonly":true,"current":b["target"].as_str().unwrap_or("direct"),"disabled":b["disabled"],"owner":"shlii-exit","sha256":hash})
+    }else{json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash})}.to_string();
     let digest = hex::encode(Sha256::digest(conf.as_bytes()));
     let status = inside(
         b,
@@ -201,9 +203,10 @@ pub fn remove(b: &Value) -> Result<()> {
         r#"set -e
 k=/etc/shlii-out.key
 p=/usr/local/bin/out
+test ! -L "$k" && test ! -L "$p" || exit 1
 if [ -f "$k" ] && grep -q '"owner":"shlii-exit"' "$k";then
  h=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "$k")
- if [ -f "$p" ] && [ "$(sha256sum "$p"|cut -d' ' -f1)" = "$h" ];then rm -f "$p";fi
+ if [ -f "$p" ] && [ "$(sha256sum "$p"|cut -d' ' -f1)" = "$h" ];then rm -f "$p";elif [ -e "$p" ];then rm -f "$k";exit 1;fi
  rm -f "$k"
 fi"#,
         b"",
@@ -213,97 +216,84 @@ fi"#,
 pub fn report() -> Value {
     json!(*INSTALL.lock().unwrap())
 }
-pub fn sync(c: &Value) {
-    watch(c["enroll"].is_object() || c["clients"].as_object().is_some_and(|a| !a.is_empty()));
-    let mut ids = HashMap::new();
-    let mut live = HashSet::new();
-    let mut svc = SERVICES.lock().unwrap();
-    let mut jobs = vec![];
-    let mut statuses = INSTALL.lock().unwrap();
-    let mut bridges = HashMap::new();
-    for (id, g) in c["clients"].as_object().into_iter().flatten() {
-        let b = &c["bindings"][id];
-        let Some(bridge) = b["bridge"].as_str() else {
-            continue;
-        };
-        let Some(secret) = g["key"].as_str() else {
-            continue;
-        };
-        let addr = bridges
-            .entry(bridge)
-            .or_insert_with(|| address(bridge).ok());
-        let Some(addr) = *addr else {
-            statuses.insert(id.clone(), "网桥地址无效".into());
-            continue;
-        };
-        let name = format!("{bridge}/{addr}");
-        if !svc.contains_key(&name) {
-            match serve(bridge, addr) {
-                Ok(h) => {
-                    svc.insert(name.clone(), h);
-                }
-                Err(_) => {
-                    statuses.insert(id.clone(), "服务端口不可用".into());
-                    continue;
+// Keep preinstallation separate from route ownership and switching rights.
+static WANTED:LazyLock<Mutex<HashMap<String,Value>>>=LazyLock::new(Default::default);
+static CHECKED:LazyLock<Mutex<HashMap<String,std::time::Instant>>>=LazyLock::new(Default::default);
+static BUSY:LazyLock<Mutex<HashSet<String>>>=LazyLock::new(Default::default);
+
+pub fn sync(c:&Value,force:bool) {
+    watch(true);
+    let mut ids=HashMap::new();
+    let mut svc=SERVICES.lock().unwrap();
+    let mut live=HashSet::new();
+    let mut bridges=HashMap::new();
+    let mut wanted=HashMap::new();
+    for (id,row) in c["roster"].as_object().into_iter().flatten(){
+        let b=&c["bindings"][id];
+        let held=c["holds"][id].is_object();
+        let mut job=row.clone();
+        job["held"]=json!(held);
+        job["target"]=b["target"].clone();
+        job["disabled"]=c["excluded"][id].clone();
+        if let Some(key)=c["clients"][id]["key"].as_str().filter(|_|!held){
+            let Some(br)=b["bridge"].as_str() else{continue};
+            let Some(addr)=*bridges.entry(br).or_insert_with(||address(br).ok()) else{continue};
+            let name=format!("{br}/{addr}");
+            if !svc.contains_key(&name){
+                match serve(br,addr){
+                    Ok(h)=>{svc.insert(name.clone(),h);}
+                    Err(_)=>{INSTALL.lock().unwrap().insert(id.clone(),"服务端口不可用".into());continue}
                 }
             }
+            live.insert(name);
+            ids.insert((br.to_owned(),row["ip"].as_str().unwrap_or("").to_owned()),(id.clone(),key.to_owned()));
+            job["secret"]=json!(key);
+            job["addr"]=json!(addr);
         }
-        live.insert(name);
-        ids.insert(
-            (bridge.to_owned(), b["ip"].as_str().unwrap_or("").to_owned()),
-            (id.clone(), secret.to_owned()),
-        );
-        if statuses.get(id).is_none_or(|s| s != "安装中") {
-            statuses.insert(id.clone(), "安装中".into());
-            jobs.push((id.clone(), b.clone(), secret.to_owned(), addr));
+        wanted.insert(id.clone(),job);
+    }
+    *IDENTITIES.lock().unwrap()=ids;
+    svc.retain(|n,h|if live.contains(n){true}else{h.abort();false});
+    drop(svc);
+    let mut old=WANTED.lock().unwrap();
+    let mut last=CHECKED.lock().unwrap();
+    let mut busy=BUSY.lock().unwrap();
+    let mut report=INSTALL.lock().unwrap();
+    let mut jobs=Vec::new();
+    for (id,job) in &wanted{
+        let changed=old.get(id)!=Some(job);
+        if changed {last.remove(id);}
+        if !force && last.get(id).is_some_and(|t|t.elapsed()<Duration::from_secs(120)){continue}
+        if busy.insert(id.clone()){
+            if changed || !report.contains_key(id){report.insert(id.clone(),if job["held"]==true{"正在移除"}else{"安装中"}.into());}
+            jobs.push((id.clone(),job.clone()));
         }
     }
-    *IDENTITIES.lock().unwrap() = ids;
-    svc.retain(|n, h| {
-        if live.contains(n) {
-            true
-        } else {
-            h.abort();
-            false
-        }
-    });
-    statuses.retain(|id, _| c["clients"][id].is_object());
-    if !jobs.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            let Ok(inv) = list() else {
-                INSTALL.lock().unwrap().clear();
-                return;
-            };
-            for (id, b, key, addr) in jobs {
-                if !inv.as_array().unwrap().iter().any(|r| {
-                    r["id"] == id
-                        && r["name"] == b["name"]
-                        && r["project"] == b["project"]
-                        && r["status"] == "Running"
-                }) {
-                    INSTALL.lock().unwrap().insert(id, "等待实例就绪".into());
-                    continue;
-                }
-                let current = || {
-                    IDENTITIES
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|(a, k)| a == &id && k == &key)
+    last.retain(|id,_|wanted.contains_key(id));
+    report.retain(|id,_|wanted.contains_key(id));
+    *old=wanted;
+    if jobs.is_empty(){return}
+    jobs.sort_by_key(|(_,job)|job["held"]==true);
+    let queue=std::sync::Arc::new(Mutex::new(jobs));
+    for _ in 0..3{
+        let queue=queue.clone();
+        tokio::task::spawn_blocking(move||loop{
+            let Some((id,job))=queue.lock().unwrap().pop() else{return};
+            let current=||WANTED.lock().unwrap().get(&id)==Some(&job);
+            if current(){
+                let result=if job["held"]==true{
+                    remove(&job).map(|_|"已移除")
+                }else{
+                    let secret=job["secret"].as_str().unwrap_or("");
+                    let addr=job["addr"].as_str().and_then(|s|s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED);
+                    install(&id,&job,secret,addr).map(|_|if secret.is_empty(){"只读"}else{"已安装"})
                 };
-                if !current() {
-                    INSTALL.lock().unwrap().remove(&id);
-                    continue;
-                }
-                let result = install(&id, &b, &key, addr)
-                    .map(|_| "已安装".to_owned())
-                    .unwrap_or_else(|e| e.to_string());
-                if current() {
-                    INSTALL.lock().unwrap().insert(id, result);
-                } else {
-                    INSTALL.lock().unwrap().remove(&id);
+                if current(){
+                    if result.is_ok(){CHECKED.lock().unwrap().insert(id.clone(),std::time::Instant::now());}
+                    INSTALL.lock().unwrap().insert(id.clone(),result.map(String::from).unwrap_or_else(|e|e.to_string()));
                 }
             }
+            BUSY.lock().unwrap().remove(&id);
         });
     }
 }

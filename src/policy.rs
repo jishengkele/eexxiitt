@@ -219,7 +219,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
     }
     ensure!(entries(&g["rules"]).count() <= 128, "策略上限 128 条");
     for (id,b) in c["bindings"].as_object().into_iter().flatten() {
-        if b["strict"] == true || b["dual"] == true {
+        if b["held"]!=true && (b["strict"] == true || b["dual"] == true) {
             plans.insert(id.clone(), Plan::default());
         }
     }
@@ -300,7 +300,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
             .flatten()
             .filter(|(id, b)| scope(c, id, b, r))
         {
-            if b["target"] == "block" {
+            if b["held"]==true || b["target"] == "block" {
                 continue;
             }
             affected += 1;
@@ -345,7 +345,7 @@ pub fn explain(c: &Value, v: &Value) -> Result<Value> {
     ensure!(valid_domain(&d), "域名格式");
     let (plans, _) = compile(c)?;
     let hit = plans.get(id).and_then(|p| p.lookup(&d));
-    let target = hit.map_or(if b["strict"]==true {"block"} else {actual(b)}, |h| h.0);
+    let target = hit.map_or(if b["held"]==true || b["strict"]==true {"block"} else {actual(b)}, |h| h.0);
     Ok(
         json!({"target":target,"app":hit.map(|h|h.1),"default":actual(b),"rules":plans.get(id).map(|p|&p.rules),"domain":d}),
     )

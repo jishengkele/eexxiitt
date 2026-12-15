@@ -10,6 +10,10 @@ fn query(target: &str) -> Result<Value> {
     let cfg: Value = serde_json::from_slice(
         &std::fs::read("/etc/shlii-out.key").context("请使用 root，或联系管理员安装 out")?,
     )?;
+    if cfg["readonly"]==true {
+        ensure!(target.is_empty(),"管理员未开放出口切换");
+        return Ok(json!({"readonly":true,"current":cfg["current"],"items":[]}));
+    }
     let addr: SocketAddr = cfg["endpoint"].as_str().context("未配置")?.parse()?;
     let key = hmac::Key::new(
         hmac::HMAC_SHA256,
@@ -79,6 +83,12 @@ fn main() -> Result<()> {
         let v = query("")?;
         let now = v["current"].as_str().unwrap_or("-");
         println!("\nShlii Exit  ·  当前出口：{}", label(now));
+        if v["readonly"]==true {
+            ensure!(op!="use","管理员未开放出口切换");
+            println!("管理员暂未开放自助切换。");
+            if op.is_empty(){let _=input("   0   退出\n按回车退出：")?;}
+            break;
+        }
         if op == "current" {
             break;
         }
