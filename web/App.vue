@@ -14,7 +14,7 @@ async function api(op:string,data:any={}){
  const res=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Shlii':'1'},body:JSON.stringify({op,...data})})
  if(!res.ok)throw Error(op==='login'?'认证未通过，错误一次限制 10 分钟':'授权已失效或服务不可用')
  const result=await res.json()
- if(result.error)throw Error(result.error)
+ if(result.error && op!=='probe')throw Error(result.error)
  left.value=result.left
  return result
 }
@@ -26,7 +26,7 @@ async function submit(op:string,data:any={}){
  if(op==='bind'){selected.value=[];rules.value=[];target.value='direct'}
  if(op==='create'||op==='replace'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
- if(!['status','login'].includes(op))msg.value='配置已提交，列表已更新'
+ if(!['status','login','probe'].includes(op))msg.value='配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
 function bind(){
@@ -35,7 +35,7 @@ function bind(){
 function replaceExit(e:any){
  name.value=e.name
  replacing.value=true
- form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0}
+ form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,monitor:e.monitor,ddns:e.ddns}
 }
 function save(){
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
@@ -73,11 +73,14 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label v-if="form.kind.startsWith('vless')">UUID<input type="password" v-model="form.uuid" required></label>
 <template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label></template>
 <template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
+<label><input type="checkbox" v-model="form.monitor"> 定期探测 IPv4 出网</label>
+<label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪 A 记录（含出网探测）</label>
+<p v-if="form.monitor||form.ddns">启用后会经该出口访问 Cloudflare Trace，候选出口探测失败时保留旧配置。</p>
 <label>共享发送上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.mbps"></label>
 <section><button :disabled="busy">{{replacing?'替换并切换':'保存并启动'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
-<article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送上限</th><th>设备状态</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}</td><td>{{e.device}}</td><td>{{e.mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td><button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送上限</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
+<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>设备已创建仅表示本机网卡存在。实际出网需单独验证。</p>
 </template></main>
 </template>

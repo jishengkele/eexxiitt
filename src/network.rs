@@ -4,6 +4,8 @@ use rusqlite::Connection;
 use std::{collections::BTreeSet, net::Ipv4Addr};
 pub struct Manager {
     db: Connection,
+    reports: std::collections::BTreeMap<String,Value>,
+    cursor: usize,
 }
 pub fn check() -> Result<()> {
     println!("Incus: {}", list()?.as_array().unwrap().len());
@@ -86,7 +88,7 @@ impl Manager {
     pub fn open() -> Result<Self> {
         let db = Connection::open(format!("{DATA}/state.db"))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
-        let m = Self { db };
+        let m = Self { db, reports: Default::default(), cursor: 0 };
         let c = m.read()?;
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
@@ -155,6 +157,57 @@ impl Manager {
         }
         Ok(())
     }
+    pub fn next_check(&mut self)->Result<()> {
+        let state=self.read()?;
+        let monitored:Vec<_>=state["exits"].as_object().unwrap().iter()
+            .filter(|(_,e)|e["monitor"]==true || e["ddns"]==true).collect();
+        if !monitored.is_empty(){
+            let (name,e)=monitored[self.cursor%monitored.len()];
+            self.cursor=self.cursor.wrapping_add(1);
+            self.test_exit(name,e)?;
+        }
+        Ok(())
+    }
+    fn test_exit(&mut self,name:&str,e:&Value)->Result<()>{
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let mut report=json!({"checked":stamp});
+        if e["ddns"]==true{
+            let previous=field(e,"resolved")?;
+            match health::resolve(field(e,"server")?,previous){
+                Err(_)=>report["dns"]=json!("解析失败，保留原地址"),
+                Ok(address) if address!=previous=>{
+                    report["dns"]=json!(address);
+                    let update=if e["kind"]=="wg"{
+                        let n=slot(e);
+                        let dev=format!("sle{n}");
+                        let key=field(e,"public")?;
+                        let set=|a:&str|run("wg",&["set",&dev,"peer",key,"endpoint",&format!("{}:{}",a,e["port"])],"");
+                        let mut c=self.read()?;
+                        c["exits"][name]["resolved"]=json!(address);
+                        let switch=(||->Result<()>{
+                            set(&address)?;
+                            health::probe(n)?;
+                            self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;
+                            Ok(())
+                        })();
+                        if switch.is_err(){set(previous)?;}
+                        switch
+                    }else{
+                        self.dispatch(json!({"op":"replace","name":name,"exit":e})).map(|_|())
+                    };
+                    if update.is_err(){report["warning"]=json!("更新失败，保留原地址")}
+                },
+                Ok(address)=>report["dns"]=json!(address)
+            }
+        }
+        let n=slot(&self.read()?["exits"][name]);
+        match health::probe(n){
+            Ok(info)=>report["result"]=info,
+            Err(_)=>report["error"]=json!("探测失败")
+        }
+        self.reports.insert(name.into(),report);
+        Ok(())
+    }
     pub fn dispatch(&mut self, v: Value) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
@@ -163,11 +216,15 @@ impl Manager {
         let exits = old["exits"].as_object().unwrap();
         let mut remove = None;
         match op {
+            "probe" => {
+                self.test_exit(name,exits.get(name).context("未知出口")?)?;
+                return Ok(self.reports[name].clone())
+            }
             "status" => {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out}));
             }
@@ -199,7 +256,17 @@ impl Manager {
                 let mut e = v["exit"].clone();
                 ensure!(e.is_object(), "出口参数错误");
                 e["slot"] = json!(n);
+                e.as_object_mut().unwrap().remove("resolved");
+                if e["ddns"]==true{
+                    let host=field(&e,"server")?;
+                    ensure!(host.parse::<std::net::IpAddr>().is_err(),"DDNS 需要域名");
+                    e["resolved"]=json!(health::resolve(host,"")?);
+                }
                 engine::start(n, &e)?;
+                if (e["monitor"]==true || e["ddns"]==true) && health::probe(n).is_err(){
+                    engine::stop(n,field(&e,"kind")?);
+                    bail!("候选出口未通过实际出网探测，未应用")
+                }
                 c["exits"][name] = e;
                 if op=="replace"{
                     if let Err(err)=apply(&c){
@@ -253,6 +320,7 @@ impl Manager {
             }
             return Err(e.into());
         }
+        if matches!(op,"delete"|"replace"){self.reports.remove(name);}
         if let Some((n, k)) = remove {
             engine::stop(n, k)
         }

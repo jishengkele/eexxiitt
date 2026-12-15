@@ -19,7 +19,7 @@ fn hostname(s: &str) -> bool {
         })
 }
 pub fn config(e: &Value, n: u64) -> Result<Value> {
-    let server = field(e, "server")?;
+    let server = endpoint(e)?;
     ensure!(hostname(server), "服务器格式错误");
     let port = e["port"].as_u64().unwrap_or(0);
     ensure!((1..=65535).contains(&port), "端口越界");
@@ -76,8 +76,11 @@ fn ip(a: &[&str]) -> Result<String> {
 pub fn mark(n: u64) -> u64 {
     12000 + n
 }
+fn endpoint(e:&Value)->Result<&str>{
+    if e["resolved"].is_string(){field(e,"resolved")}else{field(e,"server")}
+}
 fn wg(e: &Value, dev: &str) -> Result<()> {
-    let dest = (field(e, "server")?, e["port"].as_u64().unwrap() as u16)
+    let dest = (endpoint(e)?, e["port"].as_u64().unwrap() as u16)
         .to_socket_addrs()?
         .next()
         .context("无法解析 WG 服务器")?;
@@ -103,6 +106,7 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
 pub fn stop(n: u64, kind: &str) {
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
+    let _ = ip(&["rule","del","pref",&t,"oif",&dev,"lookup",&t]);
     let _ = ip(&["rule", "del", "pref", &t, "fwmark", &t, "lookup", &t]);
     if kind == "wg" {
         let _ = ip(&["link", "del", &dev]);
@@ -208,6 +212,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         ip(&[
             "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
         ])?;
+        ip(&["rule","add","pref",&t,"oif",&dev,"lookup",&t])?;
         ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         if let Some(rate) = e["mbps"].as_u64().filter(|r| *r > 0) {
             ensure!(rate <= 100000, "限速超出范围");
