@@ -36,7 +36,7 @@ function bind(){
 function replaceExit(e:any){
  name.value=e.name
  replacing.value=true
- form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,monitor:e.monitor,ddns:e.ddns}
+ form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns}
 }
 function save(){
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
@@ -49,7 +49,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template>
 <main v-if="ready&&!status" class="login"><small>SHLII / EXIT</small><h1>宿主机管理</h1><p>输入 SSH 终端生成的一次性令牌</p><form @submit.prevent="submit('login',{token:token.trim()})"><input v-model="token" type="password" placeholder="临时 Token" autocomplete="off" required><button :disabled="busy||!token.trim()">验证并进入</button></form><p role="alert">{{msg}}</p></main>
 <main v-if="status"><header><strong>Shlii <i>Exit</i></strong><span :class="{warn:left<300}">授权剩余 {{ttl}}</span><button class="soft" @click="closePanel">关闭面板</button></header>
-<nav><button v-for="x in ['实例管理','落地出口']" :class="{soft:tab!==x}" @click="tab=x;msg=''">{{x}}</button></nav>
+<nav><button v-for="x in ['实例管理','落地出口','操作记录']" :class="{soft:tab!==x}" @click="tab=x;msg=''">{{x}}</button></nav>
 <h1>{{tab}}</h1><p role="alert">{{msg}}</p>
 <section><b>{{status.instances.length}} 台实例</b><span>{{Object.keys(status.bindings).length}} 台已接管</span><span>{{status.exits.length}} 个出口</span><button class="soft" @click="submit('sync')" :disabled="busy">同步列表</button></section>
 <template v-if="tab==='实例管理'">
@@ -63,6 +63,10 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连且不含规则会解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
 <tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
+</template>
+<template v-else-if="tab==='操作记录'">
+<article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th>结果</th></tr></thead>
+<tbody><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <button v-if="!form" @click="form={kind:'ss',method:'aes-256-gcm',path:'/',mbps:0}">＋ 添加落地</button>
@@ -79,11 +83,12 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label><input type="checkbox" v-model="form.monitor"> 定期探测 IPv4 出网</label>
 <label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪 A 记录（含出网探测）</label>
 <p v-if="form.monitor||form.ddns">启用后会经该出口访问 Cloudflare Trace，候选出口探测失败时保留旧配置。</p>
+<label>共享接收上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.down_mbps"></label>
 <label>共享发送上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.mbps"></label>
 <section><button :disabled="busy">{{replacing?'替换并切换':'保存并启动'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
-<article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送上限</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送 / 接收 Mbps</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
+<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>设备已创建仅表示本机网卡存在。实际出网需单独验证。</p>
 </template></main>
 </template>

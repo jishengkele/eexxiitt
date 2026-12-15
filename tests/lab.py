@@ -10,7 +10,7 @@ def run(*args,data='',check=True):
     return p.stdout.strip()
 def rpc(op,**kw):
     v=json.loads(run('shlii-exit','rpc',data=json.dumps(dict(op=op,**kw)),check=False))
-    if 'error' in v:raise RuntimeError(op,v['error'])
+    if 'error' in v and not (op=='probe' and 'checked' in v):raise RuntimeError(op,v['error'])
     return v
 state=rpc('status')
 byname={i['name']:i for i in state['instances']}
@@ -154,7 +154,10 @@ print(s.recv(64).decode())""")
         print('PASS DDNS stale, failed resolution, rejected unreachable, verified rotation')
     for port,kind in enumerate(('ss','socks5','vless','vless-ws'),5931):
         print('Testing',kind,flush=True)
-        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,sni='lab.invalid',path='/test'))
+        rpc('create',name='lab',exit=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,down_mbps=25,sni='lab.invalid',path='/test'))
+        assert 'tbf' in cmd('tc qdisc show dev sle1')
+        assert 'police' in cmd('tc filter show dev sle1 ingress')
+        assert password not in json.dumps(rpc('status'))
         bind('lab')
         verify_dnat()
         for guest in guests:

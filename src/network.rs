@@ -52,12 +52,23 @@ fn rules(cfg: &Value) -> Result<String> {
                 paths.push((format!(" ip daddr {cidr}"), field(r, "target")?));
             }
         }
-        let primary=field(b,"target")?;
-        let actual=if let Some(backup)=b["backup"].as_str().filter(|s|!s.is_empty()){
-            ensure!(primary!=backup && slot(&cfg["exits"][primary])>0 && slot(&cfg["exits"][backup])>0,"主备出口必须存在且不同");
-            if b["failed_over"]==true{backup}else{primary}
-        }else{primary};
-        paths.push((String::new(),actual));
+        let primary = field(b, "target")?;
+        let actual = if let Some(backup) = b["backup"].as_str().filter(|s| !s.is_empty()) {
+            ensure!(
+                primary != backup
+                    && slot(&cfg["exits"][primary]) > 0
+                    && slot(&cfg["exits"][backup]) > 0,
+                "主备出口必须存在且不同"
+            );
+            if b["failed_over"] == true {
+                backup
+            } else {
+                primary
+            }
+        } else {
+            primary
+        };
+        paths.push((String::new(), actual));
         for (cond, target) in paths {
             let key = format!("{base}{cond}");
             match target {
@@ -93,6 +104,7 @@ impl Manager {
     pub fn open() -> Result<Self> {
         let db = Connection::open(format!("{DATA}/state.db"))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);INSERT OR IGNORE INTO state VALUES(1,'{\"exits\":{},\"bindings\":{}}');")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, op TEXT, subject TEXT, success INTEGER);")?;
         let m = Self {
             db,
             reports: Default::default(),
@@ -172,8 +184,13 @@ impl Manager {
             .as_object()
             .unwrap()
             .iter()
-            .filter(|(name, e)| e["monitor"] == true || e["ddns"] == true ||
-                state["bindings"].as_object().unwrap().values().any(|b| b["target"].as_str()==Some(name.as_str()) && b["backup"].is_string()))
+            .filter(|(name, e)| {
+                e["monitor"] == true
+                    || e["ddns"] == true
+                    || state["bindings"].as_object().unwrap().values().any(|b| {
+                        b["target"].as_str() == Some(name.as_str()) && b["backup"].is_string()
+                    })
+            })
             .collect();
         if !monitored.is_empty() {
             let (name, e) = monitored[self.cursor % monitored.len()];
@@ -228,7 +245,7 @@ impl Manager {
                         self.dispatch(json!({"op":"replace","name":name,"exit":e}))
                             .map(|_| ())
                     };
-                    if let Err(err)=update {
+                    if let Err(err) = update {
                         eprintln!("DDNS {name} 更新未提交 {err}");
                         report["warning"] = json!("更新失败，保留原地址")
                     }
@@ -241,33 +258,63 @@ impl Manager {
             Ok(info) => report["result"] = info,
             Err(_) => report["error"] = json!("探测失败"),
         }
-        let ok=report["result"].is_object();
-        let count_key=if ok{"successes"}else{"failures"};
-        let count=self.reports.get(name).and_then(|r|r[count_key].as_u64()).unwrap_or(0)+1;
-        report[count_key]=json!(count);
-        self.reports.insert(name.into(),report);
-        if count>=2{
-            let old=self.read()?;
-            let mut c=old.clone();
-            let mut tested=std::collections::BTreeMap::new();
-            for b in c["bindings"].as_object_mut().unwrap().values_mut(){
-                if b["target"]!=name || (b["failed_over"]==true)!=ok {continue}
-                if let Some(backup)=b["backup"].as_str(){
-                    if !ok && !*tested.entry(backup.to_owned()).or_insert_with(||health::probe(slot(&old["exits"][backup])).is_ok()){continue}
-                    b["failed_over"]=json!(!ok);
+        let ok = report["result"].is_object();
+        let count_key = if ok { "successes" } else { "failures" };
+        let count = self
+            .reports
+            .get(name)
+            .and_then(|r| r[count_key].as_u64())
+            .unwrap_or(0)
+            + 1;
+        report[count_key] = json!(count);
+        self.reports.insert(name.into(), report);
+        if count >= 2 {
+            let old = self.read()?;
+            let mut c = old.clone();
+            let mut tested = std::collections::BTreeMap::new();
+            for b in c["bindings"].as_object_mut().unwrap().values_mut() {
+                if b["target"] != name || (b["failed_over"] == true) != ok {
+                    continue;
+                }
+                if let Some(backup) = b["backup"].as_str() {
+                    if !ok
+                        && !*tested
+                            .entry(backup.to_owned())
+                            .or_insert_with(|| health::probe(slot(&old["exits"][backup])).is_ok())
+                    {
+                        continue;
+                    }
+                    b["failed_over"] = json!(!ok);
                 }
             }
-            if old!=c{
+            if old != c {
                 apply(&c)?;
-                if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){
-                    apply(&old)?;return Err(err.into())
+                if let Err(err) = self
+                    .db
+                    .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
+                {
+                    apply(&old)?;
+                    return Err(err.into());
                 }
-                eprintln!("主备状态变化 {name} 使用备用 {}",!ok);
+                eprintln!("主备状态变化 {name} 使用备用 {}", !ok);
             }
         }
         Ok(())
     }
-    pub fn dispatch(&mut self, v: Value) -> Result<Value> {
+    pub fn dispatch(&mut self,v:Value)->Result<Value>{
+        let op=v["op"].as_str().unwrap_or("").to_owned();
+        let subject=if let Some(ids)=v["ids"].as_array(){
+            format!("{} 台实例",ids.len())
+        }else{v["name"].as_str().filter(|s|valid(s)).unwrap_or("").to_owned()};
+        let result=self.execute(v);
+        if matches!(op.as_str(),"create"|"replace"|"bind"|"policy"|"delete"|"sync"){
+            if self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),?1,?2,?3)",rusqlite::params![op,subject,result.is_ok()]).is_ok(){
+                let _=self.db.execute("DELETE FROM audit WHERE id <= (SELECT max(id)-1000 FROM audit)",[]);
+            }else{eprintln!("操作审计写入失败")}
+        }
+        result
+    }
+    fn execute(&mut self, v: Value) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
         let name = v["name"].as_str().unwrap_or("");
@@ -283,9 +330,11 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
-                return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out}));
+                let mut q=self.db.prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
+                let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit}));
             }
             "policy" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
@@ -362,8 +411,8 @@ impl Manager {
                     ensure!(row["status"] == "Running", "实例不在运行中");
                     let mut b = row.clone();
                     b["target"] = json!(target);
-                    if let Some(backup)=v["backup"].as_str().filter(|s|!s.is_empty()){
-                        b["backup"]=json!(backup);
+                    if let Some(backup) = v["backup"].as_str().filter(|s| !s.is_empty()) {
+                        b["backup"] = json!(backup);
                     }
                     b["rules"] = v["rules"].clone();
                     c["bindings"][key] = b;
