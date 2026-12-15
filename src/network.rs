@@ -297,7 +297,9 @@ impl Manager {
                     }
                 }
             }
-            if old != c
+            if c["bindings"].as_object().unwrap().is_empty() && old["bindings"].as_object().unwrap().is_empty() && c["pending_rules"]!=true {
+                if old!=c {self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;}
+            }else if old != c
                 || c["pending_rules"]==true
                 || split::expired()
                 || (c["bindings"].as_object().unwrap().values().any(|b| {
