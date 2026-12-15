@@ -505,6 +505,22 @@ fn schedule() {
     assert_eq!(check_interval(512), Duration::from_secs(1));
 }
 #[test]
+fn dns_follows_standby_before_cidr() {
+    let mut c=json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"a","backup":"b","dns":"1.1.1.1","rules":[{"cidr":"0.0.0.0/0","target":"direct"}]}},"exits":{"a":{"slot":1},"b":{"slot":2}}});
+    let a=rules(&c).unwrap();
+    assert!(a.contains("th dport 53 meta mark set 12001"));
+    assert!(a.contains("dnat ip to 1.1.1.1"));
+    assert!(a.find("th dport 53").unwrap()<a.find("ip daddr 0.0.0.0/0").unwrap());
+    c["bindings"]["x"]["failed_over"]=json!(true);
+    let b=rules(&c).unwrap();
+    assert!(b.contains("th dport 53 meta mark set 12002"));
+    assert!(b.contains("th dport 53 oifname != \"sle2\" counter drop"));
+    for s in ["127.0.0.1","0.0.0.0","bad","ff02::1","224.0.0.1"] {
+        c["bindings"]["x"]["dns"]=json!(s);
+        assert!(rules(&c).is_err());
+    }
+}
+#[test]
 fn test_policy() {
     let mut c = json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"test"}},"exits":{}});
     assert!(rules(&c).is_err());
