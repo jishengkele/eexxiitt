@@ -54,11 +54,11 @@ function bind(){
 function replaceExit(e:any){
  name.value=e.name
  replacing.value=true
- form.value={kind:e.kind,dedicated:e.dedicated,protected:e.protected,udp_peer:e.udp_peer,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
+ form.value={kind:e.kind,dedicated:e.dedicated,protected:e.protected,udp_peer:e.udp_peer,listen_port:e.listen_port,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
 }
 function save(){
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
- submit(replacing.value?'replace':'create',{name:name.value,exit:form.value})
+ submit(replacing.value?'replace':'create',{name:name.value,exit:{...form.value,listen_port:form.value.listen_port===''?undefined:form.value.listen_port}})
 }
 function remove(n:string){if(confirm('删除出口 '+n+'？'))submit('delete',{name:n})}
 async function closePanel(){if(!confirm('关闭本次面板并注销？'))return;try{await api('close')}catch{}clear();msg.value='已发送关闭请求，请关闭页面'}
@@ -116,7 +116,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template v-if="form.kind==='vless-ws'"><label>TLS 域名<input v-model="form.sni" required></label><label>WS Host<input v-model="form.host"></label><label>WS 路径<input v-model="form.path" required></label>
 <label>自签证书或 CA 公共证书（可选）<textarea v-model.trim="form.certificate" rows="4" maxlength="16384" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>
 <small>仅信任从落地机核对过的 PEM 公共证书，切勿粘贴私钥。留空使用系统信任库。替换时需重新填写。</small></template>
-<template v-if="form.kind==='wg'"><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>隧道 IPv6 / CIDR（选填）<input v-model="form.address6"></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
+<template v-if="form.kind==='wg'"><label>宿主机 UDP 监听端口（选填）<input type="number" min="1" max="65535" step="1" v-model.number="form.listen_port" placeholder="留空自动分配"></label><small>使用宿主机防火墙白名单时，请填写已获准的本地端口。替换时新旧出口不能共用端口。</small><label>本机隧道 IPv4 / CIDR<input v-model="form.address" required></label><label>隧道 IPv6 / CIDR（选填）<input v-model="form.address6"></label><label>本机私钥<input type="password" v-model="form.private" required></label><label>对端公钥<input v-model="form.public" required></label><label>预共享密钥（可选）<input type="password" v-model="form.psk"></label></template>
 <label><input type="checkbox" v-model="form.monitor"> 定期探测出网</label>
 <label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪（含出网探测）</label>
 <label v-if="form.ddns"><input type="checkbox" v-model="form.aaaa">跟踪 AAAA（默认 A）</label>
@@ -128,7 +128,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section><button :disabled="busy">{{replacing?'替换并切换':'保存并启动'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
 <article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送 / 接收 Mbps</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in status.exits"><td>{{e.name}}<small v-if="e.dedicated">应用专用</small><small v-if="e.protected">受保护家宽</small></td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.state}}<small v-if="e.ddns">{{e.aaaa?'AAAA':'A'}}</small></td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small><small v-for="(v,k) in e.health?.checks">{{k}} · {{v===false?'失败':(v.ip||'DNS 正常')+' · '+v.ms+' ms'}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<tbody><tr v-for="e in status.exits"><td>{{e.name}}<small v-if="e.dedicated">应用专用</small><small v-if="e.protected">受保护家宽</small></td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}<small v-if="e.kind==='wg'">本机 UDP · {{e.listen_port||'自动'}}</small></td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.state}}<small v-if="e.ddns">{{e.aaaa?'AAAA':'A'}}</small></td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small><small v-for="(v,k) in e.health?.checks">{{k}} · {{v===false?'失败':(v.ip||'DNS 正常')+' · '+v.ms+' ms'}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>设备已创建仅表示本机网卡存在。实际出网需单独验证。</p>
 </template></main>
 </template>

@@ -656,7 +656,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
@@ -842,6 +842,12 @@ impl Manager {
                     .context("出口数量超限")?;
                 let mut e = v["exit"].clone();
                 ensure!(e.is_object(), "出口参数错误");
+                if e["kind"] == "wg" {
+                    if let Some(p) = engine::wg_port(&e)? {
+                        ensure!(!exits.values().any(|x| x["kind"] == "wg" && x["listen_port"] == p as u64),
+                            "WireGuard 本机监听端口已被使用。替换期间新旧出口并存，请选择另一个已获准的端口");
+                    }
+                }
                 e["slot"] = json!(n);
                 e.as_object_mut().unwrap().remove("resolved");
                 if e["ddns"] == true {

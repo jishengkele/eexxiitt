@@ -111,7 +111,29 @@ fn endpoint(e: &Value) -> Result<&str> {
         field(e, "server")
     }
 }
+pub fn wg_port(e: &Value) -> Result<Option<u16>> {
+    if e["listen_port"].is_null() {
+        return Ok(None);
+    }
+    let p = e["listen_port"].as_u64().filter(|v| (1..=65535).contains(v))
+        .context("WireGuard 本机监听端口应为 1 到 65535 的整数")?;
+    Ok(Some(p as u16))
+}
+
+#[test]
+fn wg_local_port_is_optional_and_numeric() {
+    assert_eq!(wg_port(&json!({"port":51820})).unwrap(), None);
+    for value in [1, 48516, 65535] {
+        assert_eq!(wg_port(&json!({"listen_port":value})).unwrap(), Some(value));
+    }
+    for invalid in [json!(0), json!(-1), json!(65536), json!(1.5), json!("51820"), json!(true)] {
+        assert!(wg_port(&json!({"listen_port":invalid})).is_err());
+    }
+}
+
 fn wg(e: &Value, dev: &str) -> Result<()> {
+    let port = wg_port(e)?;
+    let listen = port.map(|p| format!("ListenPort = {p}\n")).unwrap_or_default();
     let dest = (endpoint(e)?, e["port"].as_u64().unwrap() as u16)
         .to_socket_addrs()?
         .next()
@@ -126,7 +148,7 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
         s.parse::<ipnet::Ipv6Net>()?;
     }
     let allowed = if v6.is_some() { ", ::/0" } else { "" };
-    let conf=format!("[Interface]\nPrivateKey = {}\n[Peer]\nPublicKey = {}\n{extra}Endpoint = {dest}\nAllowedIPs = 0.0.0.0/0{allowed}\nPersistentKeepalive = 25\n",field(e,"private")?,field(e,"public")?);
+    let conf=format!("[Interface]\n{listen}PrivateKey = {}\n[Peer]\nPublicKey = {}\n{extra}Endpoint = {dest}\nAllowedIPs = 0.0.0.0/0{allowed}\nPersistentKeepalive = 25\n",field(e,"private")?,field(e,"public")?);
     ip(&["link", "add", dev, "type", "wireguard"])?;
     run("wg", &["setconf", dev, "/dev/stdin"], &conf)?;
     ip(&[
@@ -140,7 +162,13 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
     if let Some(s) = v6 {
         ip(&["-6", "addr", "add", s, "dev", dev, "nodad", "noprefixroute"])?;
     }
-    ip(&["link", "set", dev, "mtu", &WG_MTU.to_string(), "up"])?;
+    let up = ip(&["link", "set", dev, "mtu", &WG_MTU.to_string(), "up"]);
+    if let Some(p) = port {
+        up.with_context(|| format!("WireGuard 启动失败，请检查本机 UDP {p} 是否已占用"))?;
+        ensure!(run("wg", &["show", dev, "listen-port"], "")?.trim() == p.to_string(), "WireGuard 监听端口与配置不符");
+    } else {
+        up?;
+    }
     Ok(())
 }
 pub fn stop(n: u64, kind: &str) {

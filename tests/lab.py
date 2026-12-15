@@ -135,7 +135,9 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
     inside('ip addr add 10.234.12.1/24 dev wglab')
     inside('ip -6 addr add fd23:4::1/64 dev wglab nodad')
     inside('ip link set wglab up')
-    rpc('create',name='lab',exit=dict(kind='wg',server='192.0.2.2',port=31869,public=run('wg','pubkey',data=key),private=client,address='10.234.12.2/32',address6='fd23:4::2/128'))
+    rpc('create',name='lab',exit=dict(kind='wg',server='192.0.2.2',port=31869,listen_port=31870,public=run('wg','pubkey',data=key),private=client,address='10.234.12.2/32',address6='fd23:4::2/128'))
+    dev=rpc('status')['exits'][0]['device']
+    assert run('wg','show',dev,'listen-port')=='31870'
     bind('lab')
     for g in guests:
         if not ping(g,'10.234.12.1'):
