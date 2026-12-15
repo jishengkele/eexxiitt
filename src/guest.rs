@@ -175,7 +175,8 @@ if [ -e "$p" ];then
  test "$actual" = "$old"
  test -x "$p" && sha256sum "$k"|cut -d' ' -f1
 fi
-exit 0"#.replace("APP_SHA",&hash),
+exit 0"#
+            .replace("APP_SHA", &hash),
         b"",
     )?;
     if status.trim() == digest {
@@ -201,8 +202,11 @@ mv -f "$p" /usr/local/bin/out"#,
     Ok(())
 }
 pub fn remove(b: &Value) -> Result<()> {
-    let path = std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
-    let hash = fs::read(path).map(|bin|hex::encode(Sha256::digest(bin))).unwrap_or_default();
+    let path =
+        std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
+    let hash = fs::read(path)
+        .map(|bin| hex::encode(Sha256::digest(bin)))
+        .unwrap_or_default();
     inside(
         b,
         &r#"set -e
@@ -242,7 +246,11 @@ pub fn sync(c: &Value, force: bool) {
         let held = c["holds"][id].is_object();
         let mut job = row.clone();
         job["held"] = json!(held);
-        job["target"] = if b["failed_over"]==true{json!("备用线路")}else{b["target"].clone()};
+        job["target"] = if b["failed_over"] == true {
+            json!("备用线路")
+        } else {
+            b["target"].clone()
+        };
         job["disabled"] = c["excluded"][id].clone();
         if let Some(key) = c["clients"][id]["key"].as_str().filter(|_| !held) {
             let Some(br) = b["bridge"].as_str() else {
@@ -367,15 +375,24 @@ pub fn sync(c: &Value, force: bool) {
         });
     }
 }
-pub fn reply(c: &Value, id: &str,reports:&std::collections::BTreeMap<String,Value>) -> Value {
+pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, Value>) -> Value {
     let b = &c["bindings"][id];
-    let items:Vec<_>=c["clients"][id]["allowed"].as_array().into_iter().flatten().map(|name|{
- let k=name.as_str().unwrap_or("");
- let state=if k=="direct"{"直连"}else{health::state(&c["exits"][k],reports.get(k))};
- json!({"name":name,"state":state,"up":state!="故障"})
- }).collect();
-    let active=policy::actual(b);
-    let visible=items.iter().any(|r|r["name"]==active);
+    let items: Vec<_> = c["clients"][id]["allowed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            let k = name.as_str().unwrap_or("");
+            let state = if k == "direct" {
+                "直连"
+            } else {
+                health::state(&c["exits"][k], reports.get(k))
+            };
+            json!({"name":name,"state":state,"up":state!="故障"})
+        })
+        .collect();
+    let active = policy::actual(b);
+    let visible = items.iter().any(|r| r["name"] == active);
     json!({"ok":true,"selected":b["target"],"current":if !visible && b["failed_over"]==true{"备用线路"}else{active},"failover":b["failed_over"]==true,"items":items})
 }
 

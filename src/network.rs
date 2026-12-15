@@ -201,7 +201,14 @@ impl Manager {
             cursor: 0,
         };
         let c = m.read()?;
-        if c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true){guard::emergency(&c)?;}
+        if c["bindings"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|b| b["held"] == true)
+        {
+            guard::emergency(&c)?;
+        }
         if !c["bindings"].as_object().unwrap().is_empty() {
             apply(&c)?;
         }
@@ -233,15 +240,33 @@ impl Manager {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
             guard::scan(&mut c, rows);
-            if old["holds"]!=c["holds"] || (old["roster"]!=c["roster"] && c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true)) || (c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true) != run("nft",&["list","table","inet","shlii_emergency"],"").is_ok()){
-                let result=guard::emergency(&c);
-                for (id,h) in c["holds"].as_object().into_iter().flatten(){
-                    if !old["holds"][id].is_object(){let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'isolate',?,?)",rusqlite::params![format!("{} {}",id,h["reason"].as_str().unwrap_or("网络异常")),result.is_ok()]);}
+            if old["holds"] != c["holds"]
+                || (old["roster"] != c["roster"]
+                    && c["bindings"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|b| b["held"] == true))
+                || (c["bindings"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|b| b["held"] == true)
+                    != run("nft", &["list", "table", "inet", "shlii_emergency"], "").is_ok())
+            {
+                let result = guard::emergency(&c);
+                for (id, h) in c["holds"].as_object().into_iter().flatten() {
+                    if !old["holds"][id].is_object() {
+                        let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'isolate',?,?)",rusqlite::params![format!("{} {}",id,h["reason"].as_str().unwrap_or("网络异常")),result.is_ok()]);
+                    }
                 }
-                c["pending_rules"]=json!(true);
-                self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;
-                guest::sync(&c,false);
-                if let Err(e)=result{eprintln!("紧急隔离失败 {e}");}
+                c["pending_rules"] = json!(true);
+                self.db
+                    .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
+                guest::sync(&c, false);
+                if let Err(e) = result {
+                    eprintln!("紧急隔离失败 {e}");
+                }
             }
             if let Some(project) = old["enroll"]["project"].as_str() {
                 for row in rows
@@ -267,13 +292,13 @@ impl Manager {
                 }
             }
             if !rows.is_empty()
-                && rows
-                    .iter()
-                    .all(|r| r["pending"]!=true && r["id"].as_str().is_some_and(|s| !s.is_empty()))
+                && rows.iter().all(|r| {
+                    r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
+                })
             {
-                for k in ["holds","misses","excluded"]{
-                    if let Some(map)=c[k].as_object_mut(){
-                        map.retain(|id,_|rows.iter().any(|r|r["id"]==*id));
+                for k in ["holds", "misses", "excluded"] {
+                    if let Some(map) = c[k].as_object_mut() {
+                        map.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
                     }
                 }
                 for id in old["bindings"]
@@ -302,10 +327,16 @@ impl Manager {
                     }
                 }
             }
-            if c["bindings"].as_object().unwrap().is_empty() && old["bindings"].as_object().unwrap().is_empty() && c["pending_rules"]!=true {
-                if old!=c {self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()])?;}
-            }else if old != c
-                || c["pending_rules"]==true
+            if c["bindings"].as_object().unwrap().is_empty()
+                && old["bindings"].as_object().unwrap().is_empty()
+                && c["pending_rules"] != true
+            {
+                if old != c {
+                    self.db
+                        .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
+                }
+            } else if old != c
+                || c["pending_rules"] == true
                 || split::expired()
                 || (c["bindings"].as_object().unwrap().values().any(|b| {
                     b["held"] == true
@@ -327,8 +358,12 @@ impl Manager {
                 }
             }
         }
-        if run("nft",&["list","table","inet","shlii_boot"],"").is_ok(){guard::boot_done()?;}
-        if c["holds"]!=old["holds"] {guard::emergency(&c)?;}
+        if run("nft", &["list", "table", "inet", "shlii_boot"], "").is_ok() {
+            guard::boot_done()?;
+        }
+        if c["holds"] != old["holds"] {
+            guard::emergency(&c)?;
+        }
         guest::sync(&c, false);
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
@@ -383,7 +418,7 @@ impl Manager {
         let mut report = json!({"checked":stamp});
         if e["ddns"] == true {
             let previous = field(e, "resolved")?;
-            match health::resolve(field(e, "server")?, previous,e["aaaa"]==true) {
+            match health::resolve(field(e, "server")?, previous, e["aaaa"] == true) {
                 Err(_) => report["dns"] = json!("解析失败，保留原地址"),
                 Ok(address) if address != previous => {
                     report["dns"] = json!(address);
@@ -410,7 +445,15 @@ impl Manager {
                                         "peer",
                                         key,
                                         "endpoint",
-                                        &format!("{}:{}", if a.contains(':'){format!("[{a}]")}else{a.to_owned()}, e["port"]),
+                                        &format!(
+                                            "{}:{}",
+                                            if a.contains(':') {
+                                                format!("[{a}]")
+                                            } else {
+                                                a.to_owned()
+                                            },
+                                            e["port"]
+                                        ),
                                     ],
                                     "",
                                 )
@@ -419,7 +462,7 @@ impl Manager {
                             c["exits"][name]["resolved"] = json!(address);
                             let switch = (|| -> Result<()> {
                                 set(&address)?;
-                                health::verify(n,e)?;
+                                health::verify(n, e)?;
                                 self.db.execute(
                                     "UPDATE state SET data=? WHERE id=1",
                                     [c.to_string()],
@@ -456,11 +499,15 @@ impl Manager {
             }
         }
         let n = slot(&self.read()?["exits"][name]);
-        let checks=health::suite(n,e,manual);
-        let ok=health::passes(e,&checks);
-        if checks["tcp4"].is_object(){report["result"]=checks["tcp4"].clone();}
-        if !ok{report["error"]=json!("必选探测失败");}
-        report["checks"]=checks;
+        let checks = health::suite(n, e, manual);
+        let ok = health::passes(e, &checks);
+        if checks["tcp4"].is_object() {
+            report["result"] = checks["tcp4"].clone();
+        }
+        if !ok {
+            report["error"] = json!("必选探测失败");
+        }
+        report["checks"] = checks;
         let count_key = if ok { "successes" } else { "failures" };
         let count = self
             .reports
@@ -483,9 +530,10 @@ impl Manager {
                 }
                 if let Some(backup) = b["backup"].as_str() {
                     if !ok
-                        && !*tested
-                            .entry(backup.to_owned())
-                            .or_insert_with(|| health::verify(slot(&old["exits"][backup]),&old["exits"][backup]).is_ok())
+                        && !*tested.entry(backup.to_owned()).or_insert_with(|| {
+                            health::verify(slot(&old["exits"][backup]), &old["exits"][backup])
+                                .is_ok()
+                        })
                     {
                         continue;
                     }
@@ -501,7 +549,7 @@ impl Manager {
                     apply(&old)?;
                     return Err(err.into());
                 }
-                guest::sync(&c,false);
+                guest::sync(&c, false);
                 eprintln!("主备状态变化 {name} 使用备用 {}", !ok);
             }
         }
@@ -523,9 +571,11 @@ impl Manager {
                 .unwrap_or("")
                 .to_owned()
         };
-        let lookup=op=="guest" && v["target"]=="";
+        let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
-        if lookup{return result}
+        if lookup {
+            return result;
+        }
         if matches!(
             op.as_str(),
             "dns"
@@ -539,7 +589,8 @@ impl Manager {
                 | "clients"
                 | "guest"
                 | "govern"
-                | "release_hold" | "reidentify"
+                | "release_hold"
+                | "reidentify"
                 | "enroll"
         ) {
             if self
@@ -576,7 +627,10 @@ impl Manager {
         }
         let mut remove = None;
         match op {
-            "reidentify"=>{guard::intervene(&mut c,&v)?;apply(&c)?;}
+            "reidentify" => {
+                guard::intervene(&mut c, &v)?;
+                apply(&c)?;
+            }
             "library" => return Ok(policy::library(&c)),
             "diagnose" => return policy::explain(&c, &v),
             "stats" => return Ok(json!({"hits":split::stats()})),
@@ -676,7 +730,7 @@ impl Manager {
                     "无权操作"
                 );
                 if v["target"] == "" {
-                    return Ok(guest::reply(&old, id,&self.reports));
+                    return Ok(guest::reply(&old, id, &self.reports));
                 }
                 let t = field(&v, "target")?;
                 ensure!(
@@ -699,18 +753,19 @@ impl Manager {
                 );
                 if t != "direct" {
                     ensure!(
-                        exits.get(t).is_some_and(|e| e["dedicated"] != true && health::state(e,self.reports.get(t))!="故障"
+                        exits.get(t).is_some_and(|e| e["dedicated"] != true
+                            && health::state(e, self.reports.get(t)) != "故障"
                             && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
                                 .exists()),
                         "出口不可用"
                     );
                 }
                 if b["target"] == t {
-                    return Ok(guest::reply(&old, id,&self.reports));
+                    return Ok(guest::reply(&old, id, &self.reports));
                 }
-                if t!="direct" {
-                    let e=&old["exits"][t];
-                    health::verify(slot(e),e).context("出口实际检测未通过，原选择未改变")?;
+                if t != "direct" {
+                    let e = &old["exits"][t];
+                    health::verify(slot(e), e).context("出口实际检测未通过，原选择未改变")?;
                 }
                 if b["backup"].is_string() {
                     b["home"] = b["target"].clone();
@@ -794,12 +849,21 @@ impl Manager {
                     ensure!(host.parse::<std::net::IpAddr>().is_err(), "DDNS 需要域名");
                     e["resolved"] = match candidate {
                         Some(ip) => json!(ip),
-                        None => json!(health::resolve(host, "",e["aaaa"]==true)?),
+                        None => json!(health::resolve(host, "", e["aaaa"] == true)?),
                     };
                 }
-                ensure!(e["check6"]!=true || engine::supports6(&e),"双栈检测需要配置隧道 IPv6");
+                ensure!(
+                    e["check6"] != true || engine::supports6(&e),
+                    "双栈检测需要配置隧道 IPv6"
+                );
                 engine::start(n, &e)?;
-                if (e["monitor"] == true || e["ddns"] == true || e["check6"]==true || e["check_udp"]==true || op=="replace") && health::verify(n,&e).is_err() {
+                if (e["monitor"] == true
+                    || e["ddns"] == true
+                    || e["check6"] == true
+                    || e["check_udp"] == true
+                    || op == "replace")
+                    && health::verify(n, &e).is_err()
+                {
                     engine::stop(n, field(&e, "kind")?);
                     bail!("候选出口未通过实际出网探测，未应用")
                 }
@@ -889,7 +953,8 @@ impl Manager {
                     | "replace"
                     | "guest"
                     | "govern"
-                    | "release_hold" | "reidentify"
+                    | "release_hold"
+                    | "reidentify"
             ) {
                 apply(&old)?
             }
@@ -899,7 +964,7 @@ impl Manager {
             }
             return Err(e.into());
         }
-        if matches!(op,"release_hold"|"reidentify"){
+        if matches!(op, "release_hold" | "reidentify") {
             guard::emergency(&c)?;
         }
         if matches!(op, "delete" | "replace") {

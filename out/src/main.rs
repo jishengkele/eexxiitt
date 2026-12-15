@@ -80,34 +80,57 @@ fn main() -> Result<()> {
                 },
         "用法：out | out list | out current | out use 编号或名称"
     );
-    if op.is_empty(){return ui::menu()}
-    let v=query("")?;
-    let now=v["current"].as_str().unwrap_or("-");
-    println!("\nShlii Exit  ·  当前出口：{}",label(now));
-    if v["readonly"]==true{
-        ensure!(op!="use","管理员未开放出口切换");
+    if op.is_empty() {
+        return ui::menu();
+    }
+    let v = query("")?;
+    let now = v["current"].as_str().unwrap_or("-");
+    println!("\nShlii Exit  ·  当前出口：{}", label(now));
+    if v["readonly"] == true {
+        ensure!(op != "use", "管理员未开放出口切换");
         println!("管理员暂未开放自助切换。");
         return Ok(());
     }
-    if v["failover"]==true{println!("主线路：{}（使用备用）",label(v["selected"].as_str().unwrap_or("-")));}
-    if op=="current"{return Ok(())}
-    let rows=v["items"].as_array().context("列表不可用")?;
-    if op=="list"{
-        for (i,r) in rows.iter().enumerate(){
-            let name=r["name"].as_str().unwrap_or("");
-            println!(" {:>3}   {:<24} {}",i+1,label(name),if r["up"]!=true{"不可用"}else if name==now{"当前使用"}else{"可选"});
-        }
-        return Ok(())
+    if v["failover"] == true {
+        println!(
+            "主线路：{}（使用备用）",
+            label(v["selected"].as_str().unwrap_or("-"))
+        );
     }
-    let raw=&args[1];
-    if raw.is_empty()||raw=="0"{return Ok(())}
-    let row=match raw.parse::<usize>(){
-        Ok(i)=>rows.get(i.wrapping_sub(1)),
-        Err(_)=>rows.iter().find(|r|r["name"]==raw.as_str())
-    }.context("出口不在授权列表")?;
-    ensure!(row["up"]==true,"出口不可用");
-    let name=row["name"].as_str().context("无效出口")?;
+    if op == "current" {
+        return Ok(());
+    }
+    let rows = v["items"].as_array().context("列表不可用")?;
+    if op == "list" {
+        for (i, r) in rows.iter().enumerate() {
+            let name = r["name"].as_str().unwrap_or("");
+            println!(
+                " {:>3}   {:<24} {}",
+                i + 1,
+                label(name),
+                if r["up"] != true {
+                    "不可用"
+                } else if name == now {
+                    "当前使用"
+                } else {
+                    "可选"
+                }
+            );
+        }
+        return Ok(());
+    }
+    let raw = &args[1];
+    if raw.is_empty() || raw == "0" {
+        return Ok(());
+    }
+    let row = match raw.parse::<usize>() {
+        Ok(i) => rows.get(i.wrapping_sub(1)),
+        Err(_) => rows.iter().find(|r| r["name"] == raw.as_str()),
+    }
+    .context("出口不在授权列表")?;
+    ensure!(row["up"] == true, "出口不可用");
+    let name = row["name"].as_str().context("无效出口")?;
     query(name)?;
-    println!("出口切换成功：{}",label(name));
+    println!("出口切换成功：{}", label(name));
     Ok(())
 }

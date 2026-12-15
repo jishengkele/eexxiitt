@@ -122,8 +122,11 @@ pub fn ready(row: &Value) -> bool {
 }
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
-    if let Some(m)=c["misses"].as_object_mut(){
-        m.retain(|id,_|rows.iter().any(|r|r["id"]==*id && r["status"]=="Running"));
+    if let Some(m) = c["misses"].as_object_mut() {
+        m.retain(|id, _| {
+            rows.iter()
+                .any(|r| r["id"] == *id && r["status"] == "Running")
+        });
     }
     for row in rows.iter().filter(|r| r["status"] == "Running") {
         let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else {
@@ -136,10 +139,13 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
             && row["actual4"].as_array().is_some_and(Vec::is_empty)
             && row["mac"] == b["mac"]
         {
-            let now=health::stamp();
-            let since=c["misses"][id]["since"].as_u64().filter(|t|*t<=now).unwrap_or(now);
-            c["misses"][id]=json!({"since":since});
-            if now.saturating_sub(since)>=45 && reason.is_none() {
+            let now = health::stamp();
+            let since = c["misses"][id]["since"]
+                .as_u64()
+                .filter(|t| *t <= now)
+                .unwrap_or(now);
+            c["misses"][id] = json!({"since":since});
+            if now.saturating_sub(since) >= 45 && reason.is_none() {
                 reason = Some("持续 45 秒未观察到主 IPv4".into());
             }
         } else if let Some(m) = c["misses"].as_object_mut() {
@@ -209,91 +215,134 @@ fn static_and_extra_networks() {
 
 #[test]
 fn hold_revokes_and_stays_after_address_is_restored() {
-    let mut c=json!({"bindings":{"u":{"ip":"10.0.0.2","mac":"a","bridge":"br0"}},"clients":{"u":{"allowed":["direct"]}}});
-    let mut row=json!({"id":"u","name":"vm","project":"default","status":"Running","observed":true,"mac":"a","bridge":"br0","ip":"10.0.0.3"});
+    let mut c = json!({"bindings":{"u":{"ip":"10.0.0.2","mac":"a","bridge":"br0"}},"clients":{"u":{"allowed":["direct"]}}});
+    let mut row = json!({"id":"u","name":"vm","project":"default","status":"Running","observed":true,"mac":"a","bridge":"br0","ip":"10.0.0.3"});
     scan(&mut c, &[row.clone()]);
     assert_eq!(c["bindings"]["u"]["ip"], "10.0.0.2");
     assert!(c["clients"]["u"].is_null());
     assert_eq!(c["bindings"]["u"]["held"], true);
-    row["ip"]=json!("10.0.0.2");
-    scan(&mut c,&[row]);
+    row["ip"] = json!("10.0.0.2");
+    scan(&mut c, &[row]);
     assert!(c["holds"]["u"].is_object());
-    assert_eq!(c["excluded"]["u"],true);
+    assert_eq!(c["excluded"]["u"], true);
 }
 
-fn key(row:&Value)->Value{
+fn key(row: &Value) -> Value {
     json!({"ip":row["ip"],"mac":row["mac"],"bridge":row["bridge"],"ip6":row["ip6"]})
 }
-pub fn intervene(c:&mut Value,v:&Value)->Result<()>{
-    let rows=list()?;
-    let rows=rows.as_array().unwrap();
-    let ids=v["ids"].as_array().context("请选择实例")?;
-    ensure!(!ids.is_empty(),"请选择实例");
-    for id in ids{
-        let id=id.as_str().context("UUID 无效")?;
-        let row=rows.iter().find(|r|r["id"]==id).context("实例不存在")?;
+pub fn intervene(c: &mut Value, v: &Value) -> Result<()> {
+    let rows = list()?;
+    let rows = rows.as_array().unwrap();
+    let ids = v["ids"].as_array().context("请选择实例")?;
+    ensure!(!ids.is_empty(), "请选择实例");
+    for id in ids {
+        let id = id.as_str().context("UUID 无效")?;
+        let row = rows.iter().find(|r| r["id"] == id).context("实例不存在")?;
         {
-            ensure!(c["holds"][id].is_object() && c["bindings"][id].is_object(),"仅支持已隔离的受管实例");
-            ensure!(ready(row)&&row["risk"].is_null() && v["confirm"][id]==key(row),"身份已变化或仍存在异常，请刷新并重新核对");
-            ensure!(rows.iter().filter(|r|r["bridge"]==row["bridge"] && (r["ip"]==row["ip"]||r["mac"]==row["mac"])).count()==1,"地址或 MAC 冲突");
-            if c["bindings"][id]["dual"]==true{ensure!(row["actual6"].as_array().is_some_and(|a|a.len()==1 && a[0]==row["ip6"]),"需要唯一的 IPv6 地址");}
-            for k in ["ip","ip6","actual4","actual6","mac","bridge","port","project","name"]{
-                c["bindings"][id][k]=row[k].clone();
+            ensure!(
+                c["holds"][id].is_object() && c["bindings"][id].is_object(),
+                "仅支持已隔离的受管实例"
+            );
+            ensure!(
+                ready(row) && row["risk"].is_null() && v["confirm"][id] == key(row),
+                "身份已变化或仍存在异常，请刷新并重新核对"
+            );
+            ensure!(
+                rows.iter()
+                    .filter(|r| r["bridge"] == row["bridge"]
+                        && (r["ip"] == row["ip"] || r["mac"] == row["mac"]))
+                    .count()
+                    == 1,
+                "地址或 MAC 冲突"
+            );
+            if c["bindings"][id]["dual"] == true {
+                ensure!(
+                    row["actual6"]
+                        .as_array()
+                        .is_some_and(|a| a.len() == 1 && a[0] == row["ip6"]),
+                    "需要唯一的 IPv6 地址"
+                );
             }
-            c["holds"][id]["reviewed"]=json!(health::stamp());
+            for k in [
+                "ip", "ip6", "actual4", "actual6", "mac", "bridge", "port", "project", "name",
+            ] {
+                c["bindings"][id][k] = row[k].clone();
+            }
+            c["holds"][id]["reviewed"] = json!(health::stamp());
         }
     }
-    scan(c,rows);
+    scan(c, rows);
     Ok(())
 }
 
 // Independent of app maps, DNS state, and the target exit being operational.
-pub fn emergency(c:&Value)->Result<()> {
-    let mut entries=std::collections::BTreeSet::new();
-    for (id,b) in c["bindings"].as_object().into_iter().flatten(){
-        if b["held"]!=true {continue}
-        for row in [b,&c["roster"][id]] {
-            let Some(mac)=row["mac"].as_str() else{continue};
-            if mac.len()==17 && mac.split(':').count()==6 && mac.split(':').all(|s|s.len()==2 && s.bytes().all(|b|b.is_ascii_hexdigit())){
+pub fn emergency(c: &Value) -> Result<()> {
+    let mut entries = std::collections::BTreeSet::new();
+    for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+        if b["held"] != true {
+            continue;
+        }
+        for row in [b, &c["roster"][id]] {
+            let Some(mac) = row["mac"].as_str() else {
+                continue;
+            };
+            if mac.len() == 17
+                && mac.split(':').count() == 6
+                && mac
+                    .split(':')
+                    .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 entries.insert(mac.to_lowercase());
             }
         }
     }
-    gate("shlii_emergency",entries)
+    gate("shlii_emergency", entries)
 }
-fn gate(table:&str,macs:std::collections::BTreeSet<String>)->Result<()>{
-    let mut text=format!("add table inet {table}\ndelete table inet {table}\n");
-    if !macs.is_empty(){
-        let keys=macs.into_iter().collect::<Vec<_>>().join(", ");
+fn gate(table: &str, macs: std::collections::BTreeSet<String>) -> Result<()> {
+    let mut text = format!("add table inet {table}\ndelete table inet {table}\n");
+    if !macs.is_empty() {
+        let keys = macs.into_iter().collect::<Vec<_>>().join(", ");
         text+=&format!("table inet {table} {{\nchain stop {{ type filter hook prerouting priority -149; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\nether saddr {{ {keys} }} counter drop\n}}\n}}\n");
     }
-    run("nft",&["-f","-"],&text)?;
+    run("nft", &["-f", "-"], &text)?;
     Ok(())
 }
-pub fn boot()->Result<()>{
-    let f=format!("{DATA}/state.db");
-    if !std::path::Path::new(&f).exists(){return Ok(())}
-    let db=rusqlite::Connection::open_with_flags(f,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let raw:String=db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get(0))?;
-    let c:Value=serde_json::from_str(&raw)?;
-    let mut macs=std::collections::BTreeSet::new();
-    for (_,b) in c["bindings"].as_object().into_iter().flatten(){
-        let mac=engine::field(b,"mac")?;
-        ensure!(mac.len()==17 && mac.split(':').count()==6 && mac.split(':').all(|s|s.len()==2 && s.bytes().all(|b|b.is_ascii_hexdigit())),"MAC 格式错误");
+pub fn boot() -> Result<()> {
+    let f = format!("{DATA}/state.db");
+    if !std::path::Path::new(&f).exists() {
+        return Ok(());
+    }
+    let db = rusqlite::Connection::open_with_flags(f, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let raw: String = db.query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
+    let c: Value = serde_json::from_str(&raw)?;
+    let mut macs = std::collections::BTreeSet::new();
+    for (_, b) in c["bindings"].as_object().into_iter().flatten() {
+        let mac = engine::field(b, "mac")?;
+        ensure!(
+            mac.len() == 17
+                && mac.split(':').count() == 6
+                && mac
+                    .split(':')
+                    .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            "MAC 格式错误"
+        );
         macs.insert(mac.to_owned());
     }
-    gate("shlii_boot",macs)
+    gate("shlii_boot", macs)
 }
-pub fn boot_done()->Result<()>{gate("shlii_boot",Default::default())}
-
+pub fn boot_done() -> Result<()> {
+    gate("shlii_boot", Default::default())
+}
 
 #[test]
-fn dhcp_grace_is_elapsed_time_not_poll_count(){
- let mut c=json!({"bindings":{"x":{"mac":"a","ip":"10.0.0.2"}}});
- let r=json!({"id":"x","status":"Running","mac":"a","actual4":[]});
- for _ in 0..10{scan(&mut c,std::slice::from_ref(&r));}
- assert!(c["holds"]["x"].is_null());
- c["misses"]["x"]["since"]=json!(health::stamp()-46);
- scan(&mut c,&[r]);
- assert_eq!(c["bindings"]["x"]["held"],true);
+fn dhcp_grace_is_elapsed_time_not_poll_count() {
+    let mut c = json!({"bindings":{"x":{"mac":"a","ip":"10.0.0.2"}}});
+    let r = json!({"id":"x","status":"Running","mac":"a","actual4":[]});
+    for _ in 0..10 {
+        scan(&mut c, std::slice::from_ref(&r));
+    }
+    assert!(c["holds"]["x"].is_null());
+    c["misses"]["x"]["since"] = json!(health::stamp() - 46);
+    scan(&mut c, &[r]);
+    assert_eq!(c["bindings"]["x"]["held"], true);
 }

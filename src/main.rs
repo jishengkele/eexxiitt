@@ -40,10 +40,10 @@ fn list() -> Result<Value> {
         let cfg = &i["config"];
         let id = cfg["volatile.uuid"].as_str().unwrap_or("");
         let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
-        let Some(devices)=i["expanded_devices"].as_object().filter(|m|!m.is_empty()) else{
+        let Some(devices) = i["expanded_devices"].as_object().filter(|m| !m.is_empty()) else {
             // Incus can briefly return a placeholder while cloning or rebuilding.
-            row["pending"]=json!(true);
-            row["status"]=json!("Pending");
+            row["pending"] = json!(true);
+            row["status"] = json!("Pending");
             all.push(row);
             continue;
         };
@@ -165,7 +165,7 @@ async fn daemon() -> Result<()> {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
-        Some("boot-guard")=>guard::boot(),
+        Some("boot-guard") => guard::boot(),
         Some("daemon") => daemon(),
         Some("panel") => panel::start(&a[2..]),
         Some("inventory") => {

@@ -164,7 +164,7 @@ pub fn stop(n: u64, kind: &str) {
         "table",
         &t,
     ]);
-    let _ = ip(&["-6","rule","del","pref",&t,"oif",&dev,"lookup",&t]);
+    let _ = ip(&["-6", "rule", "del", "pref", &t, "oif", &dev, "lookup", &t]);
     let _ = ip(&["-6", "rule", "del", "pref", &t, "fwmark", &t, "lookup", &t]);
     let _ = ip(&[
         "-6",
@@ -298,7 +298,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
                 "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
             ])?;
         }
-        ip(&["-6","rule","add","pref",&t,"oif",&dev,"lookup",&t])?;
+        ip(&["-6", "rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
         ip(&["-6", "rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         limits(&dev, e)?;
         Ok(())
