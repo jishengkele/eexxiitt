@@ -95,7 +95,10 @@ fn serve() -> Result<()> {
             revents: 0,
         };
         // Poll a single borrowed listener. No descriptor ownership is transferred.
-        let wait = probe.saturating_duration_since(std::time::Instant::now()).as_millis().max(1);
+        let wait = probe
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .max(1);
         let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
         if last.elapsed() >= Duration::from_secs(60) {
             if let Err(e) = manager.reconcile() {

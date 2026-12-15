@@ -24,6 +24,19 @@ pub fn enabled(e: &Value) -> bool {
     e["kind"] == "socks5" && e["udp_peer"] == true
 }
 
+pub fn restore(n: u64, e: &Value) {
+    if !enabled(e) || ACTIVE.lock().unwrap().get(&n).is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let result = (|| -> Result<()> {
+        let mut cfg = serde_json::from_slice(&fs::read(format!("{DATA}/{n}.json"))?)?;
+        setup(n, &mut cfg, true)
+    })();
+    if let Err(err) = result {
+        eprintln!("出口 {n} UDP 控制端口未恢复，将在同步时重试 {err}");
+    }
+}
+
 pub fn setup(n: u64, cfg: &mut Value, restore: bool) -> Result<()> {
     let upstream = cfg["outbounds"][0].clone();
     let (port, token) = if restore {
@@ -78,7 +91,11 @@ async fn string(s: &mut TcpStream) -> Result<Vec<u8>> {
     let len = s.read_u8().await?;
     bytes(s, len as usize).await
 }
-async fn associate(s: &mut TcpStream, o: &Value, token: &str) -> Result<(TcpStream,UdpSocket,UdpSocket)> {
+async fn associate(
+    s: &mut TcpStream,
+    o: &Value,
+    token: &str,
+) -> Result<(TcpStream, UdpSocket, UdpSocket)> {
     ensure!(
         s.read_u8().await? == 5 && string(s).await?.contains(&2),
         "SOCKS5 auth required"
@@ -117,13 +134,18 @@ async fn associate(s: &mut TcpStream, o: &Value, token: &str) -> Result<(TcpStre
     ensure!(port != 0, "invalid UDP port");
     let mut peer = r.peer_addr()?;
     peer.set_port(port);
-    let upstream = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    let upstream = UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .await?;
     upstream.connect(peer).await?;
     let local = UdpSocket::bind("127.0.0.1:0").await?;
-    let mut reply = vec![5,0,0,1,127,0,0,1];
+    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
     reply.extend_from_slice(&local.local_addr()?.port().to_be_bytes());
     s.write_all(&reply).await?;
-    Ok((r,local,upstream))
+    Ok((r, local, upstream))
 }
 async fn address(s: &mut TcpStream) -> Result<u16> {
     match s.read_u8().await? {
@@ -156,23 +178,30 @@ impl Target {
         }
     }
     fn normalize(&self, packet: &mut [u8], local: std::net::SocketAddr) -> bool {
-        if self.first.is_none() && !self.ambiguous { return false; }
+        if self.first.is_none() && !self.ambiguous {
+            return false;
+        }
         if let (Some(addr), std::net::SocketAddr::V4(v4)) = (destination(packet), local) {
             if addr[..4] == v4.ip().octets() && addr[4..] == v4.port().to_be_bytes() {
-                let Some(dst) = self.first.filter(|_| !self.ambiguous) else { return false };
+                let Some(dst) = self.first.filter(|_| !self.ambiguous) else {
+                    return false;
+                };
                 packet[4..10].copy_from_slice(&dst);
             }
         }
         true
     }
 }
-async fn forward(mut control: TcpStream, mut session: (TcpStream, UdpSocket, UdpSocket)) -> Result<()> {
+async fn forward(
+    mut control: TcpStream,
+    mut session: (TcpStream, UdpSocket, UdpSocket),
+) -> Result<()> {
     let (remote, local, upstream) = &mut session;
     let source = upstream.local_addr()?;
     let mut client = None;
     let mut target = Target::default();
     let mut buf = vec![0; 65536];
-    let (mut a,mut b)=([0u8],[0u8]);
+    let (mut a, mut b) = ([0u8], [0u8]);
     loop {
         tokio::select! {
             _ = control.read(&mut a) => return Ok(()),
@@ -201,19 +230,19 @@ async fn forward(mut control: TcpStream, mut session: (TcpStream, UdpSocket, Udp
 #[test]
 fn relay_replies() {
     let addr = "192.0.2.12:4444".parse().unwrap();
-    let mut t=Target::default();
-    let q=[0,0,0,1,1,1,1,1,0,53,88];
-    let bad=[0,0,0,1,192,0,2,12,17,92,88];
-    let mut r=bad;
-    assert!(!t.normalize(&mut r,addr));
+    let mut t = Target::default();
+    let q = [0, 0, 0, 1, 1, 1, 1, 1, 0, 53, 88];
+    let bad = [0, 0, 0, 1, 192, 0, 2, 12, 17, 92, 88];
+    let mut r = bad;
+    assert!(!t.normalize(&mut r, addr));
     t.remember(&q);
-    assert!(t.normalize(&mut r,addr));
-    assert_eq!(r,q);
-    let mut good=q;
-    assert!(t.normalize(&mut good,addr));
-    assert_eq!(good,q);
-    t.remember(&[0,0,0,1,8,8,8,8,0,53]);
-    let mut uncertain=bad;
-    assert!(!t.normalize(&mut uncertain,addr));
-    assert_eq!(uncertain,bad);
+    assert!(t.normalize(&mut r, addr));
+    assert_eq!(r, q);
+    let mut good = q;
+    assert!(t.normalize(&mut good, addr));
+    assert_eq!(good, q);
+    t.remember(&[0, 0, 0, 1, 8, 8, 8, 8, 0, 53]);
+    let mut uncertain = bad;
+    assert!(!t.normalize(&mut uncertain, addr));
+    assert_eq!(uncertain, bad);
 }

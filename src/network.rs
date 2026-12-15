@@ -5,7 +5,25 @@ use std::{collections::BTreeSet, net::Ipv4Addr};
 pub struct Manager {
     db: Connection,
     reports: std::collections::BTreeMap<String, Value>,
+    retries: std::collections::BTreeMap<String, Retry>,
     cursor: usize,
+}
+struct Retry {
+    address: String,
+    failures: u32,
+    deadline: std::time::Instant,
+}
+impl Retry {
+    fn remaining(&self, address: &str, manual: bool, now: std::time::Instant) -> Option<Duration> {
+        if manual || self.address != address || self.deadline <= now {
+            return None;
+        }
+        Some(self.deadline - now)
+    }
+    fn failed(address: String, failures: u32) -> Self {
+        let delay = 15u64 << failures.saturating_sub(1).min(3);
+        Self { address, failures, deadline: std::time::Instant::now() + Duration::from_secs(delay) }
+    }
 }
 pub fn check() -> Result<()> {
     println!("Incus: {}", list()?.as_array().unwrap().len());
@@ -72,14 +90,21 @@ fn rules(cfg: &Value) -> Result<String> {
         } else {
             primary
         };
-        if let Some(dns)=b["dns"].as_str() {
-            let resolver: Ipv4Addr=dns.parse().context("DNS 需要 IPv4 地址")?;
-            ensure!(!resolver.is_unspecified() && !resolver.is_loopback() && !resolver.is_multicast() && !resolver.is_broadcast() && !resolver.is_link_local(),"无效 DNS 地址");
-            let n=slot(&cfg["exits"][actual]);
-            ensure!(n>0,"指定 DNS 需要代理或 WireGuard 出口");
-            let key=format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
-            dns_mark+=&format!("{key} meta mark set {} counter return\n",engine::mark(n));
-            dns_nat+=&format!("{key} counter dnat ip to {resolver}\n");
+        if let Some(dns) = b["dns"].as_str() {
+            let resolver: Ipv4Addr = dns.parse().context("DNS 需要 IPv4 地址")?;
+            ensure!(
+                !resolver.is_unspecified()
+                    && !resolver.is_loopback()
+                    && !resolver.is_multicast()
+                    && !resolver.is_broadcast()
+                    && !resolver.is_link_local(),
+                "无效 DNS 地址"
+            );
+            let n = slot(&cfg["exits"][actual]);
+            ensure!(n > 0, "指定 DNS 需要代理或 WireGuard 出口");
+            let key = format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
+            dns_mark += &format!("{key} meta mark set {} counter return\n", engine::mark(n));
+            dns_nat += &format!("{key} counter dnat ip to {resolver}\n");
             dns_guard+=&format!("{key} ip daddr != {resolver} counter drop\n{key} oifname != \"sle{n}\" counter drop\n{key} counter return\n");
             dns_input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
         }
@@ -128,6 +153,7 @@ impl Manager {
         let m = Self {
             db,
             reports: Default::default(),
+            retries: Default::default(),
             cursor: 0,
         };
         let c = m.read()?;
@@ -140,9 +166,8 @@ impl Manager {
                 if let Err(err) = engine::start(n, e) {
                     eprintln!("出口 {n} 未恢复 {err}")
                 }
-            } else if relay::enabled(e) {
-                let mut cfg=serde_json::from_slice(&fs::read(format!("{DATA}/{n}.json"))?)?;
-                relay::setup(n,&mut cfg,true)?;
+            } else {
+                relay::restore(n, e);
             }
         }
         Ok(m)
@@ -190,6 +215,7 @@ impl Manager {
         let routes = run("ip", &["-4", "route", "show", "table", "all"], "")?;
         for e in exits.values() {
             let n = slot(e);
+            relay::restore(n, e);
             if !routes
                 .lines()
                 .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
@@ -218,11 +244,11 @@ impl Manager {
         if !monitored.is_empty() {
             let (name, e) = monitored[self.cursor % monitored.len()];
             self.cursor = self.cursor.wrapping_add(1);
-            self.test_exit(name, e)?;
+            self.test_exit(name, e, false)?;
         }
         Ok(check_interval(monitored.len()))
     }
-    fn test_exit(&mut self, name: &str, e: &Value) -> Result<()> {
+    fn test_exit(&mut self, name: &str, e: &Value, manual: bool) -> Result<()> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -233,6 +259,11 @@ impl Manager {
                 Err(_) => report["dns"] = json!("解析失败，保留原地址"),
                 Ok(address) if address != previous => {
                     report["dns"] = json!(address);
+                    let retry = self.retries.get(name).filter(|v| v.address == address);
+                    let failures = retry.map_or(0, |v| v.failures);
+                    if let Some(left) = retry.and_then(|r| r.remaining(&address, manual, std::time::Instant::now())) {
+                        report["warning"] = json!(format!("候选地址连续失败 {failures} 次，至少 {} 秒后重试",left.as_secs()+1));
+                    } else {
                     let update = if e["kind"] == "wg" {
                         let n = slot(e);
                         let dev = format!("sle{n}");
@@ -265,15 +296,22 @@ impl Manager {
                         }
                         switch
                     } else {
-                        self.dispatch(json!({"op":"replace","name":name,"exit":e}))
+                        self.dispatch_with_address(json!({"op":"replace","name":name,"exit":e}), Some(&address))
                             .map(|_| ())
                     };
                     if let Err(err) = update {
+                        self.retries.insert(name.to_owned(),Retry::failed(address, failures.saturating_add(1)));
                         eprintln!("DDNS {name} 更新未提交 {err}");
                         report["warning"] = json!("更新失败，保留原地址")
+                    } else {
+                        self.retries.remove(name);
+                    }
                     }
                 }
-                Ok(address) => report["dns"] = json!(address),
+                Ok(address) => {
+                    self.retries.remove(name);
+                    report["dns"] = json!(address);
+                }
             }
         }
         let n = slot(&self.read()?["exits"][name]);
@@ -325,6 +363,9 @@ impl Manager {
         Ok(())
     }
     pub fn dispatch(&mut self, v: Value) -> Result<Value> {
+        self.dispatch_with_address(v, None)
+    }
+    fn dispatch_with_address(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let op = v["op"].as_str().unwrap_or("").to_owned();
         let subject = if let Some(ids) = v["ids"].as_array() {
             format!("{} 台实例", ids.len())
@@ -335,7 +376,7 @@ impl Manager {
                 .unwrap_or("")
                 .to_owned()
         };
-        let result = self.execute(v);
+        let result = self.execute(v,candidate);
         if matches!(
             op.as_str(),
             "create" | "replace" | "bind" | "policy" | "delete" | "sync"
@@ -358,7 +399,7 @@ impl Manager {
         }
         result
     }
-    fn execute(&mut self, v: Value) -> Result<Value> {
+    fn execute(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
         let name = v["name"].as_str().unwrap_or("");
@@ -367,7 +408,7 @@ impl Manager {
         let mut remove = None;
         match op {
             "probe" => {
-                self.test_exit(name, exits.get(name).context("未知出口")?)?;
+                self.test_exit(name, exits.get(name).context("未知出口")?, true)?;
                 return Ok(self.reports[name].clone());
             }
             "status" => {
@@ -419,7 +460,10 @@ impl Manager {
                 if e["ddns"] == true {
                     let host = field(&e, "server")?;
                     ensure!(host.parse::<std::net::IpAddr>().is_err(), "DDNS 需要域名");
-                    e["resolved"] = json!(health::resolve(host, "")?);
+                    e["resolved"] = match candidate {
+                        Some(ip) => json!(ip),
+                        None => json!(health::resolve(host, "")?),
+                    };
                 }
                 engine::start(n, &e)?;
                 if (e["monitor"] == true || e["ddns"] == true) && health::probe(n).is_err() {
@@ -458,8 +502,8 @@ impl Manager {
                         .context("实例不存在")?;
                     ensure!(row["status"] == "Running", "实例不在运行中");
                     let mut b = row.clone();
-                    if let Some(dns)=v["dns"].as_str().filter(|s|!s.is_empty()){
-                        b["dns"]=json!(dns);
+                    if let Some(dns) = v["dns"].as_str().filter(|s| !s.is_empty()) {
+                        b["dns"] = json!(dns);
                     }
                     b["target"] = json!(target);
                     if let Some(backup) = v["backup"].as_str().filter(|s| !s.is_empty()) {
@@ -486,6 +530,7 @@ impl Manager {
             return Err(e.into());
         }
         if matches!(op, "delete" | "replace") {
+            self.retries.remove(name);
             self.reports.remove(name);
         }
         if let Some((n, k)) = remove {
@@ -498,6 +543,15 @@ fn check_interval(count: usize) -> Duration {
     Duration::from_millis((15000 / count.max(1) as u64).max(1000))
 }
 #[test]
+fn candidate_retry_is_address_specific() {
+    let r = Retry::failed("192.0.2.1".into(), 40);
+    let now = std::time::Instant::now();
+    assert!(r.remaining("192.0.2.1",false,now).unwrap().as_secs() <= 120);
+    assert!(r.remaining("192.0.2.2",false,now).is_none());
+    assert!(r.remaining("192.0.2.1",true,now).is_none());
+    assert!(r.remaining("192.0.2.1",false,r.deadline).is_none());
+}
+#[test]
 fn schedule() {
     assert_eq!(check_interval(0), Duration::from_secs(15));
     assert_eq!(check_interval(1), Duration::from_secs(15));
@@ -506,17 +560,17 @@ fn schedule() {
 }
 #[test]
 fn dns_follows_standby_before_cidr() {
-    let mut c=json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"a","backup":"b","dns":"1.1.1.1","rules":[{"cidr":"0.0.0.0/0","target":"direct"}]}},"exits":{"a":{"slot":1},"b":{"slot":2}}});
-    let a=rules(&c).unwrap();
+    let mut c = json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"a","backup":"b","dns":"1.1.1.1","rules":[{"cidr":"0.0.0.0/0","target":"direct"}]}},"exits":{"a":{"slot":1},"b":{"slot":2}}});
+    let a = rules(&c).unwrap();
     assert!(a.contains("th dport 53 meta mark set 12001"));
     assert!(a.contains("dnat ip to 1.1.1.1"));
-    assert!(a.find("th dport 53").unwrap()<a.find("ip daddr 0.0.0.0/0").unwrap());
-    c["bindings"]["x"]["failed_over"]=json!(true);
-    let b=rules(&c).unwrap();
+    assert!(a.find("th dport 53").unwrap() < a.find("ip daddr 0.0.0.0/0").unwrap());
+    c["bindings"]["x"]["failed_over"] = json!(true);
+    let b = rules(&c).unwrap();
     assert!(b.contains("th dport 53 meta mark set 12002"));
     assert!(b.contains("th dport 53 oifname != \"sle2\" counter drop"));
-    for s in ["127.0.0.1","0.0.0.0","bad","ff02::1","224.0.0.1"] {
-        c["bindings"]["x"]["dns"]=json!(s);
+    for s in ["127.0.0.1", "0.0.0.0", "bad", "ff02::1", "224.0.0.1"] {
+        c["bindings"]["x"]["dns"] = json!(s);
         assert!(rules(&c).is_err());
     }
 }
@@ -531,7 +585,9 @@ fn test_policy() {
     assert!(!r.contains("flush ruleset"));
     assert!(!r.contains("maxseg"));
     c["exits"]["test"]["kind"] = json!("wg");
-    assert!(rules(&c).unwrap().contains("tcp option maxseg size > 1340 counter tcp option maxseg size set 1340"));
+    assert!(rules(&c)
+        .unwrap()
+        .contains("tcp option maxseg size > 1340 counter tcp option maxseg size set 1340"));
     c["bindings"]["x"]["bridge"] = json!("x;drop");
     assert!(rules(&c).is_err())
 }

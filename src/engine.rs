@@ -7,11 +7,15 @@ pub const WG_MTU: u16 = 1380;
 fn public_cert(pem: &str) -> Result<&str> {
     let pem = pem.trim();
     ensure!(pem.len() <= 16384, "证书过长");
-    let body = pem.strip_prefix("-----BEGIN CERTIFICATE-----")
+    let body = pem
+        .strip_prefix("-----BEGIN CERTIFICATE-----")
         .and_then(|s| s.strip_suffix("-----END CERTIFICATE-----"))
         .context("请仅粘贴一张 PEM 公共证书")?;
     let data: String = body.split_whitespace().collect();
-    ensure!(!data.is_empty() && STANDARD.decode(data).is_ok(), "证书编码错误");
+    ensure!(
+        !data.is_empty() && STANDARD.decode(data).is_ok(),
+        "证书编码错误"
+    );
     Ok(pem)
 }
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -60,6 +64,7 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
             o["type"] = json!("socks");
             o["version"] = json!("5");
             if e["username"].as_str().is_some_and(|s| !s.is_empty()) {
+                ensure!(field(e,"username")?.len()<=255 && field(e,"password")?.len()<=255, "SOCKS5 用户名及密码各不超过 255 字节");
                 o["username"] = json!(field(e, "username")?);
                 o["password"] = json!(field(e, "password")?)
             }
@@ -195,7 +200,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         } else {
             let file = format!("{DATA}/{n}.json");
             if relay::enabled(e) {
-                relay::setup(n,&mut cfg,false)?;
+                relay::setup(n, &mut cfg, false)?;
             }
             fs::write(&file, cfg.to_string())?;
             run(SB, &["check", "-c", &file], "")?;
@@ -234,13 +239,16 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
 #[test]
 fn ipv6_and_private_ca() {
     let mut e = json!({"kind":"vless-ws","server":"2001:db8::1","port":443,"uuid":"test","sni":"example.org","path":"/"});
-    let pem = rcgen::generate_simple_self_signed(vec!["example.org".to_string()]).unwrap().cert.pem();
+    let pem = rcgen::generate_simple_self_signed(vec!["example.org".to_string()])
+        .unwrap()
+        .cert
+        .pem();
     e["certificate"] = json!(pem);
     let c = config(&e, 1).unwrap();
     assert_eq!(c["route"]["auto_detect_interface"], false);
     assert_eq!(c["outbounds"][0]["tls"]["certificate"], pem.trim());
     e["certificate"] = json!(format!("{pem}-----BEGIN PRIVATE KEY-----"));
-    assert!(config(&e,1).is_err());
+    assert!(config(&e, 1).is_err());
 }
 #[test]
 fn policy_precedes_main() {

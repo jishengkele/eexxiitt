@@ -145,9 +145,28 @@ print(s.recv(64).decode())""")
         dns.write_text('127.0.0.1 STREAM\n')
         assert rpc('probe',name='lab')['warning']
         assert current()=='192.0.2.2' and probe(guests[0])=='192.0.2.2'
+        if os.getenv('LAB_PERIODIC'):
+            # Repeat the same failed candidate manually. The next scheduled
+            # check should still probe the old tunnel but skip replacement.
+            assert rpc('probe',name='lab')['warning']
+            until=time.monotonic()+27
+            while time.monotonic()<until:
+                health=rpc('status')['exits'][0]['health']
+                if '重试' in health.get('warning',''):
+                    assert health['result']['ip']=='192.0.2.2'
+                    break
+                time.sleep(1)
+            else:raise AssertionError('DDNS retry interval not observed')
+            print('PASS scheduled DDNS retry delay, old tunnel healthy')
         dns.write_text('')
         assert '失败' in rpc('probe',name='lab')['dns']
         assert current()=='192.0.2.2'
+        rpc('create',name='other',exit=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password))
+        rpc('bind',ids=[ids[0]],target='lab',backup='other')
+        run('systemctl','stop','shlii-proxy@1')
+        for _ in range(2):assert rpc('probe',name='lab')['error']
+        assert rpc('status')['bindings'][ids[0]]['failed_over']
+        assert probe(guests[0])=='192.0.2.2' and not probe(guests[1])
         dns.write_text('192.0.2.9 STREAM\n')
         diag=rpc('probe',name='lab')
         address=current()
@@ -155,12 +174,18 @@ print(s.recv(64).decode())""")
         print('DDNS result',diag,address,observed)
         assert diag['result']['ip']=='192.0.2.2'
         assert address=='192.0.2.9' and observed=='192.0.2.2'
+        assert rpc('probe',name='lab')['result']['ip']=='192.0.2.2'
+        assert not rpc('status')['bindings'][ids[0]]['failed_over']
+        assert probe(guests[0])=='192.0.2.2'
+        print('PASS primary failed, standby used, new DDNS candidate restored primary')
         bind('direct');delete()
+        rpc('delete',name='other')
         print('PASS DDNS stale, failed resolution, rejected unreachable, verified rotation')
     for port,kind in enumerate(('ss','socks5','vless','vless-ws'),5931):
         print('Testing',kind,flush=True)
         node=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,down_mbps=25,sni='lab.invalid',path='/test')
         if kind=='vless-ws':node['certificate']=crt.read_text()
+        if kind=='socks5' and os.getenv('LAB_UDP_PEER'):node['udp_peer']=True
         rpc('create',name='lab',exit=node)
         assert 'tbf' in cmd('tc qdisc show dev sle1')
         assert 'police' in cmd('tc filter show dev sle1 ingress')
