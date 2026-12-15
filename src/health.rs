@@ -1,7 +1,7 @@
 use super::*;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr,Ipv4Addr,UdpSocket};
 
-pub fn resolve(host: &str, previous: &str) -> Result<String> {
+pub fn resolve(host: &str, previous: &str, ipv6:bool) -> Result<String> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(ip.to_string());
     }
@@ -12,7 +12,13 @@ pub fn resolve(host: &str, previous: &str) -> Result<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
         "无效域名"
     );
-    let answers = run("timeout", &["4", "getent", "ahostsv4", host], "")?;
+    let answers = run("timeout", &["4", "getent", if ipv6 {"ahostsv6"} else {"ahostsv4"}, host], "")?;
+    if ipv6 {
+        let mut addresses=answers.lines().filter_map(|s|s.split_whitespace().next()?.parse::<std::net::Ipv6Addr>().ok()).filter(|a|a.to_ipv4_mapped().is_none());
+        let first=addresses.next().context("没有可用的 AAAA 记录")?;
+        if addresses.any(|a|a.to_string()==previous){return Ok(previous.into())}
+        return Ok(first.to_string())
+    }
     choose(&answers, previous)
 }
 fn choose(answers: &str, previous: &str) -> Result<String> {
@@ -26,16 +32,19 @@ fn choose(answers: &str, previous: &str) -> Result<String> {
     Ok(first.to_string())
 }
 pub fn probe(n: u64) -> Result<Value> {
+    trace(n,false)
+}
+fn trace(n:u64,six:bool)->Result<Value>{
     let dev = format!("sle{n}");
     // Never accept an arbitrary test URL over the web API.
     let url =
-        std::env::var("SHLII_PROBE_URL").unwrap_or_else(|_| "https://1.1.1.1/cdn-cgi/trace".into());
+        if six{std::env::var("SHLII_PROBE6_URL").unwrap_or_else(|_|"https://[2606:4700:4700::1111]/cdn-cgi/trace".into())}else{std::env::var("SHLII_PROBE_URL").unwrap_or_else(|_| "https://1.1.1.1/cdn-cgi/trace".into())};
     let now = std::time::Instant::now();
     let body = run(
         "curl",
         &[
             "-q",
-            "-4",
+            if six {"-6"}else{"-4"},
             "--fail",
             "--silent",
             "--noproxy",
@@ -55,7 +64,8 @@ pub fn probe(n: u64) -> Result<Value> {
         .lines()
         .find_map(|l| l.strip_prefix("ip="))
         .unwrap_or(body.trim())
-        .parse::<Ipv4Addr>()?;
+        .parse::<IpAddr>()?;
+    ensure!(ip.is_ipv6()==six,"出口地址族不符");
     Ok(json!({"ip":ip.to_string(),"ms":now.elapsed().as_millis()}))
 }
 #[test]
@@ -69,4 +79,61 @@ fn rotation() {
         "192.0.2.3"
     );
     assert!(choose("", "").is_err());
+}
+
+fn udp(n:u64,six:bool)->Result<Value>{
+    let start=std::time::Instant::now();
+    let sock=UdpSocket::bind(if six{"[::]:0"}else{"0.0.0.0:0"})?;
+    guest::device(&sock,&format!("sle{n}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    sock.connect(if six{"[2606:4700:4700::1111]:53"}else{"1.1.1.1:53"})?;
+    let mut q=b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01".to_vec();
+    q[..2].copy_from_slice(&rand::random::<[u8;2]>());
+    if six{let end=q.len();q[end-3]=28;}
+    sock.send(&q)?;
+    let mut buf=[0u8;1500];
+    let len=sock.recv(&mut buf)?;
+    ensure!(len>q.len() && buf[..2]==q[..2] && buf[2]&128!=0 && buf[3]&15==0 && buf[4..6]==[0,1] && buf[6..8]!=[0,0] && buf[12..q.len()]==q[12..],"DNS 无有效回答");
+    Ok(json!({"ms":start.elapsed().as_millis()}))
+}
+pub fn suite(n:u64,e:&Value,manual:bool)->Value{
+    let six=engine::supports6(e)&&(manual||e["check6"]==true);
+    let dns=manual||e["check_udp"]==true;
+    std::thread::scope(|scope|{
+        let v6=six.then(||scope.spawn(||trace(n,true)));
+        let d4=dns.then(||scope.spawn(||udp(n,false)));
+        let d6=(six&&dns).then(||scope.spawn(||udp(n,true)));
+        let mut v=json!({"tcp4":probe(n).unwrap_or(json!(false))});
+        for (name,t) in [("tcp6",v6),("udp4",d4),("udp6",d6)]{
+            if let Some(t)=t{v[name]=t.join().ok().and_then(Result::ok).unwrap_or(json!(false));}
+        }
+        v
+    })
+}
+pub fn passes(e:&Value,t:&Value)->bool{
+    t["tcp4"].is_object()
+        && (e["check6"]!=true || t["tcp6"].is_object())
+        && (e["check_udp"]!=true || (t["udp4"].is_object() && (e["check6"]!=true || t["udp6"].is_object())))
+}
+pub fn verify(n:u64,e:&Value)->Result<()>{
+    ensure!(passes(e,&suite(n,e,false)),"必选出网能力未通过");
+    Ok(())
+}
+pub fn state(e:&Value,report:Option<&Value>)->&'static str{
+    if e["maintenance"]==true{return "维护中"}
+    if !std::path::Path::new(&format!("/sys/class/net/sle{}",e["slot"].as_u64().unwrap_or(0))).exists(){return "故障"}
+    let Some(r)=report else{return "未检测"};
+    if stamp().saturating_sub(r["checked"].as_u64().unwrap_or(0))>300{return "已过期"}
+    if r["failures"].as_u64().unwrap_or(0)>=2{return "故障"}
+    if r["error"].is_string(){return "不稳定"}
+    if r["checks"].as_object().is_some_and(|a|a.values().any(|v|v==false)){return "部分异常"}
+    "正常"
+}
+pub fn stamp()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
+#[test]
+fn required_capabilities(){
+    let tests=json!({"tcp4":{},"tcp6":false,"udp4":{}});
+    assert!(passes(&json!({"check_udp":true}),&tests));
+    assert!(!passes(&json!({"check6":true}),&tests));
+    assert!(!passes(&json!({"check6":true,"check_udp":true}),&json!({"tcp4":{},"tcp6":{},"udp4":{}})));
 }

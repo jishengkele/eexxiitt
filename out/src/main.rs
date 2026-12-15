@@ -89,6 +89,7 @@ fn main() -> Result<()> {
         println!("管理员暂未开放自助切换。");
         return Ok(());
     }
+    if v["failover"]==true{println!("主线路：{}（使用备用）",label(v["selected"].as_str().unwrap_or("-")));}
     if op=="current"{return Ok(())}
     let rows=v["items"].as_array().context("列表不可用")?;
     if op=="list"{

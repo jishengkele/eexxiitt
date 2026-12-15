@@ -361,7 +361,7 @@ impl Manager {
         let mut report = json!({"checked":stamp});
         if e["ddns"] == true {
             let previous = field(e, "resolved")?;
-            match health::resolve(field(e, "server")?, previous) {
+            match health::resolve(field(e, "server")?, previous,e["aaaa"]==true) {
                 Err(_) => report["dns"] = json!("解析失败，保留原地址"),
                 Ok(address) if address != previous => {
                     report["dns"] = json!(address);
@@ -388,7 +388,7 @@ impl Manager {
                                         "peer",
                                         key,
                                         "endpoint",
-                                        &format!("{}:{}", a, e["port"]),
+                                        &format!("{}:{}", if a.contains(':'){format!("[{a}]")}else{a.to_owned()}, e["port"]),
                                     ],
                                     "",
                                 )
@@ -397,7 +397,7 @@ impl Manager {
                             c["exits"][name]["resolved"] = json!(address);
                             let switch = (|| -> Result<()> {
                                 set(&address)?;
-                                health::probe(n)?;
+                                health::verify(n,e)?;
                                 self.db.execute(
                                     "UPDATE state SET data=? WHERE id=1",
                                     [c.to_string()],
@@ -434,11 +434,11 @@ impl Manager {
             }
         }
         let n = slot(&self.read()?["exits"][name]);
-        match health::probe(n) {
-            Ok(info) => report["result"] = info,
-            Err(_) => report["error"] = json!("探测失败"),
-        }
-        let ok = report["result"].is_object();
+        let checks=health::suite(n,e,manual);
+        let ok=health::passes(e,&checks);
+        if checks["tcp4"].is_object(){report["result"]=checks["tcp4"].clone();}
+        if !ok{report["error"]=json!("必选探测失败");}
+        report["checks"]=checks;
         let count_key = if ok { "successes" } else { "failures" };
         let count = self
             .reports
@@ -463,7 +463,7 @@ impl Manager {
                     if !ok
                         && !*tested
                             .entry(backup.to_owned())
-                            .or_insert_with(|| health::probe(slot(&old["exits"][backup])).is_ok())
+                            .or_insert_with(|| health::verify(slot(&old["exits"][backup]),&old["exits"][backup]).is_ok())
                     {
                         continue;
                     }
@@ -479,6 +479,7 @@ impl Manager {
                     apply(&old)?;
                     return Err(err.into());
                 }
+                guest::sync(&c,false);
                 eprintln!("主备状态变化 {name} 使用备用 {}", !ok);
             }
         }
@@ -576,7 +577,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
@@ -650,7 +651,7 @@ impl Manager {
                     "无权操作"
                 );
                 if v["target"] == "" {
-                    return Ok(guest::reply(&old, id));
+                    return Ok(guest::reply(&old, id,&self.reports));
                 }
                 let t = field(&v, "target")?;
                 ensure!(
@@ -673,14 +674,14 @@ impl Manager {
                 );
                 if t != "direct" {
                     ensure!(
-                        exits.get(t).is_some_and(|e| e["dedicated"] != true
+                        exits.get(t).is_some_and(|e| e["dedicated"] != true && !matches!(health::state(e,self.reports.get(t)),"故障"|"维护中")
                             && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
                                 .exists()),
                         "出口不可用"
                     );
                 }
                 if b["target"] == t {
-                    return Ok(guest::reply(&old, id));
+                    return Ok(guest::reply(&old, id,&self.reports));
                 }
                 if b["backup"].is_string() {
                     b["home"] = b["target"].clone();
@@ -764,11 +765,12 @@ impl Manager {
                     ensure!(host.parse::<std::net::IpAddr>().is_err(), "DDNS 需要域名");
                     e["resolved"] = match candidate {
                         Some(ip) => json!(ip),
-                        None => json!(health::resolve(host, "")?),
+                        None => json!(health::resolve(host, "",e["aaaa"]==true)?),
                     };
                 }
+                ensure!(e["check6"]!=true || engine::supports6(&e),"双栈检测需要配置隧道 IPv6");
                 engine::start(n, &e)?;
-                if (e["monitor"] == true || e["ddns"] == true) && health::probe(n).is_err() {
+                if (e["monitor"] == true || e["ddns"] == true || op=="replace") && health::verify(n,&e).is_err() {
                     engine::stop(n, field(&e, "kind")?);
                     bail!("候选出口未通过实际出网探测，未应用")
                 }

@@ -242,7 +242,7 @@ pub fn sync(c: &Value, force: bool) {
         let held = c["holds"][id].is_object();
         let mut job = row.clone();
         job["held"] = json!(held);
-        job["target"] = b["target"].clone();
+        job["target"] = if b["failed_over"]==true{json!("备用线路")}else{b["target"].clone()};
         job["disabled"] = c["excluded"][id].clone();
         if let Some(key) = c["clients"][id]["key"].as_str().filter(|_| !held) {
             let Some(br) = b["bridge"].as_str() else {
@@ -367,13 +367,16 @@ pub fn sync(c: &Value, force: bool) {
         });
     }
 }
-pub fn reply(c: &Value, id: &str) -> Value {
+pub fn reply(c: &Value, id: &str,reports:&std::collections::BTreeMap<String,Value>) -> Value {
     let b = &c["bindings"][id];
     let items:Vec<_>=c["clients"][id]["allowed"].as_array().into_iter().flatten().map(|name|{
- let n=c["exits"][name.as_str().unwrap_or("")]["slot"].as_u64().unwrap_or(0);
- json!({"name":name,"up":name=="direct"||std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()})
+ let k=name.as_str().unwrap_or("");
+ let state=if k=="direct"{"直连"}else{health::state(&c["exits"][k],reports.get(k))};
+ json!({"name":name,"state":state,"up":!matches!(state,"故障"|"维护中")})
  }).collect();
-    json!({"ok":true,"current":b["target"],"items":items})
+    let active=policy::actual(b);
+    let visible=items.iter().any(|r|r["name"]==active);
+    json!({"ok":true,"selected":b["target"],"current":if !visible && b["failed_over"]==true{"备用线路"}else{active},"failover":b["failed_over"]==true,"items":items})
 }
 
 // Event stream only requests reconciliation. All identities and privileges come

@@ -78,7 +78,7 @@ impl Screen {
             let _=writeln!(out," {line}\n  {}{:gap$}{}",self.ink("1;96","出口列表"),"",self.ink("90",&total),gap=self.width.saturating_sub(cells(&total)+10));
             for (idx,r) in rows.iter().enumerate().skip(page*n).take(n){
                 let name=r["name"].as_str().unwrap_or("-");
-                let (tag,tone)=if r["up"]!=true{("不可用","91")}else if name==now{("使用中","1;92")}else{("可切换","96")};
+                let (tag,tone)=if r["up"]!=true{("不可用","91")}else if name==now{("使用中","1;92")}else{match r["state"].as_str(){Some("未检测"|"已过期")=>("未检测","93"),Some("不稳定"|"部分异常")=>("需注意","93"),_=>("可切换","96")}};
                 let id=format!("[{}]",idx+1);
                 let slot=rows.len().to_string().len()+2;
                 let room=self.width.saturating_sub(slot+11).max(1);
@@ -107,6 +107,7 @@ pub fn menu()->Result<()>{
         let pages=rows.len().div_ceil(screen.size()).max(1);
         page=page.min(pages-1);
         let prompt=if readonly{"选项（回车退出）"}else{"输入出口编号"};
+        if v["failover"]==true {println!("  主线路 {} 暂时使用备用出口",clean(label(v["selected"].as_str().unwrap_or("-"))));}
         print!("{}",screen.render(now,rows,readonly,page,&notice));
         notice.clear();
         let s=input(&screen.ink("1;96",&format!("\n  > {prompt}  ")))?;
@@ -125,7 +126,7 @@ pub fn menu()->Result<()>{
         let Some(row)=selected else{notice="编号无效，请重新选择。".into();continue};
         let target=row["name"].as_str().context("无效出口")?;
         if row["up"]!=true{notice="该出口暂不可用，请选择其他出口。".into();continue}
-        if target==now{notice="正在使用该出口。".into();continue}
+        if target==v["selected"].as_str().unwrap_or(now){notice="正在使用该出口。".into();continue}
         println!("\n  {}  ->  {}",clean(label(now)),screen.ink("1;92",&clean(label(target))));
         let confirm=input("  确认切换？[Y/n] ")?;
         if !matches!(confirm.to_ascii_lowercase().as_str(),""|"y"|"yes"){notice="已取消切换。".into();continue}
