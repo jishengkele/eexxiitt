@@ -35,7 +35,7 @@ if [[ ! -x $dir/sing-box ]] || ! "$dir/sing-box" version | grep '^sing-box versi
 fi
 id shlii-panel &>/dev/null || useradd -r -U -M -s /usr/sbin/nologin shlii-panel
 install -d -m700 /var/lib/shlii-exit
-files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@}.service)
+files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@,shlii-catalog}.service /etc/systemd/system/shlii-catalog.timer)
 for path in "${files[@]}"; do
  if [[ -e $path || -L $path ]]; then cp -a --parents "$path" "$tmp"; fi
 done
@@ -117,12 +117,39 @@ Restart=on-failure
 RestartSec=5
 LimitCORE=0
 EOF
+cat >/etc/systemd/system/shlii-catalog.service <<'EOF'
+[Unit]
+Description=Stage application catalog for administrator review
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/shlii-exit/catalog.py
+TimeoutStartSec=120
+MemoryMax=128M
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/shlii-exit
+EOF
+cat >/etc/systemd/system/shlii-catalog.timer <<'EOF'
+[Unit]
+Description=Daily application catalog check
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
 systemctl daemon-reload
 systemctl enable shlii-exit
 systemctl restart shlii-exit
 for i in {1..60}; do
  if [[ -S /run/shlii-exit/control ]] && systemctl is-active --quiet shlii-exit; then
    install -m644 VERSION SHA256SUMS "$dir/"
+   systemctl enable --now shlii-catalog.timer
    trap - ERR
    echo "已安装 Shlii Exit $tag，执行 shliiexit 进入管理菜单"
    exit 0

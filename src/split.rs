@@ -40,6 +40,9 @@ fn check_pool()->Result<()>{
  }
  Ok(())
 }
+pub fn expired()->bool{
+ STATE.lock().unwrap().db.as_ref().is_some_and(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE expires < ?)",[now()],|r|r.get::<_,bool>(0)).unwrap_or(false))
+}
 pub fn stats()->Value{
  let st=STATE.lock().unwrap();
  json!(st.hits.iter().map(|((id,app),n)|json!({"id":id,"app":app,"queries":n})).collect::<Vec<_>>())

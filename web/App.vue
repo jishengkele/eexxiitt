@@ -14,7 +14,7 @@ const backup=ref(''),dns=ref('')
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 const protocols:any={ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
-const destinations=computed(()=>['direct','block',...status.value.exits.map((e:any)=>e.name)])
+const destinations=computed(()=>['direct','block',...status.value.exits.filter((e:any)=>!e.dedicated).map((e:any)=>e.name)])
 const label=(s:string)=>s==='direct'?'宿主机直连':s==='block'?'禁止出网':s
 const ttl=computed(()=>Math.floor(left.value/60)+':'+String(left.value%60).padStart(2,'0'))
 function clear(){status.value=null;form.value=null;token.value='';selected.value=[]}
@@ -64,7 +64,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <template v-else-if="tab==='实例管理'">
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select>
-<select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
+<select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>!x.dedicated&&x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
 <label v-if="!['direct','block'].includes(target)">出口 DNS（可选）<input v-model="dns" placeholder="IPv4 地址，留空保持系统解析"></label>
 <small v-if="dns&&!['direct','block'].includes(target)">TCP/UDP 53 优先走当前主备出口，会覆盖内网 DNS 和 CIDR 规则。请确保出口支持 UDP。</small>
 <small v-if="backup">主出口将定期访问 Cloudflare 测试，连续两次失败后尝试备用，连续两次恢复后回切。</small>

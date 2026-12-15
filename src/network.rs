@@ -112,11 +112,13 @@ fn rules(cfg: &Value) -> Result<String> {
                 "无效 DNS 地址"
             );
             let n = slot(&cfg["exits"][actual]);
-            ensure!(n > 0, "指定 DNS 需要代理或 WireGuard 出口");
+            ensure!(n > 0 || actual=="direct", "禁用出口时请先清除 DNS");
             let key = format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
-            dns_mark += &format!("{key} meta mark set {} counter return\n", engine::mark(n));
+            dns_mark += &format!("{key} meta mark set {} counter return\n", if n==0{0}else{engine::mark(n)});
             dns_nat += &format!("{key} counter dnat ip to {resolver}\n");
-            dns_guard+=&format!("{key} ip daddr != {resolver} counter drop\n{key} oifname != \"sle{n}\" counter drop\n{key} counter return\n");
+            dns_guard+=&format!("{key} ip daddr != {resolver} counter drop\n");
+            if n>0{dns_guard+=&format!("{key} oifname != \"sle{n}\" counter drop\n");}
+            dns_guard+=&format!("{key} counter return\n");
             dns_input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
         }
         paths.push((String::new(), actual));
@@ -147,7 +149,7 @@ fn rules(cfg: &Value) -> Result<String> {
             }
         }
     }
-    let mut text = "add table inet shlii_exit\nflush table inet shlii_exit\n".to_string();
+    let mut text = "add table inet shlii_exit\ndelete table inet shlii_exit\n".to_string();
     text+=&format!("table inet shlii_exit {{\nchain classify {{\ntype filter hook prerouting priority -140; policy accept;\nct direction reply return\n{dns_mark}ct status dnat return\n{pre}}}\nchain protect {{\ntype filter hook forward priority -140; policy accept;\nct direction reply return\n{dns_guard}ct status dnat return\n{forward}}}\nchain translate {{\ntype nat hook postrouting priority 98; policy accept;\n{}}}\nchain dns_redirect {{\ntype nat hook prerouting priority -101; policy accept;\nct direction reply return\n{dns_nat}}}\nchain dns_local {{\ntype filter hook input priority -140; policy accept;\nct direction reply return\n{dns_input}}}\n}}\n",nat.into_iter().collect::<String>());
     Ok(text)
 }
@@ -229,7 +231,7 @@ impl Manager {
                     }
                 }
             }
-            if old != c || run("nft", &["list", "table", "inet", "shlii_exit"], "").is_err() {
+            if old != c || split::expired() || run("nft", &["list", "table", "inet", "shlii_exit"], "").is_err() {
                 apply(&c)?;
                 if let Err(err) = self
                     .db
@@ -717,6 +719,9 @@ fn dns_follows_standby_before_cidr() {
     let b = rules(&c).unwrap();
     assert!(b.contains("th dport 53 meta mark set 12002"));
     assert!(b.contains("th dport 53 oifname != \"sle2\" counter drop"));
+    c["bindings"]["x"].as_object_mut().unwrap().remove("backup");
+    c["bindings"]["x"]["target"]=json!("direct");
+    assert!(rules(&c).unwrap().contains("th dport 53 meta mark set 0"));
     for s in ["127.0.0.1", "0.0.0.0", "bad", "ff02::1", "224.0.0.1"] {
         c["bindings"]["x"]["dns"] = json!(s);
         assert!(rules(&c).is_err());
