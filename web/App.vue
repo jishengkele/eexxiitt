@@ -2,7 +2,7 @@
 import {ref,computed} from 'vue'
 const status=ref<any>(), token=ref(''), msg=ref(''), query=ref(''), busy=ref(false), left=ref(0), tab=ref('实例管理')
 const replacing=ref(false)
-const backup=ref('')
+const backup=ref(''),dns=ref('')
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 const protocols:any={ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
@@ -24,19 +24,19 @@ async function submit(op:string,data:any={}){
  busy.value=true;msg.value=''
  try{
  if(op!=='status')await api(op,data)
- if(op==='bind'){selected.value=[];rules.value=[];target.value='direct';backup.value=''}
+ if(op==='bind'){selected.value=[];rules.value=[];target.value='direct';backup.value='';dns.value=''}
  if(op==='create'||op==='replace'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
  if(!['status','login','probe'].includes(op))msg.value='配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
 function bind(){
- if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 IPv4 分流规则？受管实例的主动 IPv6 转发将被阻断。'))submit('bind',{ids:selected.value,target:target.value,backup:['direct','block'].includes(target.value)?'':backup.value,rules:rules.value})
+ if(confirm('对 '+selected.value.length+' 台实例应用 '+label(target.value)+' 并替换其 DNS 设置与 IPv4 分流规则？受管实例的主动 IPv6 转发将被阻断。'))submit('bind',{ids:selected.value,target:target.value,dns:['direct','block'].includes(target.value)?'':dns.value.trim(),backup:['direct','block'].includes(target.value)?'':backup.value,rules:rules.value})
 }
 function replaceExit(e:any){
  name.value=e.name
  replacing.value=true
- form.value={kind:e.kind,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns}
+ form.value={kind:e.kind,udp_peer:e.udp_peer,port:e.port,server:e.server,method:'aes-256-gcm',path:'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns}
 }
 function save(){
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
@@ -56,13 +56,15 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select>
 <select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
+<label v-if="!['direct','block'].includes(target)">出口 DNS（可选）<input v-model="dns" placeholder="IPv4 地址，留空保持系统解析"></label>
+<small v-if="dns&&!['direct','block'].includes(target)">TCP/UDP 53 优先走当前主备出口，会覆盖内网 DNS 和 CIDR 规则。请确保出口支持 UDP。</small>
 <small v-if="backup">主出口将定期访问 Cloudflare 测试，连续两次失败后尝试备用，连续两次恢复后回切。</small>
 <button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
 <details><summary>IPv4 分流 · 按顺序优先匹配（{{rules.length}}）</summary>
 <section v-for="(r,i) in rules"><input v-model="r.cidr" placeholder="192.0.2.0/24"><select v-model="r.target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button class="soft" @click="rules.splice(i,1)">移除</button></section>
 <button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连且不含规则会解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
-<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
+<tbody><tr v-for="i in rows" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td>{{i.name}}<small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{label(status.bindings[i.id]?.target||'direct')}}<small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-if="status.bindings[i.id]?.dns">DNS · {{status.bindings[i.id].dns}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}</td></tr></tbody></table></article>
 </template>
 <template v-else-if="tab==='操作记录'">
 <article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
@@ -75,6 +77,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label>协议<select v-model="form.kind" @change="form={kind:form.kind,method:'aes-256-gcm',path:'/',mbps:0}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
 <label>服务器<input v-model.trim="form.server" required></label><label>端口<input type="number" min="1" max="65535" v-model.number="form.port" required></label>
 <label v-if="form.kind==='ss'">加密算法<input v-model="form.method" required></label>
+<label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.udp_peer">UDP 使用 SOCKS5 服务器地址（仅用于中继与服务器同 IP 的节点）</label>
 <label v-if="form.kind==='socks5'">用户名（可选）<input v-model="form.username"></label>
 <label v-if="['ss','socks5'].includes(form.kind)">密码<input type="password" v-model="form.password" :required="form.kind==='ss'||!!form.username"></label>
 <label v-if="form.kind.startsWith('vless')">UUID<input type="password" v-model="form.uuid" required></label>
@@ -90,7 +93,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section><button :disabled="busy">{{replacing?'替换并切换':'保存并启动'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
 <article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>接口</th><th>发送 / 接收 Mbps</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}</td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<tbody><tr v-for="e in status.exits"><td>{{e.name}}</td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.device}}</td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.up?'已创建':'未就绪'}}</td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">替换</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>设备已创建仅表示本机网卡存在。实际出网需单独验证。</p>
 </template></main>
 </template>

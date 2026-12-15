@@ -11,6 +11,7 @@ mod engine;
 mod health;
 mod network;
 mod panel;
+mod relay;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";
 fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
@@ -126,10 +127,14 @@ fn serve() -> Result<()> {
         let _ = writeln!(s, "{res}");
     }
 }
+#[tokio::main(flavor = "current_thread")]
+async fn daemon() -> Result<()> {
+    tokio::task::spawn_blocking(serve).await?
+}
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
-        Some("daemon") => serve(),
+        Some("daemon") => daemon(),
         Some("panel") => panel::start(&a[2..]),
         Some("inventory") => {
             println!("{}", list()?);

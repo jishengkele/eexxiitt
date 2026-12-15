@@ -128,6 +128,7 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
     Ok(())
 }
 pub fn stop(n: u64, kind: &str) {
+    relay::stop(n);
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
     let _ = ip(&["rule", "del", "pref", &t, "oif", &dev, "lookup", &t]);
@@ -169,7 +170,7 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     Ok(())
 }
 pub fn start(n: u64, e: &Value) -> Result<()> {
-    let cfg = config(e, n)?;
+    let mut cfg = config(e, n)?;
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
     ensure!(
@@ -193,6 +194,9 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
             wg(e, &dev)?
         } else {
             let file = format!("{DATA}/{n}.json");
+            if relay::enabled(e) {
+                relay::setup(n,&mut cfg,false)?;
+            }
             fs::write(&file, cfg.to_string())?;
             run(SB, &["check", "-c", &file], "")?;
             run("systemctl", &["start", &format!("shlii-proxy@{n}")], "")?;

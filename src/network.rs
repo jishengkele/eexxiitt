@@ -22,6 +22,10 @@ fn valid(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 fn rules(cfg: &Value) -> Result<String> {
+    let mut dns_mark = String::new();
+    let mut dns_nat = String::new();
+    let mut dns_guard = String::new();
+    let mut dns_input = String::new();
     let mut pre = String::new();
     let mut forward = String::new();
     let mut nat = BTreeSet::new();
@@ -68,6 +72,17 @@ fn rules(cfg: &Value) -> Result<String> {
         } else {
             primary
         };
+        if let Some(dns)=b["dns"].as_str() {
+            let resolver: Ipv4Addr=dns.parse().context("DNS 需要 IPv4 地址")?;
+            ensure!(!resolver.is_unspecified() && !resolver.is_loopback() && !resolver.is_multicast() && !resolver.is_broadcast() && !resolver.is_link_local(),"无效 DNS 地址");
+            let n=slot(&cfg["exits"][actual]);
+            ensure!(n>0,"指定 DNS 需要代理或 WireGuard 出口");
+            let key=format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
+            dns_mark+=&format!("{key} meta mark set {} counter return\n",engine::mark(n));
+            dns_nat+=&format!("{key} counter dnat ip to {resolver}\n");
+            dns_guard+=&format!("{key} ip daddr != {resolver} counter drop\n{key} oifname != \"sle{n}\" counter drop\n{key} counter return\n");
+            dns_input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
+        }
         paths.push((String::new(), actual));
         for (cond, target) in paths {
             let key = format!("{base}{cond}");
@@ -97,7 +112,7 @@ fn rules(cfg: &Value) -> Result<String> {
         }
     }
     let mut text = "add table inet shlii_exit\nflush table inet shlii_exit\n".to_string();
-    text+=&format!("table inet shlii_exit {{\nchain classify {{\ntype filter hook prerouting priority -140; policy accept;\nct direction reply return\nct status dnat return\n{pre}}}\nchain protect {{\ntype filter hook forward priority -140; policy accept;\nct direction reply return\nct status dnat return\n{forward}}}\nchain translate {{\ntype nat hook postrouting priority 98; policy accept;\n{}}}\n}}\n",nat.into_iter().collect::<String>());
+    text+=&format!("table inet shlii_exit {{\nchain classify {{\ntype filter hook prerouting priority -140; policy accept;\nct direction reply return\n{dns_mark}ct status dnat return\n{pre}}}\nchain protect {{\ntype filter hook forward priority -140; policy accept;\nct direction reply return\n{dns_guard}ct status dnat return\n{forward}}}\nchain translate {{\ntype nat hook postrouting priority 98; policy accept;\n{}}}\nchain dns_redirect {{\ntype nat hook prerouting priority -101; policy accept;\nct direction reply return\n{dns_nat}}}\nchain dns_local {{\ntype filter hook input priority -140; policy accept;\nct direction reply return\n{dns_input}}}\n}}\n",nat.into_iter().collect::<String>());
     Ok(text)
 }
 fn apply(c: &Value) -> Result<()> {
@@ -125,6 +140,9 @@ impl Manager {
                 if let Err(err) = engine::start(n, e) {
                     eprintln!("出口 {n} 未恢复 {err}")
                 }
+            } else if relay::enabled(e) {
+                let mut cfg=serde_json::from_slice(&fs::read(format!("{DATA}/{n}.json"))?)?;
+                relay::setup(n,&mut cfg,true)?;
             }
         }
         Ok(m)
@@ -356,7 +374,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"kind":e["kind"],"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
@@ -440,6 +458,9 @@ impl Manager {
                         .context("实例不存在")?;
                     ensure!(row["status"] == "Running", "实例不在运行中");
                     let mut b = row.clone();
+                    if let Some(dns)=v["dns"].as_str().filter(|s|!s.is_empty()){
+                        b["dns"]=json!(dns);
+                    }
                     b["target"] = json!(target);
                     if let Some(backup) = v["backup"].as_str().filter(|s| !s.is_empty()) {
                         b["backup"] = json!(backup);
