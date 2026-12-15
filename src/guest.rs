@@ -1,0 +1,160 @@
+use super::*;
+use ring::hmac;
+use sha2::{Digest,Sha256};
+use std::{collections::{HashMap,HashSet},net::Ipv4Addr,sync::{LazyLock,Mutex},os::fd::AsRawFd};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncBufReadExt},net::TcpListener,task::JoinHandle};
+const PORT:u16=18989;
+type Listeners=HashMap<String,JoinHandle<()>>;
+static SERVICES: LazyLock<Mutex<Listeners>>=LazyLock::new(Default::default);
+static INSTALL: LazyLock<Mutex<HashMap<String,String>>>=LazyLock::new(Default::default);
+static IDENTITIES: LazyLock<Mutex<HashMap<(String,String),(String,String)>>>=LazyLock::new(Default::default);
+pub fn address(bridge:&str)->Result<Ipv4Addr>{
+ ensure!(!bridge.is_empty() && bridge.len()<=15 && bridge.bytes().all(|b|b.is_ascii_alphanumeric() || b"_.-".contains(&b)),"网桥无效");
+ let info:Value=serde_json::from_str(&run("ip",&["-j","-4","addr","show","dev",bridge],"")?)?;
+ let a:Ipv4Addr=field_ip(&info)?;
+ ensure!(a.is_private(),"管理端仅支持私网网桥");
+ Ok(a)
+}
+fn field_ip(info:&Value)->Result<Ipv4Addr>{Ok(engine::field(&info[0]["addr_info"][0],"local")?.parse()?)}
+pub fn device(s:&impl AsRawFd,bridge:&str)->Result<()>{
+ let name=std::ffi::CString::new(bridge)?;
+ // NUL-terminated interface name remains alive for the setsockopt call.
+ let rc=unsafe{libc::setsockopt(s.as_raw_fd(),libc::SOL_SOCKET,libc::SO_BINDTODEVICE,name.as_ptr().cast(),name.as_bytes_with_nul().len() as _)};
+ if rc!=0{return Err(std::io::Error::last_os_error().into())} Ok(())
+}
+async fn talk(mut stream:tokio::net::TcpStream,id:String,key:String,ip:String)->Result<()>{
+ let nonce=rand::random::<[u8;32]>();
+ stream.write_all(&nonce).await?;
+ let mut line=String::new();
+ tokio::io::BufReader::new((&mut stream).take(512)).read_line(&mut line).await?;
+ let (mac,msg)=line.trim_end().split_once(' ').context("认证失败")?;
+ let tag=hex::decode(mac)?;
+ let auth=hmac::Key::new(hmac::HMAC_SHA256,&hex::decode(&key)?);
+ ensure!(hmac::verify(&auth,&[&nonce[..],msg.as_bytes()].concat(),&tag).is_ok(),"认证失败");
+ let (who,target):(String,String)=serde_json::from_str(msg)?;
+ ensure!(who==id,"身份不符");
+ let v=json!({"op":"guest","key":key,"id":id,"ip":ip,"target":target});
+ let mut r=tokio::task::spawn_blocking(move||rpc(&v)).await??;
+ if r["ok"]!=true {r=json!({"ok":false})}
+ let body=r.to_string();
+ let signed=hmac::sign(&auth,&[&tag[..],body.as_bytes()].concat());
+ stream.write_all(format!("{} {body}\n",hex::encode(signed.as_ref())).as_bytes()).await?;
+ Ok(())
+}
+fn serve(bridge:&str,addr:Ipv4Addr)->Result<JoinHandle<()>>{
+ let sock=std::net::TcpListener::bind((addr,PORT))?;
+ device(&sock,bridge)?;
+ sock.set_nonblocking(true)?;
+ let l=TcpListener::from_std(sock)?;
+ let name=bridge.to_owned();
+ Ok(tokio::spawn(async move{
+ let capacity=std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+ loop{
+ let Ok((s,peer))=l.accept().await else {tokio::time::sleep(Duration::from_secs(1)).await;continue};
+ let ip=peer.ip().to_string();
+ let Some((id,key))=IDENTITIES.lock().unwrap().get(&(name.clone(),ip.clone())).cloned() else {continue};
+ let Ok(permit)=capacity.clone().try_acquire_owned() else{continue};
+ tokio::spawn(async move{let _permit=permit;let _=tokio::time::timeout(Duration::from_secs(12),talk(s,id,key,ip)).await;});
+ }
+ }))
+}
+fn inside(b:&Value,script:&str,stdin:&[u8])->Result<String>{
+ let mut p=Command::new("timeout").arg("12").arg("incus").args(["exec",engine::field(b,"name")?,"--project",engine::field(b,"project")?,"--","sh","-c",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+ let written=p.stdin.take().unwrap().write_all(stdin);
+ let out=p.wait_with_output()?;
+ ensure!(out.status.success() && written.is_ok(),"实例 Agent 不可用或存在同名文件");
+ Ok(String::from_utf8(out.stdout)?)
+}
+fn install(id:&str,b:&Value,key:&str,addr:Ipv4Addr)->Result<()>{
+ let path=std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_|"/usr/local/lib/shlii-exit/out".into());
+ let bin=fs::read(path).context("缺少 out 安装包")?;
+ let hash=hex::encode(Sha256::digest(&bin));
+ let conf=json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash}).to_string();
+ let digest=hex::encode(Sha256::digest(conf.as_bytes()));
+ let status=inside(b,r#"set -e
+test "$(uname -m)" = x86_64
+p=/usr/local/bin/out
+k=/etc/shlii-out.key
+test ! -L "$p" && test ! -L "$k"
+if [ -e "$k" ];then grep -q '"owner":"shlii-exit"' "$k" || exit 1;fi
+if [ -e "$p" ];then
+ test -f "$k"
+ old=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "$k")
+ actual=$(sha256sum "$p"|cut -d' ' -f1)
+ test "$actual" = "$old"
+ test -x "$p" && sha256sum "$k"|cut -d' ' -f1
+fi
+exit 0"#,b"")?;
+ if status.trim()==digest{return Ok(())}
+ let script=format!(r#"set -eu
+umask 077
+mkdir -p /usr/local/bin
+k=$(mktemp /etc/shlii-out.XXXXXX)
+p=$(mktemp /usr/local/bin/.out.XXXXXX)
+trap 'rm -f "$p" "$k"' EXIT
+dd bs=1 count={} of="$k" 2>/dev/null
+cat > "$p"
+echo "{}  $p"|sha256sum -c - >/dev/null
+chmod 755 "$p"
+mv -f "$k" /etc/shlii-out.key
+mv -f "$p" /usr/local/bin/out"#,conf.len(),hash);
+ inside(b,&script,&[conf.as_bytes(),&bin].concat())?;
+ Ok(())
+}
+pub fn remove(b:&Value)->Result<()>{
+ inside(b,r#"set -e
+k=/etc/shlii-out.key
+p=/usr/local/bin/out
+if [ -f "$k" ] && grep -q '"owner":"shlii-exit"' "$k";then
+ h=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "$k")
+ if [ -f "$p" ] && [ "$(sha256sum "$p"|cut -d' ' -f1)" = "$h" ];then rm -f "$p";fi
+ rm -f "$k"
+fi"#,b"")?;Ok(())
+}
+pub fn report()->Value{json!(*INSTALL.lock().unwrap())}
+pub fn sync(c:&Value){
+ let mut ids=HashMap::new();
+ let mut live=HashSet::new();
+ let mut svc=SERVICES.lock().unwrap();
+ let mut jobs=vec![];
+ let mut statuses=INSTALL.lock().unwrap();
+ let mut bridges=HashMap::new();
+ for (id,g) in c["clients"].as_object().into_iter().flatten(){
+ let b=&c["bindings"][id];
+ let Some(bridge)=b["bridge"].as_str() else{continue};
+ let Some(secret)=g["key"].as_str() else{continue};
+ let addr=bridges.entry(bridge).or_insert_with(||address(bridge).ok());
+ let Some(addr)=*addr else{statuses.insert(id.clone(),"网桥地址无效".into());continue};
+ let name=format!("{bridge}/{addr}");
+ if !svc.contains_key(&name){
+ match serve(bridge,addr){Ok(h)=>{svc.insert(name.clone(),h);},Err(_)=>{statuses.insert(id.clone(),"服务端口不可用".into());continue}}
+ }
+ live.insert(name);
+ ids.insert((bridge.to_owned(),b["ip"].as_str().unwrap_or("").to_owned()),(id.clone(),secret.to_owned()));
+ if statuses.get(id).is_none_or(|s|s!="安装中"){
+ statuses.insert(id.clone(),"安装中".into());
+ jobs.push((id.clone(),b.clone(),secret.to_owned(),addr));
+ }
+ }
+ *IDENTITIES.lock().unwrap()=ids;
+ svc.retain(|n,h|{if live.contains(n){true}else{h.abort();false}});
+ statuses.retain(|id,_|c["clients"][id].is_object());
+ if !jobs.is_empty(){
+ tokio::task::spawn_blocking(move||{
+ for (id,b,key,addr) in jobs{
+ let current=|| IDENTITIES.lock().unwrap().values().any(|(a,k)|a==&id && k==&key);
+ if !current(){continue}
+ let result=install(&id,&b,&key,addr).map(|_|"已安装".to_owned()).unwrap_or_else(|e|e.to_string());
+ if current(){INSTALL.lock().unwrap().insert(id,result);}
+ }
+ });
+ }
+}
+pub fn reply(c:&Value,id:&str)->Value{
+ let b=&c["bindings"][id];
+ let items:Vec<_>=c["clients"][id]["allowed"].as_array().into_iter().flatten().map(|name|{
+ let n=c["exits"][name.as_str().unwrap_or("")]["slot"].as_u64().unwrap_or(0);
+ json!({"name":name,"up":name=="direct"||std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()})
+ }).collect();
+ json!({"ok":true,"current":b["target"],"items":items})
+}

@@ -44,6 +44,12 @@ fn valid(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 fn rules(cfg: &Value) -> Result<String> {
+    for g in cfg["clients"].as_object().into_iter().flatten().map(|(_,g)|g){
+        for n in g["allowed"].as_array().context("授权列表格式错误")?{
+            let name=n.as_str().context("授权出口无效")?;
+            ensure!(name=="direct" || (slot(&cfg["exits"][name])>0 && cfg["exits"][name]["dedicated"]!=true),"自助出口已删除或为专用出口");
+        }
+    }
     let mut dns_mark = String::new();
     let mut dns_nat = String::new();
     let mut dns_guard = String::new();
@@ -174,6 +180,7 @@ impl Manager {
                 relay::restore(n, e);
             }
         }
+        guest::sync(&c);
         Ok(m)
     }
     fn read(&self) -> Result<Value> {
@@ -194,7 +201,7 @@ impl Manager {
                     .iter()
                     .find(|r| r["id"] == *id && r["status"] == "Running")
                 {
-                    for key in ["ip", "bridge", "mac"] {
+                    for key in ["ip", "bridge", "mac","name","project"] {
                         if i[key].as_str().is_some_and(|s| !s.is_empty()) {
                             b[key] = i[key].clone();
                         }
@@ -212,6 +219,7 @@ impl Manager {
                 }
             }
         }
+        guest::sync(&c);
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
             return Ok(());
@@ -396,7 +404,7 @@ impl Manager {
         let result = self.execute(v, candidate);
         if matches!(
             op.as_str(),
-            "create" | "replace" | "bind" | "policy" | "delete" | "sync"
+            "create" | "replace" | "bind" | "policy" | "delete" | "sync" | "clients" | "guest" | "govern"
         ) {
             if self
                 .db
@@ -439,8 +447,50 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit}),
+                    json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit,"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
+            }
+            "clients" => {
+                let ids=v["ids"].as_array().context("缺少实例")?;
+                ensure!(!ids.is_empty(),"请先选择实例");
+                let allowed=v["allowed"].as_array().context("缺少授权范围")?;
+                let inventory=list()?;
+                for id in ids{
+                    let id=id.as_str().context("身份错误")?;
+                    let b=&c["bindings"][id];
+                    if allowed.is_empty(){
+                        if let Some(clients)=c["clients"].as_object_mut(){clients.remove(id);}
+                        continue
+                    }
+                    ensure!(b.is_object() && allowed.contains(&b["target"]) && b["target"]!="block","先接管实例，且授权范围必须包括当前默认出口");
+                    ensure!(inventory.as_array().unwrap().iter().any(|i|i["id"]==id && i["status"]=="Running" && i["ip"]==b["ip"] && i["mac"]==b["mac"] && i["name"]==b["name"]),"实例网络已变化，请同步");
+                    guest::address(field(b,"bridge")?)?;
+                    c["clients"][id]=json!({"key":hex::encode(rand::random::<[u8;32]>()),"allowed":allowed});
+                }
+                rules(&c)?;
+            }
+            "guest" => {
+                let id=field(&v,"id")?;
+                let auth=&old["clients"][id];
+                let b=&mut c["bindings"][id];
+                ensure!(auth["key"].is_string() && auth["key"]==v["key"] && b["ip"]==v["ip"],"无权操作");
+                if v["target"]=="" {return Ok(guest::reply(&old,id))}
+                let t=field(&v,"target")?;
+                ensure!(auth["allowed"].as_array().context("未授权")?.contains(&v["target"]) && b["target"]!="block","未授权");
+                ensure!(list()?.as_array().unwrap().iter().any(|i| i["id"]==id && i["ip"]==b["ip"] && i["mac"]==b["mac"] && i["bridge"]==b["bridge"] && i["status"]=="Running"),"实例已变化");
+                if t!="direct" {
+                    ensure!(exits.get(t).is_some_and(|e|e["dedicated"]!=true && std::path::Path::new(&format!("/sys/class/net/sle{}",slot(e))).exists()),"出口不可用");
+                }
+                if b["target"]==t{return Ok(guest::reply(&old,id))}
+                if b["backup"].is_string(){
+                    b["home"]=b["target"].clone();
+                    b["standby"]=b["backup"].clone();
+                }
+                b.as_object_mut().unwrap().remove("failed_over");
+                b.as_object_mut().unwrap().remove("backup");
+                if b["home"]==t{b["backup"]=b["standby"].clone();}
+                b["target"]=json!(t);
+                apply(&c)?;
             }
             "policy" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
@@ -508,6 +558,7 @@ impl Manager {
                 for id in ids {
                     let key = id.as_str().filter(|s| !s.is_empty()).context("缺少 UUID")?;
                     if target == "direct" && v["rules"].as_array().is_none_or(Vec::is_empty) {
+                        if let Some(clients)=c["clients"].as_object_mut(){clients.remove(key);}
                         c["bindings"].as_object_mut().unwrap().remove(key);
                         continue;
                     }
@@ -518,6 +569,10 @@ impl Manager {
                         .find(|r| r["id"] == *id)
                         .context("实例不存在")?;
                     ensure!(row["status"] == "Running", "实例不在运行中");
+                    ensure!(c["exits"][target]["dedicated"]!=true,"应用专用出口不可设为默认");
+                    if let Some(allowed)=c["clients"][key]["allowed"].as_array(){
+                        ensure!(allowed.contains(&v["target"]),"请先调整或撤销 out 权限");
+                    }
                     let mut b = row.clone();
                     if let Some(dns) = v["dns"].as_str().filter(|s| !s.is_empty()) {
                         b["dns"] = json!(dns);
@@ -537,7 +592,7 @@ impl Manager {
             .db
             .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
         {
-            if matches!(op, "bind" | "policy" | "replace") {
+            if matches!(op, "bind" | "policy" | "replace" | "guest" | "govern") {
                 apply(&old)?
             }
             if op == "create" || op == "replace" {
@@ -552,6 +607,17 @@ impl Manager {
         }
         if let Some((n, k)) = remove {
             engine::stop(n, k)
+        }
+        if op=="clients" || op=="bind" {
+            guest::sync(&c);
+            for (id,_) in old["clients"].as_object().into_iter().flatten(){
+                if !c["clients"][id].is_object(){
+                    let b=old["bindings"][id].clone();
+                    if list()?.as_array().unwrap().iter().any(|i|i["id"]==*id && i["name"]==b["name"] && i["project"]==b["project"]){
+                        let _=guest::remove(&b);
+                    }
+                }
+            }
         }
         Ok(json!({"ok":true}))
     }

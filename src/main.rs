@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 mod engine;
+mod guest;
 mod health;
 mod network;
 mod panel;
