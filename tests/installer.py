@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.environ['PATH']=f'{r}/mock:{r}/usr/local/bin:'+os.environ['PATH']
     os.environ['QA']=tmp
     script(r/'mock/curl','url=${@: -3:1}; cp "$QA/release/${url##*/}" "${@: -1}"')
-    script(r/'mock/systemctl','echo "$*" >> "$QA/units"')
+    script(r/'mock/systemctl','echo "$*" >> "$QA/units"; if [[ $1 == show ]]; then echo ActiveState=inactive; fi')
     script(r/'mock/id','exit 0')
     script(r/'mock/ip','exit 1')
     script(r/'mock/nft','if [[ $1 == list ]];then echo "table inet shlii_exit";echo "table inet incus";else cat > "$QA/rules";fi')
@@ -38,6 +38,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (p.returncode==0)==ok, args
     run('bash',pkg/'install.sh')
     run(cli,'version')
+    (r/'run/shlii-exit/panel.env').write_text('IP=127.0.0.1\nPORT=39635\nMINUTES=10\n')
+    menu=subprocess.run([cli],input='2\n0\n0\n',text=True,capture_output=True,check=True,timeout=20)
+    assert '当前无可用管理地址' in menu.stdout and '39635' not in menu.stdout
+    assert menu.stdout.count('宿主机管理')==2 and '\033' not in menu.stdout
     db=r/'var/lib/shlii-exit/state.db'
     with sqlite3.connect(db) as c:
         c.execute('create table state(id primary key,data text)')

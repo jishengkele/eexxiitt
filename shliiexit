@@ -3,32 +3,371 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo '需要 root'; exit 1; }
 umask 077
 dir=/usr/local/lib/shlii-exit
-if (($# == 0)); then
- echo "Shlii Exit  $(cat "$dir/VERSION" 2>/dev/null || echo '未标记版本')"
- echo '1. 开启临时 HTTPS 面板'
- echo '2. 查看面板状态'
- echo '3. 关闭面板'
- echo '4. 解除 IP 封禁'
- echo '5. 同步实例与路由'
- echo '6. 环境诊断'
- echo '7. 备份配置'
- echo '8. 从 GitHub Releases 更新'
- echo '9. 卸载 Shlii Exit（保留数据）'
- echo '0. 退出'
- read -rp '请选择操作 ' choice
- case $choice in
-  1) set -- web;;
-  2) set -- web status;;
-  3) set -- web stop;;
-  4) read -rp '输入 IP 或 all ' addr;set -- web unban "$addr";;
-  5) set -- sync;;
-  6) set -- doctor;;
-  7) set -- backup;;
-  8) set -- update;;
-  9) set -- uninstall;;
-  0) exit;;
-  *) echo '无效选项'; exit 1;;
- esac
+# Keep stdin connected to the terminal. The embedded UI shares this release asset
+# with the non-interactive commands, including on upgrades from older installers.
+if (($# == 0)) || [[ $1 == web && ${2:-} == status ]]; then
+ exec python3 -I /dev/fd/3 "$(readlink -f "$0")" "$dir" "$@" 3<<'MENU'
+import collections, datetime, ipaddress, json, os, pathlib, re, shutil
+import subprocess as sp, sys, time, unicodedata
+
+cli, lib = sys.argv[1], pathlib.Path(sys.argv[2])
+tty = sys.stdout.isatty() and os.getenv('TERM') != 'dumb'
+color = tty and 'NO_COLOR' not in os.environ
+latest = '待检查 [13]'
+class Back(Exception): pass
+class Home(Exception): pass
+
+def ink(text, code='1;36'):
+    return f'\033[{code}m{text}\033[0m' if color else str(text)
+
+def clean(text):
+    return ''.join(c if c.isprintable() else ' ' for c in str(text))
+
+def width():
+    return min(74, max(28, shutil.get_terminal_size().columns - 2))
+
+def title(text):
+    if tty:
+        print('\033[2J\033[H', end='')
+    print(ink('═' * width()), ink('  '+text), ink('─' * width()), sep='\n')
+
+def ask(prompt='请选择操作', default=None):
+    try:
+        v = input(ink(prompt+' › ', '1;37')).strip()
+    except KeyboardInterrupt:
+        print()
+        raise Back
+    if v.lower() == 'q': raise SystemExit
+    if v.lower() == 'm': raise Home
+    if not v and default is not None: return default
+    if v in ('0',''): raise Back
+    return v
+
+def confirm(prompt):
+    if ask(prompt+' [y/N]').lower() != 'y': raise Back
+
+def read(*args, timeout=12):
+    r = sp.run(args, text=True, capture_output=True, timeout=timeout)
+    if r.returncode: raise RuntimeError(clean(r.stderr.strip())[:200] or args[0]+' 执行失败')
+    return r.stdout.strip()
+
+def properties(unit, fields):
+    lines=read('systemctl','show',unit,'-p',','.join(fields)).splitlines()
+    return dict(x.split('=',1) for x in lines if '=' in x)
+
+def state(unit):
+    return properties(unit,['ActiveState']).get('ActiveState','unknown')
+
+def badge(value):
+    if value == 'active': return ink('● 运行中','1;32')
+    if value == 'inactive': return ink('○ 未开启','90')
+    return ink({'failed':'启动失败','activating':'启动中','deactivating':'关闭中'}.get(value,value),'33')
+
+def panel_status():
+    info = properties('shlii-panel',['ActiveState','ActiveEnterTimestampMonotonic','MainPID'])
+    active = info.get('ActiveState','unknown')
+    print('  Web 面板    ',badge(active))
+    if active != 'active':
+        print('  当前无可用管理地址。')
+        return False
+    try:
+        env=dict(line.split('=',1) for line in pathlib.Path('/run/shlii-exit/panel.env').read_text().splitlines())
+        ip=ipaddress.IPv4Address(env['IP'])
+        port, mins=int(env['PORT']),int(env['MINUTES'])
+        since=int(info['ActiveEnterTimestampMonotonic'])/1000000
+        left=max(0,int(since+mins*60-time.monotonic()))
+        if not since or not left or info!=properties('shlii-panel',list(info)):
+            raise ValueError()
+    except (KeyError,OSError,ValueError):
+        print('  状态正在变化或信息不完整，请刷新。')
+        return True
+    until=datetime.datetime.now().astimezone()+datetime.timedelta(seconds=left)
+    print(f'  访问地址     https://{ip}:{port}\n  管理端口     {port}\n  有效时长     {mins} 分钟')
+    print(f'  剩余时间     {left//60} 分 {left%60:02} 秒\n  预计关闭     {until:%Y-%m-%d %H:%M:%S %z}')
+    if ip.is_loopback:
+        print(f'  仅本机访问。在本地电脑建立 SSH 隧道：\n  ssh -N -L {port}:{ip}:{port} root@宿主机地址\n  浏览器打开 https://127.0.0.1:{port}')
+    print('  一次性令牌仅在开启时显示，重新开启将注销原会话。')
+    return True
+
+def inventory():
+    return json.loads(read(cli,'status',timeout=95))
+
+def summary(s):
+    rows=s['instances']
+    exits=s['exits']
+    print('  实例总数     %d   在线 %d   已接管 %d' % (len(rows),sum(i['status']=='Running' for i in rows),len(s['bindings'])))
+    print('  落地出口     %d   正常 %d   维护 %d' % (len(exits),sum(e['state']=='正常' for e in exits),sum(l.get('mode')=='maintenance' for l in (s.get('limits') or {}).values())))
+    print('  异常隔离     %d' % len(s.get('holds') or {}))
+
+def overview():
+    title('CloudShlii  /  Exit     宿主机管理')
+    print('  当前版本    ',(lib/'VERSION').read_text().strip(),'   最新版本',latest)
+    print('  宿主机      ',clean(os.uname().nodename),' · ',os.uname().machine)
+    try:
+        print('  控制服务    ',badge(state('shlii-exit')),'  面板',badge(state('shlii-panel')))
+        summary(inventory())
+    except Exception as e:
+        print(ink('  概况暂不可用 · '+clean(e),'33'))
+    for section,entries in [
+        ('Web 面板',['开启管理面板','查看面板状态','关闭面板','解除 IP 封禁']),
+        ('实例与出口',['查看实例概况','查看落地出口','同步实例与路由','检查并修复 out']),
+        ('系统维护',['环境诊断','服务管理','配置备份','查看运行日志','检查与更新','卸载程序'])]:
+        print(ink('\n  '+section))
+        start={'Web 面板':1,'实例与出口':5,'系统维护':9}[section]
+        for offset,item in enumerate(entries):
+            line=f'  [{start+offset:2}] {item}'
+            print(line,end='\n' if width()<52 or offset%2 else ' '*max(1,27-sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line)))
+    print(ink('─'*width()),'  [R] 刷新状态    [0 / Q] 退出管理',sep='\n')
+
+def number(label, default, lo, hi):
+    while True:
+        v=ask(label+' · 回车默认 / 0 返回',default)
+        if v==default or (re.fullmatch('[0-9]{1,5}',v) and lo<=int(v)<=hi):return v
+        print(f'请输入 {lo}–{hi} 之间的整数。')
+
+def run(*args):
+    r=sp.run(args)
+    if r.returncode: raise RuntimeError(f'操作未完成（{r.returncode}），请查看上方提示或控制器日志。')
+
+def pause():
+    while True:
+        key=ask('[回车 / 0] 返回   [M] 主菜单   [Q] 退出').lower()
+        print('无效选项')
+
+def launch():
+    active=state('shlii-panel')=='active'
+    if active:confirm('重新开启会注销当前面板会话，继续？')
+    port=number('管理端口 [自动]', 'auto',1024,65535)
+    mins=number('有效分钟 [30]', '30',10,60)
+    run(cli,'web',*([port] if port!='auto' else []),'--minutes',mins)
+    panel_status()
+    pause()
+
+def stop():
+    if state('shlii-panel')=='active':
+        confirm('关闭面板并注销会话？')
+        run(cli,'web','stop')
+    print('面板已关闭。')
+    pause()
+
+def page(label, draw, actions=None):
+    while True:
+        title(label)
+        try:
+            options=draw() or actions or {}
+            print(ink('─'*width()))
+            for k,(caption,_) in options.items(): print(f'  [{k}] {caption}')
+            key=ask('[R] 刷新  [回车 / 0] 返回  [M] 主菜单  [Q] 退出').lower()
+            if key=='r':continue
+            if key not in options:
+                print('无效选项')
+                time.sleep(.5)
+                continue
+            try:options[key][1]()
+            except Back:pass
+        except (OSError,RuntimeError,ValueError,sp.TimeoutExpired) as err:
+            print(ink(clean(err),'31'))
+            if ask('[R] 重试  [回车 / 0] 返回').lower()!='r':raise Back
+
+def panel():
+    if panel_status():return {'1':('重新开启并生成新令牌',launch),'2':('关闭当前面板',stop)}
+    return {'1':('立即开启面板',launch)}
+
+def listing(exits):
+    index=0
+    term=''
+    refresh=True
+    while True:
+        title('落地出口' if exits else '实例概况')
+        if refresh:s=inventory()
+        refresh=False
+        summary(s)
+        lines=[]
+        for row in s['exits' if exits else 'instances']:
+            if exits:
+                n=row['name']
+                l=(s.get('limits') or {}).get(n,{})
+                mode='地址锁定' if l.get('locked') else {'pause':'暂停新增','maintenance':'维护中'}.get(l.get('mode'),'正常')
+                line=f"{n} · {row['kind']} · {row['state']} · {mode} · {row.get('used',0)}/{l.get('max') or '不限'} · {l.get('pool') or '未分组'}"
+            else:
+                uid=row['id']
+                b=s['bindings'].get(uid,{})
+                dest=b.get('redirect') or (b.get('backup') if b.get('failed_over') else b.get('target','direct'))
+                dest={'direct':'入口机直连','block':'禁止出网'}.get(dest,dest)
+                if uid in (s.get('holds') or {}):dest='已隔离'
+                line=f"{row['name']} · {row['project']} · {row['kind']} · {row['status']} · {row.get('ip') or '-'} · {dest} · out {(s.get('clients') or {}).get(uid,'待检查')}"
+            line=clean(line)
+            if term.casefold() in line.casefold():lines.append(line)
+        size=max(3,min(15,(shutil.get_terminal_size().lines-11)//(2 if width()<72 else 1)))
+        pages=max(1,(len(lines)+size-1)//size)
+        index=max(0,min(index,pages-1))
+        print(ink(f'  第 {index+1}/{pages} 页 · {len(lines)} 条 · 筛选 {term or "全部"}'))
+        for line in lines[index*size:(index+1)*size]:print(' ',line)
+        if not lines:print('  暂无匹配记录')
+        key=ask('[P/N] 翻页 [S] 搜索 [C] 清除 [R] 刷新 [0] 返回').lower()
+        if key=='n':index+=1
+        elif key=='p':index-=1
+        elif key=='r':refresh=True
+        elif key=='c':term='';index=0
+        elif key=='s':
+            try:term=clean(ask('关键词 · 0 取消'));index=0
+            except Back:pass
+        else:print('无效选项');time.sleep(.5)
+
+def repair():
+    print('将同步路由并复查所有受管客户端，文件冲突和离线实例会保留。')
+    confirm('立即检查？')
+    read(cli,'sync',timeout=95)
+    print(ink('已提交客户端检查任务，安装和移除在后台执行。','32'))
+    page('out 客户端检查',report)
+
+def report():
+    s=inventory()
+    counts=collections.Counter((s.get('clients') or {}).values())
+    print('  当前回报    ', ' · '.join(f'{clean(k)} {v}' for k,v in counts.items()) or '暂无')
+    print('  安装失败时请检查实例网络、同名文件、隔离及 KVM Agent。')
+    return {'1':('查看实例明细',lambda:listing(False))}
+
+def sync():
+    while True:
+        title('同步实例与路由')
+        read(cli,'sync',timeout=95)
+        print(ink('✓ 同步完成，客户端复查已提交。','32'))
+        summary(inventory())
+        if ask('[R] 重新同步  [回车 / 0] 返回').lower()!='r':raise Back
+        confirm('再次同步？')
+
+def unban():
+    while True:
+        addr=ask('要解封的 IP 或 all · 0 返回')
+        if addr.lower()=='all':
+            confirm('解除全部面板封禁？')
+            addr='all'
+        else:
+            try:addr=str(ipaddress.ip_address(addr))
+            except ValueError:
+                print('IP 格式无效')
+                continue
+        if state('shlii-panel')!='active':raise RuntimeError('面板未开启，无需解封。')
+        run(cli,'web','unban',addr)
+        print('已提交解封请求。')
+        pause()
+
+def logs():
+    def follow():
+        print('按 Ctrl+C 返回日志菜单',flush=True)
+        try:sp.run(['journalctl','-u','shlii-exit','-n','10','-f','--no-pager'])
+        except KeyboardInterrupt:pass
+    def recent(n):
+        run('journalctl','-u','shlii-exit','-n',str(n),'--no-pager')
+        pause()
+    page('控制器运行日志',lambda:None,{'1':('最近 50 条',lambda:recent(50)),
+         '2':('最近 100 条',lambda:recent(100)),'3':('实时日志 · Ctrl+C 返回',follow)})
+
+def impact():
+    try:
+        summary(inventory())
+    except (OSError,RuntimeError,ValueError,sp.TimeoutExpired):
+        print('控制器未响应，无法确认受影响的实例数量。')
+
+def restart():
+    impact()
+    print('重启会关闭临时面板，期间控制与 DNS 服务可能短暂中断。')
+    confirm('确定重启出口控制器？')
+    run('systemctl','restart','shlii-exit')
+    for _ in range(30):
+        if pathlib.Path('/run/shlii-exit/control').exists():
+            summary(inventory())
+            print('控制器已恢复。')
+            pause()
+        time.sleep(.5)
+    raise RuntimeError('未确认恢复，请检查控制器日志。')
+
+def catalog():
+    print('  定时检查    ',badge(state('shlii-catalog.timer')))
+    run('systemctl','list-timers','shlii-catalog.timer','--no-pager')
+    path=pathlib.Path('/var/lib/shlii-exit/pending.json')
+    if path.is_file():print('  待审核文件  ',datetime.datetime.fromtimestamp(path.stat().st_mtime).astimezone())
+    else:print('  暂无待审核文件')
+
+def refresh():
+    confirm('从上游检查规则库，仅暂存候选内容？')
+    run('systemctl','start','shlii-catalog.service')
+    print('检查完成，请在 Web 面板审核。')
+    catalog()
+    pause()
+
+def services():
+    for title_,unit in [('出口控制器','shlii-exit'),('Web 面板','shlii-panel'),('开机保护','shlii-boot'),('规则库更新','shlii-catalog.timer'),('Incus 服务','incus')]:
+        info=properties(unit,['ActiveState','UnitFileState'])
+        print(' ',title_,badge(info['ActiveState']), '· 已启用' if info.get('UnitFileState')=='enabled' else '')
+    def details():
+        run('systemctl','show','shlii-exit','-p','ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestamp,Result')
+        pause()
+    return {'1':('查看控制器状态',details),'2':('重启出口控制器',restart),'3':('查看运行日志',logs),
+            '4':('规则库更新状态',lambda:page('规则库更新',catalog)),'5':('手动检查规则库',refresh)}
+
+def check_update():
+    global latest
+    current=(lib/'VERSION').read_text().strip()
+    print('  当前版本    ',current)
+    tag=read('curl','--proto','=https','--proto-redir','=https','-fsSL','--max-time','8',
+             'https://github.com/jishengkele/eexxiitt/releases/latest/download/VERSION')
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag):raise RuntimeError('发布版本信息无效')
+    latest=tag
+    print('  最新正式版  ',tag)
+    if current==tag:
+        print('  已是最新正式版。')
+        return
+    if tuple(map(int,tag[1:].split('.')))<tuple(map(int,current[1:].split('.'))):
+        print('  本地版本较新，跳过降级。')
+        return
+    def update():
+        impact()
+        confirm('更新会备份配置并重启控制器，继续？')
+        run(cli,'update',tag)
+        os.execl(cli,cli)
+    return {'1':('更新到 '+tag,update)}
+
+def remove():
+    run(cli,'uninstall','--dry-run')
+    confirm('继续进入最终确认？')
+    run(cli,'uninstall')
+    raise SystemExit
+
+def simple(label,op):
+    title(label)
+    run(cli,op)
+    pause()
+
+if len(sys.argv)>3:
+    panel_status()
+    sys.exit(0)
+
+actions={'1':launch,'2':lambda:page('Web 面板状态',panel),'3':stop,'4':unban,
+         '5':lambda:listing(False),'6':lambda:listing(True),'7':sync,'8':repair,
+         '9':lambda:simple('环境诊断','doctor'),'10':lambda:page('服务管理',services),
+         '11':lambda:simple('配置备份','backup'),'12':logs,'13':lambda:page('检查与更新',check_update),'14':remove}
+while True:
+    try:
+        try:
+            overview()
+            key=ask(default='r').lower()
+            if key=='r':continue
+            if key not in actions:
+                print('无效选项，请输入 1–14。')
+                time.sleep(.7)
+                continue
+        except Back:break
+        try:
+            actions[key]()
+        except (Back,KeyboardInterrupt):continue
+        except (OSError,RuntimeError,ValueError,sp.TimeoutExpired) as err:
+            print(ink(clean(err),'31'))
+            pause()
+    except (Home,Back,KeyboardInterrupt):continue
+    except EOFError:break
+MENU
 fi
 case $1 in
 version) cat "$dir/VERSION"; exit;;
@@ -139,7 +478,7 @@ shift || :
 exec 9>/run/shlii-panel.lock
 flock -n 9
 case ${1:-} in
-stop) systemctl stop shlii-panel;exit;;
+stop) systemctl stop shlii-panel;rm -f /run/shlii-exit/panel.env;exit;;
 unban)
  python3 - "${2:?指定 IP 或 all}" <<'PY'
 import socket,sys,ipaddress
@@ -148,16 +487,22 @@ if value!='all':value=str(ipaddress.ip_address(value))
 with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:s.sendto(value.encode(),'/run/shlii-panel/unban')
 PY
  exit;;
-status) systemctl show shlii-panel -p ActiveState -p ActiveEnterTimestamp; cat /run/shlii-exit/panel.env 2>/dev/null || :;exit;;
+status) exit 1;;
 esac
 ip=${SHLII_IP:-$(ip -4 route get 1.1.1.1 | awk '/src/{for(i=1;i<NF;i++)if($i=="src"){print $(i+1);exit}}')}
 port=${1:-}
-if [[ -z $port ]];then read -rp '管理端口 [回车自动] ' port;else shift;fi
+if [[ $port == --minutes ]];then port=
+elif [[ -z $port ]];then read -rp '管理端口 [回车自动，0 取消] ' port; [[ $port != 0 ]] || exit 0
+else shift;fi
 if [[ ${1:-} == --minutes ]]; then mins=$2; else
- read -rp '有效期 10–60 分钟 [30] ' mins;mins=${mins:-30}
+ read -rp '有效期 10–60 分钟 [30，0 取消] ' mins;mins=${mins:-30};[[ $mins != 0 ]] || exit 0
 fi
 [[ $mins =~ ^([1-5][0-9]|60)$ ]] || { echo '有效期应为 10–60 分钟';exit 1; }
-port=$(python3 - "$ip" "$port" <<'PY'
+old=
+if systemctl is-active --quiet shlii-panel && [[ -r /run/shlii-exit/panel.env ]];then
+ old=$(awk -F= '/^IP=/{ip=$2} /^PORT=/{port=$2} END{print ip ":" port}' /run/shlii-exit/panel.env)
+fi
+port=$(python3 - "$ip" "$port" "$old" <<'PY'
 import ipaddress,sys,socket,subprocess,re,secrets
 addr=str(ipaddress.IPv4Address(sys.argv[1]))
 rules=subprocess.check_output(['nft','list','ruleset'],text=True)
@@ -169,6 +514,7 @@ for line in rules.splitlines():
 for _ in range(100):
  p=int(sys.argv[2]) if sys.argv[2] else 1024+secrets.randbelow(64512)
  if not 1024<=p<=65535 or any(a<=p<=b for a,b in ports):continue
+ if sys.argv[3]==f"{addr}:{p}":print(p);break
  try:
   with socket.socket() as s:s.bind((addr,p))
  except OSError:continue
