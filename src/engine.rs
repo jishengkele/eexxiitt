@@ -145,7 +145,7 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     ip(&[
         "route", "add", "default", "dev", &dev, "metric", "10", "table", &table,
     ])?;
-    limits(&dev,e)?;
+    limits(&dev, e)?;
     Ok(())
 }
 pub fn start(n: u64, e: &Value) -> Result<()> {
@@ -199,7 +199,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         ])?;
         ip(&["rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
         ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
-        limits(&dev,e)?;
+        limits(&dev, e)?;
         Ok(())
     })();
     if result.is_err() {
@@ -223,13 +223,43 @@ fn protocol_scope() {
     e["kind"] = json!("other");
     assert!(config(&e, 1).is_err())
 }
-fn limits(dev:&str,e:&Value)->Result<()>{
-    for k in ["mbps","down_mbps"]{
-        ensure!(e[k].is_null()||e[k].as_u64().is_some_and(|r|r<=100000),"限速必须为 0–100000 的整数");
+fn limits(dev: &str, e: &Value) -> Result<()> {
+    for k in ["mbps", "down_mbps"] {
+        ensure!(
+            e[k].is_null() || e[k].as_u64().is_some_and(|r| r <= 100000),
+            "限速必须为 0–100000 的整数"
+        );
     }
-    if let Some(rate)=e["down_mbps"].as_u64().filter(|r|*r>0){
-        run("tc",&["qdisc","replace","dev",dev,"handle","ffff:","ingress"],"")?;
-        run("tc",&["filter","replace","dev",dev,"parent","ffff:","protocol","all","pref","10","matchall","action","police","rate",&format!("{rate}mbit"),"burst",&format!("{}kb",64+rate*2),"drop"],"")?;
+    if let Some(rate) = e["down_mbps"].as_u64().filter(|r| *r > 0) {
+        run(
+            "tc",
+            &["qdisc", "replace", "dev", dev, "handle", "ffff:", "ingress"],
+            "",
+        )?;
+        run(
+            "tc",
+            &[
+                "filter",
+                "replace",
+                "dev",
+                dev,
+                "parent",
+                "ffff:",
+                "protocol",
+                "all",
+                "pref",
+                "10",
+                "matchall",
+                "action",
+                "police",
+                "rate",
+                &format!("{rate}mbit"),
+                "burst",
+                &format!("{}kb", 64 + rate * 2),
+                "drop",
+            ],
+            "",
+        )?;
     }
     if let Some(rate) = e["mbps"].as_u64().filter(|r| *r > 0) {
         run(

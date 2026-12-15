@@ -20,6 +20,10 @@ try{
  await page.getByText('＋ 添加落地').click()
  await page.locator('select').selectOption('wg')
  assert.equal(await page.getByText('对端公钥').count(),1)
+ assert.equal(await page.getByText('定期探测 IPv4 出网').count(),1)
+ assert.equal(await page.getByText('共享接收上限',{exact:false}).count(),1)
+ await page.getByRole('button',{name:'操作记录'}).click()
+ await page.getByRole('columnheader',{name:'结果'}).waitFor()
  assert.deepEqual(errors,[])
  console.log('Chromium HTTPS login, reload, inventory, exit form passed')
 }finally{await browser.close()}

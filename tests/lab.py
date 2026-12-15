@@ -50,7 +50,12 @@ try:
     proc('python3','-c',"""import http.server
 class H(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
-  self.send_response(200);self.end_headers();self.wfile.write(self.client_address[0].encode())
+  self.send_response(200);self.end_headers()
+  if self.path=='/bulk':self.wfile.write(bytes(4*1024*1024))
+  else:self.wfile.write(self.client_address[0].encode())
+ def do_POST(self):
+  size=len(self.rfile.read(int(self.headers['Content-Length'])))
+  self.send_response(200);self.end_headers();self.wfile.write(str(size).encode())
 http.server.ThreadingHTTPServer(('192.0.2.2',8070),H).serve_forever()""")
     inside('ip route add default via 192.0.2.1')
     proc('python3','-c',"""import socket
@@ -167,6 +172,17 @@ print(s.recv(64).decode())""")
         if os.getenv('LAB_HEALTH'):
             assert rpc('probe',name='lab')['result']['ip']=='192.0.2.2'
         if kind=='ss':
+            if os.getenv('LAB_RATE'):
+                for action,cap in [('download',25),('upload',20)]:
+                    opts='-o /dev/null -w "%{size_download}"' if action=='download' else '--data-binary @-'
+                    pipe='' if action=='download' else 'head -c 4194304 /dev/zero | '
+                    start=time.monotonic()
+                    total=run('incus','exec',guests[0],'--','sh','-c',pipe+'curl --noproxy "*" --max-time 25 -fsS '+opts+' http://192.0.2.2:8070/bulk')
+                    elapsed=time.monotonic()-start
+                    assert total=='4194304'
+                    rate=int(total)*8/1e6/elapsed
+                    print('4MiB',action,round(rate,2),'Mbps')
+                    assert 0<rate<cap*1.15
             second=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password)
             rpc('create',name='other',exit=second)
             bind('other',[ids[3]])

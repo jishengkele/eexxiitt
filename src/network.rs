@@ -301,16 +301,37 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn dispatch(&mut self,v:Value)->Result<Value>{
-        let op=v["op"].as_str().unwrap_or("").to_owned();
-        let subject=if let Some(ids)=v["ids"].as_array(){
-            format!("{} 台实例",ids.len())
-        }else{v["name"].as_str().filter(|s|valid(s)).unwrap_or("").to_owned()};
-        let result=self.execute(v);
-        if matches!(op.as_str(),"create"|"replace"|"bind"|"policy"|"delete"|"sync"){
-            if self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),?1,?2,?3)",rusqlite::params![op,subject,result.is_ok()]).is_ok(){
-                let _=self.db.execute("DELETE FROM audit WHERE id <= (SELECT max(id)-1000 FROM audit)",[]);
-            }else{eprintln!("操作审计写入失败")}
+    pub fn dispatch(&mut self, v: Value) -> Result<Value> {
+        let op = v["op"].as_str().unwrap_or("").to_owned();
+        let subject = if let Some(ids) = v["ids"].as_array() {
+            format!("{} 台实例", ids.len())
+        } else {
+            v["name"]
+                .as_str()
+                .filter(|s| valid(s))
+                .unwrap_or("")
+                .to_owned()
+        };
+        let result = self.execute(v);
+        if matches!(
+            op.as_str(),
+            "create" | "replace" | "bind" | "policy" | "delete" | "sync"
+        ) {
+            if self
+                .db
+                .execute(
+                    "INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),?1,?2,?3)",
+                    rusqlite::params![op, subject, result.is_ok()],
+                )
+                .is_ok()
+            {
+                let _ = self.db.execute(
+                    "DELETE FROM audit WHERE id <= (SELECT max(id)-1000 FROM audit)",
+                    [],
+                );
+            } else {
+                eprintln!("操作审计写入失败")
+            }
         }
         result
     }
@@ -332,9 +353,13 @@ impl Manager {
                     let n = slot(e);
                     out.push(json!({"name":name,"kind":e["kind"],"server":e["server"],"port":e["port"],"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
-                let mut q=self.db.prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
+                let mut q = self
+                    .db
+                    .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                return Ok(json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit}));
+                return Ok(
+                    json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit}),
+                );
             }
             "policy" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
