@@ -111,6 +111,7 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     skipped=list(filter(None,pool.map(clean,rows)))
 if skipped:print("以下实例已停机、无法访问或文件不匹配，未确认清理，请复查：",", ".join(skipped))
 PY
+ [[ $mode == confirm ]] || exit 0
  rm -f /etc/systemd/system/{shlii-exit,shlii-boot,shlii-panel,shlii-proxy@,shlii-catalog}.service /etc/systemd/system/shlii-catalog.timer
  systemctl daemon-reload
  if [[ $(readlink /usr/local/bin/shlii || :) == shliiexit ]];then rm -f /usr/local/bin/shlii;fi

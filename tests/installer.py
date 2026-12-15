@@ -43,10 +43,15 @@ with tempfile.TemporaryDirectory() as tmp:
         c.execute('create table state(id primary key,data text)')
         c.execute('insert into state values(1,?)',('{"exits":{},"bindings":{}}',))
     run(cli,'update',(pkg/'VERSION').read_text().strip())
+    def snapshot():
+        return {str(path.relative_to(r)):hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in r.rglob('*') if path.is_file() and path.name!='confirmation'}
+    before=snapshot()
     run(cli,'uninstall','--dry-run')
+    assert snapshot()==before
     (r/'confirmation').write_text('no\n')
     run(cli,'uninstall',ok=False)
-    assert cli.exists() and not (r/'rules').exists()
+    assert cli.exists() and not (r/'rules').exists() and snapshot()==before
     for managed in [False, True]:
         out=r/'usr/local/bin/out'
         out.write_text('client')
