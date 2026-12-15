@@ -178,6 +178,11 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         if !bridges.contains_key(bridge) {
             bridges.insert(bridge.to_owned(),IpAddr::V4(guest::address(bridge)?));
         }
+        if strict {
+            // Only the local, challenge-authenticated endpoint can be reached without a lease.
+            let gateway=bridges[bridge];
+            classify+=&format!("{base} ip daddr {gateway} tcp dport {} return\n",guest::PORT);
+        }
         decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\nmap apps6_{idx} {{ type ipv6_addr : verdict; }}\n");
         for v6 in [false,true] {
             let (key,fam,pool,suffix)=if v6 {
@@ -520,6 +525,9 @@ async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -
 fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     let (domain, t, end) = question(&q)?;
     ensure!(q[2] & 0xf8 == 0, "opcode");
+    if g.strict && (u16at(&q,6)?!=0 || u16at(&q,8)?!=0) {
+        return Ok(response(&q,end,5,&[]));
+    }
     let matched = g.plan.lookup(&domain);
     let target = matched.map_or(g.default.as_str(), |v| v.0);
     if target=="block" || (g.strict && (matched.is_none() || !matches!(t,1|28|64|65) || u16at(&q,end-2)?!=1)){
@@ -550,7 +558,8 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
         }
         slot(&st.slots, target)?
     };
-    let mut req = q.clone();
+    // Strict mode never relays opaque additional records or client EDNS options.
+    let mut req = if g.strict { let mut v=q[..end].to_vec();v[10..12].fill(0);v } else { q.clone() };
     req[..2].copy_from_slice(&rand::random::<[u8; 2]>());
     let mut resp = exchange(&req, g.dns, n, tcp)?;
     ensure!(

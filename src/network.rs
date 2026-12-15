@@ -275,6 +275,8 @@ impl Manager {
             }
             if old != c
                 || split::expired()
+                || (c["bindings"].as_object().unwrap().values().any(|b|b["strict"]==true || b["dual"]==true)
+                    && run("nft",&["list","table","bridge","shlii_source"],"").is_err())
                 || run("nft", &["list", "table", "inet", "shlii_exit"], "").is_err()
             {
                 apply(&c)?;

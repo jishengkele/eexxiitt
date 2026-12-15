@@ -12,7 +12,7 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-const PORT: u16 = 18989;
+pub const PORT: u16 = 18989;
 type Listeners = HashMap<String, JoinHandle<()>>;
 static SERVICES: LazyLock<Mutex<Listeners>> = LazyLock::new(Default::default);
 static INSTALL: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
