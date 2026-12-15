@@ -122,8 +122,10 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
         .map(|p| format!("PresharedKey = {p}\n"))
         .unwrap_or_default();
     let v6 = e["address6"].as_str().filter(|s| !s.is_empty());
-    if let Some(s)=v6 {s.parse::<ipnet::Ipv6Net>()?;}
-    let allowed = if v6.is_some(){", ::/0"}else{""};
+    if let Some(s) = v6 {
+        s.parse::<ipnet::Ipv6Net>()?;
+    }
+    let allowed = if v6.is_some() { ", ::/0" } else { "" };
     let conf=format!("[Interface]\nPrivateKey = {}\n[Peer]\nPublicKey = {}\n{extra}Endpoint = {dest}\nAllowedIPs = 0.0.0.0/0{allowed}\nPersistentKeepalive = 25\n",field(e,"private")?,field(e,"public")?);
     ip(&["link", "add", dev, "type", "wireguard"])?;
     run("wg", &["setconf", dev, "/dev/stdin"], &conf)?;
@@ -135,7 +137,9 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
         dev,
         "noprefixroute",
     ])?;
-    if let Some(s)=v6{ip(&["-6","addr","add",s,"dev",dev,"nodad","noprefixroute"])?;}
+    if let Some(s) = v6 {
+        ip(&["-6", "addr", "add", s, "dev", dev, "nodad", "noprefixroute"])?;
+    }
     ip(&["link", "set", dev, "mtu", &WG_MTU.to_string(), "up"])?;
     Ok(())
 }
@@ -160,8 +164,18 @@ pub fn stop(n: u64, kind: &str) {
         "table",
         &t,
     ]);
-    let _ = ip(&["-6","rule","del","pref",&t,"fwmark",&t,"lookup",&t]);
-    let _ = ip(&["-6","route","del","unreachable","default","metric","32760","table",&t]);
+    let _ = ip(&["-6", "rule", "del", "pref", &t, "fwmark", &t, "lookup", &t]);
+    let _ = ip(&[
+        "-6",
+        "route",
+        "del",
+        "unreachable",
+        "default",
+        "metric",
+        "32760",
+        "table",
+        &t,
+    ]);
     let _ = fs::remove_file(format!("{DATA}/{n}.json"));
 }
 pub fn repair(n: u64, e: &Value) -> Result<()> {
@@ -171,11 +185,16 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     if !std::path::Path::new(&p).exists() {
         return Ok(());
     }
-    if ip(&["-6","rule"])?.lines().any(|l|l.starts_with(&format!("{table}:"))) {
-        let routes = ip(&["-6","route","show","table",&table])?;
-        ensure!(routes.contains("unreachable default"),"缺少 IPv6 阻断路由");
+    if ip(&["-6", "rule"])?
+        .lines()
+        .any(|l| l.starts_with(&format!("{table}:")))
+    {
+        let routes = ip(&["-6", "route", "show", "table", &table])?;
+        ensure!(routes.contains("unreachable default"), "缺少 IPv6 阻断路由");
         if supports6(e) && !routes.lines().any(|l| l.starts_with("default dev ")) {
-            ip(&["-6","route","add","default","dev",&dev,"metric","10","table",&table])?;
+            ip(&[
+                "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &table,
+            ])?;
         }
     }
     let routes = ip(&["route", "show", "table", &table])?;
@@ -190,8 +209,8 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     limits(&dev, e)?;
     Ok(())
 }
-pub fn supports6(e:&Value)->bool {
-    e["kind"]!="wg" || e["address6"].as_str().is_some_and(|s|!s.is_empty())
+pub fn supports6(e: &Value) -> bool {
+    e["kind"] != "wg" || e["address6"].as_str().is_some_and(|s| !s.is_empty())
 }
 pub fn start(n: u64, e: &Value) -> Result<()> {
     let mut cfg = config(e, n)?;
@@ -213,8 +232,15 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
             .is_empty(),
         "路由表冲突"
     );
-    ensure!(!ip(&["-6","rule"])?.lines().any(|l|l.starts_with(&format!("{t}:"))) &&
-        ip(&["-6","route","show","table",&t]).unwrap_or_default().is_empty(),"IPv6 路由表冲突");
+    ensure!(
+        !ip(&["-6", "rule"])?
+            .lines()
+            .any(|l| l.starts_with(&format!("{t}:")))
+            && ip(&["-6", "route", "show", "table", &t])
+                .unwrap_or_default()
+                .is_empty(),
+        "IPv6 路由表冲突"
+    );
     let result = (|| -> Result<()> {
         if e["kind"] == "wg" {
             wg(e, &dev)?
@@ -226,15 +252,18 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
             fs::write(&file, cfg.to_string())?;
             run(SB, &["check", "-c", &file], "")?;
             run("systemctl", &["start", &format!("shlii-proxy@{n}")], "")?;
-            let mut ready=false;
+            let mut ready = false;
             for _ in 0..100 {
-                if ip(&["-o","link","show","dev",&dev,"up"]).is_ok_and(|r|!r.is_empty())
-                    && ip(&["-6","addr","show","dev",&dev]).is_ok_and(|r|r.contains("fd72:736c:6500:")) {
-                    ready=true;break;
+                if ip(&["-o", "link", "show", "dev", &dev, "up"]).is_ok_and(|r| !r.is_empty())
+                    && ip(&["-6", "addr", "show", "dev", &dev])
+                        .is_ok_and(|r| r.contains("fd72:736c:6500:"))
+                {
+                    ready = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            ensure!(ready,"双栈隧道未就绪");
+            ensure!(ready, "双栈隧道未就绪");
         }
         fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), "2")?;
         ip(&[
@@ -252,9 +281,23 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         ])?;
         ip(&["rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
         ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
-        ip(&["-6","route","add","unreachable","default","metric","32760","table",&t])?;
-        if supports6(e){ip(&["-6","route","add","default","dev",&dev,"metric","10","table",&t])?;}
-        ip(&["-6","rule","add","pref",&t,"fwmark",&t,"lookup",&t])?;
+        ip(&[
+            "-6",
+            "route",
+            "add",
+            "unreachable",
+            "default",
+            "metric",
+            "32760",
+            "table",
+            &t,
+        ])?;
+        if supports6(e) {
+            ip(&[
+                "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
+            ])?;
+        }
+        ip(&["-6", "rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         limits(&dev, e)?;
         Ok(())
     })();

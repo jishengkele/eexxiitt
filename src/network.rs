@@ -83,9 +83,12 @@ fn rules(cfg: &Value) -> Result<String> {
                     .all(|s| s.len() == 2 && u8::from_str_radix(s, 16).is_ok()),
             "网卡冲突或格式错误"
         );
-        if b["held"]==true {
-            pre+=&format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
-            forward+=&format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
+        if b["held"] == true {
+            // The earlier quarantine chain keeps DHCP and IPv6 neighbour discovery available.
+            if b["port"].as_str().is_none_or(str::is_empty) {
+                pre += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
+            }
+            forward += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
             continue;
         }
         // Preinstall out without changing native dual-stack forwarding.
@@ -211,7 +214,9 @@ impl Manager {
                 relay::restore(n, e);
             }
         }
-        if let Err(err)=m.reconcile(){eprintln!("初始同步异常 {err}");}
+        if let Err(err) = m.reconcile() {
+            eprintln!("初始同步异常 {err}");
+        }
         Ok(m)
     }
     fn read(&self) -> Result<Value> {
@@ -226,7 +231,7 @@ impl Manager {
         {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
-            guard::scan(&mut c,rows);
+            guard::scan(&mut c, rows);
             if let Some(project) = old["enroll"]["project"].as_str() {
                 for row in rows
                     .iter()
@@ -236,7 +241,9 @@ impl Manager {
                         continue;
                     };
                     if !c["bindings"][id].is_object()
-                        && guard::ready(row) && !c["holds"][id].is_object() && c["excluded"][id] != true
+                        && guard::ready(row)
+                        && !c["holds"][id].is_object()
+                        && c["excluded"][id] != true
                         && row["ip"]
                             .as_str()
                             .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok())
@@ -281,8 +288,13 @@ impl Manager {
             }
             if old != c
                 || split::expired()
-                || (c["bindings"].as_object().unwrap().values().any(|b|b["held"]==true || b["strict"]==true || b["dual"]==true || b["native"]!=true || b["target"]!="direct")
-                    && run("nft",&["list","table","bridge","shlii_source"],"").is_err())
+                || (c["bindings"].as_object().unwrap().values().any(|b| {
+                    b["held"] == true
+                        || b["strict"] == true
+                        || b["dual"] == true
+                        || b["native"] != true
+                        || b["target"] != "direct"
+                }) && run("nft", &["list", "table", "bridge", "shlii_source"], "").is_err())
                 || run("nft", &["list", "table", "inet", "shlii_exit"], "").is_err()
             {
                 apply(&c)?;
@@ -295,19 +307,23 @@ impl Manager {
                 }
             }
         }
-        guest::sync(&c,false);
+        guest::sync(&c, false);
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
             return Ok(());
         }
         let routes = run("ip", &["-4", "route", "show", "table", "all"], "")?;
-        let routes6=run("ip",&["-6","route","show","table","all"],"")?;
+        let routes6 = run("ip", &["-6", "route", "show", "table", "all"], "")?;
         for e in exits.values() {
             let n = slot(e);
             relay::restore(n, e);
-            if (engine::supports6(e) && !routes6.lines().any(|l|l.contains(&format!("default dev sle{n} table {} ",engine::mark(n))))) || !routes
-                .lines()
-                .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
+            if (engine::supports6(e)
+                && !routes6
+                    .lines()
+                    .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n)))))
+                || !routes
+                    .lines()
+                    .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
             {
                 if let Err(err) = engine::repair(n, e) {
                     eprintln!("出口 {n} 路由检查 {err}")
@@ -498,7 +514,8 @@ impl Manager {
                 | "clients"
                 | "guest"
                 | "govern"
-                | "release_hold" | "enroll"
+                | "release_hold"
+                | "enroll"
         ) {
             if self
                 .db
@@ -524,9 +541,12 @@ impl Manager {
         let name = v["name"].as_str().unwrap_or("");
         let op = v["op"].as_str().unwrap_or("");
         let exits = old["exits"].as_object().unwrap();
-        if matches!(op,"dns"|"default"|"policy") {
-            for id in v["ids"].as_array().into_iter().flatten(){
-                ensure!(!old["holds"][id.as_str().unwrap_or("")].is_object(),"实例网络隔离中");
+        if matches!(op, "dns" | "default" | "policy") {
+            for id in v["ids"].as_array().into_iter().flatten() {
+                ensure!(
+                    !old["holds"][id.as_str().unwrap_or("")].is_object(),
+                    "实例网络隔离中"
+                );
             }
         }
         let mut remove = None;
@@ -566,7 +586,10 @@ impl Manager {
                     json!({"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
-            "release_hold"=>{guard::release(&mut c,&v)?;apply(&c)?;}
+            "release_hold" => {
+                guard::release(&mut c, &v)?;
+                apply(&c)?;
+            }
             "enroll" => {
                 if v["enabled"] == true {
                     let project = field(&v, "project")?;
@@ -590,7 +613,8 @@ impl Manager {
                 for id in ids {
                     let id = id.as_str().context("身份错误")?;
                     let b = &old["bindings"][id];
-                    ensure!(!c["holds"][id].is_object(),"实例网络隔离中");c["excluded"][id] = json!(allowed.is_empty());
+                    ensure!(!c["holds"][id].is_object(), "实例网络隔离中");
+                    c["excluded"][id] = json!(allowed.is_empty());
                     if allowed.is_empty() {
                         if let Some(clients) = c["clients"].as_object_mut() {
                             clients.remove(id);
@@ -604,7 +628,9 @@ impl Manager {
                     ensure!(
                         inventory.as_array().unwrap().iter().any(|i| i["id"] == id
                             && i["status"] == "Running"
-                            && guard::ready(i) && guard::risk(i,b).is_none() && i["ip"] == b["ip"]
+                            && guard::ready(i)
+                            && guard::risk(i, b).is_none()
+                            && i["ip"] == b["ip"]
                             && i["mac"] == b["mac"]
                             && i["name"] == b["name"]),
                         "实例网络已变化，请同步"
@@ -637,7 +663,9 @@ impl Manager {
                 );
                 ensure!(
                     list()?.as_array().unwrap().iter().any(|i| i["id"] == id
-                        && guard::ready(i) && guard::risk(i,b).is_none() && i["ip"] == b["ip"]
+                        && guard::ready(i)
+                        && guard::risk(i, b).is_none()
+                        && i["ip"] == b["ip"]
                         && i["mac"] == b["mac"]
                         && i["bridge"] == b["bridge"]
                         && i["status"] == "Running"),
@@ -679,8 +707,13 @@ impl Manager {
                             b.as_object_mut().unwrap().remove("dns");
                         }
                     } else {
-                        if let Some(allowed) = old["clients"][id.as_str().unwrap()]["allowed"].as_array() {
-                            ensure!(allowed.contains(&v["target"]) || v["target"] == "block", "请先调整或撤销 out 权限");
+                        if let Some(allowed) =
+                            old["clients"][id.as_str().unwrap()]["allowed"].as_array()
+                        {
+                            ensure!(
+                                allowed.contains(&v["target"]) || v["target"] == "block",
+                                "请先调整或撤销 out 权限"
+                            );
                         }
                         b["target"] = v["target"].clone();
                         for k in ["standby", "home", "backup", "failed_over"] {
@@ -705,7 +738,7 @@ impl Manager {
             }
             "sync" => {
                 self.reconcile()?;
-                guest::sync(&self.read()?,true);
+                guest::sync(&self.read()?, true);
                 return Ok(json!({"ok":true}));
             }
             "create" | "replace" => {
@@ -762,9 +795,11 @@ impl Manager {
                 let target = field(&v, "target")?;
                 for id in ids {
                     let key = id.as_str().filter(|s| !s.is_empty()).context("缺少 UUID")?;
-                    ensure!(!c["holds"][key].is_object(),"实例网络隔离中");
+                    ensure!(!c["holds"][key].is_object(), "实例网络隔离中");
                     if target == "direct"
-                        && v["managed"] != true && v["dual"]!=true && v["strict"]!=true
+                        && v["managed"] != true
+                        && v["dual"] != true
+                        && v["strict"] != true
                         && !c["clients"][key].is_object()
                         && v["rules"].as_array().is_none_or(Vec::is_empty)
                     {
@@ -781,7 +816,10 @@ impl Manager {
                         .iter()
                         .find(|r| r["id"] == *id)
                         .context("实例不存在")?;
-                    ensure!(guard::ready(row) && guard::risk(row,&old["bindings"][key]).is_none(), "实例未就绪或网络异常");
+                    ensure!(
+                        guard::ready(row) && guard::risk(row, &old["bindings"][key]).is_none(),
+                        "实例未就绪或网络异常"
+                    );
                     ensure!(
                         c["exits"][target]["dedicated"] != true,
                         "应用专用出口不可设为默认"
@@ -813,7 +851,14 @@ impl Manager {
         {
             if matches!(
                 op,
-                "dns" | "default" | "bind" | "policy" | "replace" | "guest" | "govern" | "release_hold"
+                "dns"
+                    | "default"
+                    | "bind"
+                    | "policy"
+                    | "replace"
+                    | "guest"
+                    | "govern"
+                    | "release_hold"
             ) {
                 apply(&old)?
             }
@@ -830,11 +875,17 @@ impl Manager {
         if let Some((n, k)) = remove {
             engine::stop(n, k)
         }
-        if matches!(op, "govern" | "bind" | "dns" | "default" | "guest" | "replace") {
+        if matches!(
+            op,
+            "govern" | "bind" | "dns" | "default" | "guest" | "replace"
+        ) {
             guest::refresh_resolvers(&old, &c);
         }
-        if matches!(op,"clients"|"bind"|"enroll"|"release_hold"|"default") {
-            guest::sync(&c,false);
+        if matches!(
+            op,
+            "clients" | "bind" | "enroll" | "release_hold" | "default"
+        ) {
+            guest::sync(&c, false);
         }
         Ok(json!({"ok":true}))
     }
@@ -899,6 +950,6 @@ fn test_policy() {
 fn native_direct_only_until_policy_applies() {
     let mut c = json!({"bindings":{"id":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"direct","native":true}},"exits":{}});
     assert!(!rules(&c).unwrap().contains("ipv6 counter drop"));
-    c["govern"]=json!({"rules":[{"name":"ban","apps":["okx"],"scope":"all","target":"block"}]});
+    c["govern"] = json!({"rules":[{"name":"ban","apps":["okx"],"scope":"all","target":"block"}]});
     assert!(rules(&c).unwrap().contains("ipv6 counter drop"));
 }

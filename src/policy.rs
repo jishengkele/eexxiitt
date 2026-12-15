@@ -213,13 +213,18 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
     for (name, pool) in g["pools"].as_object().into_iter().flatten() {
         let target = field(pool, "target")?;
         let backup = pool["backup"].as_str().unwrap_or("");
-        ensure!(!name.trim().is_empty() && name.len() <= 96
-            && c["exits"][target].is_object() && target != backup
-            && (backup.is_empty() || c["exits"][backup].is_object()), "出口组 {name} 主备无效");
+        ensure!(
+            !name.trim().is_empty()
+                && name.len() <= 96
+                && c["exits"][target].is_object()
+                && target != backup
+                && (backup.is_empty() || c["exits"][backup].is_object()),
+            "出口组 {name} 主备无效"
+        );
     }
     ensure!(entries(&g["rules"]).count() <= 128, "策略上限 128 条");
-    for (id,b) in c["bindings"].as_object().into_iter().flatten() {
-        if b["held"]!=true && (b["strict"] == true || b["dual"] == true) {
+    for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+        if b["held"] != true && (b["strict"] == true || b["dual"] == true) {
             plans.insert(id.clone(), Plan::default());
         }
     }
@@ -300,7 +305,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
             .flatten()
             .filter(|(id, b)| scope(c, id, b, r))
         {
-            if b["held"]==true || b["target"] == "block" {
+            if b["held"] == true || b["target"] == "block" {
                 continue;
             }
             affected += 1;
@@ -345,7 +350,14 @@ pub fn explain(c: &Value, v: &Value) -> Result<Value> {
     ensure!(valid_domain(&d), "域名格式");
     let (plans, _) = compile(c)?;
     let hit = plans.get(id).and_then(|p| p.lookup(&d));
-    let target = hit.map_or(if b["held"]==true || b["strict"]==true {"block"} else {actual(b)}, |h| h.0);
+    let target = hit.map_or(
+        if b["held"] == true || b["strict"] == true {
+            "block"
+        } else {
+            actual(b)
+        },
+        |h| h.0,
+    );
     Ok(
         json!({"target":target,"app":hit.map(|h|h.1),"default":actual(b),"rules":plans.get(id).map(|p|&p.rules),"domain":d}),
     )
@@ -365,7 +377,11 @@ fn reusable_exit_pair_tracks_health_and_rejects_stale_edits() {
     configure(&mut c, &v).unwrap();
     assert!(configure(&mut c, &v).is_err());
     assert!(uses(&c, "b"));
-    for (bad, expected) in [(json!({}),"a"),(json!({"a":true}),"block"),(json!({"a":true,"b":false}),"b")] {
+    for (bad, expected) in [
+        (json!({}), "a"),
+        (json!({"a":true}), "block"),
+        (json!({"a":true,"b":false}), "b"),
+    ] {
         c["bad"] = bad;
         let (plans, _) = compile(&c).unwrap();
         assert_eq!(plans["id"].lookup("okx.com").unwrap().0, expected);

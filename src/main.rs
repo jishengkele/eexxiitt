@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 mod engine;
-mod guest;
 mod guard;
+mod guest;
 mod health;
 mod network;
 mod panel;
@@ -69,7 +69,10 @@ fn list() -> Result<Value> {
             if let Some(n) = i["state"]["network"].as_object() {
                 for dev in n.values().filter(|dev| dev["hwaddr"] == mac) {
                     if let Some(a) = dev["addresses"].as_array() {
-                        if let Some(addr) = a.iter().find(|a| a["family"] == "inet6" && a["scope"] == "global") {
+                        if let Some(addr) = a
+                            .iter()
+                            .find(|a| a["family"] == "inet6" && a["scope"] == "global")
+                        {
                             row["ip6"] = addr["address"].clone();
                         }
                     }
@@ -78,9 +81,11 @@ fn list() -> Result<Value> {
             row["ip"] = json!(ip);
             row["mac"] = json!(mac);
             row["bridge"] = json!(bridge);
-            guard::observe(&mut row,&i["state"]["network"],d);
+            guard::observe(&mut row, &i["state"]["network"], d);
         }
-        if nics.len()!=1 {row["risk"]=json!("Incus 网卡数量异常");}
+        if nics.len() != 1 {
+            row["risk"] = json!("Incus 网卡数量异常");
+        }
         all.push(row)
     }
     Ok(Value::Array(all))
@@ -113,10 +118,11 @@ fn serve() -> Result<()> {
         // Poll a single borrowed listener. No descriptor ownership is transferred.
         let wait = probe
             .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(10).saturating_sub(last.elapsed()))
             .as_millis()
             .max(1);
         let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
-        if last.elapsed() >= Duration::from_secs(12) {
+        if last.elapsed() >= Duration::from_secs(10) {
             if let Err(e) = manager.reconcile() {
                 eprintln!("同步异常 {e}")
             }

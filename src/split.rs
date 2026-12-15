@@ -4,7 +4,7 @@ use crate::policy::Plan;
 use rusqlite::{params, Connection};
 use std::{
     collections::{BTreeSet, HashMap},
-    net::{Ipv4Addr,Ipv6Addr,IpAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, LazyLock, Mutex},
 };
 use tokio::{
@@ -13,11 +13,13 @@ use tokio::{
     task::JoinHandle,
 };
 const POOL: &str = "198.18.0.0/16";
-const POOL6:&str="fd72:736c:65ff::/112";
-fn alias_ip(a:Ipv4Addr, real:IpAddr)->IpAddr{
+const POOL6: &str = "fd72:736c:65ff::/112";
+fn alias_ip(a: Ipv4Addr, real: IpAddr) -> IpAddr {
     match real {
-        IpAddr::V4(_)=>a.into(),
-        IpAddr::V6(_)=>Ipv6Addr::new(0xfd72,0x736c,0x65ff,0,0,0,0,u32::from(a) as u16).into()
+        IpAddr::V4(_) => a.into(),
+        IpAddr::V6(_) => {
+            Ipv6Addr::new(0xfd72, 0x736c, 0x65ff, 0, 0, 0, 0, u32::from(a) as u16).into()
+        }
     }
 }
 const PORT: u16 = 19553;
@@ -26,8 +28,8 @@ const MAX: usize = 16384;
 struct Guest {
     id: String,
     idx: usize,
-    dual:bool,
-    strict:bool,
+    dual: bool,
+    strict: bool,
     plan: Arc<Plan>,
     default: String,
     dns: Ipv4Addr,
@@ -62,11 +64,22 @@ fn verdict(map: &HashMap<String, u64>, target: &str) -> Result<String> {
     Ok(format!("goto app_{}", slot(map, target)?))
 }
 fn check_pool() -> Result<()> {
-    let v6:ipnet::Ipv6Net=POOL6.parse()?;
-    let routes:Value=serde_json::from_str(&run("ip",&["-j","-6","route","show","table","all"],"")?)?;
-    for row in routes.as_array().unwrap(){
-        if let Some(n)=row["dst"].as_str().and_then(|s|s.parse::<ipnet::Ipv6Net>().ok().or_else(||s.parse::<Ipv6Addr>().ok().map(ipnet::Ipv6Net::from))){
-            ensure!(n.prefix_len()==0 || !(v6.contains(&n.network())||n.contains(&v6.network())),"IPv6 虚拟地址段冲突");
+    let v6: ipnet::Ipv6Net = POOL6.parse()?;
+    let routes: Value = serde_json::from_str(&run(
+        "ip",
+        &["-j", "-6", "route", "show", "table", "all"],
+        "",
+    )?)?;
+    for row in routes.as_array().unwrap() {
+        if let Some(n) = row["dst"].as_str().and_then(|s| {
+            s.parse::<ipnet::Ipv6Net>()
+                .ok()
+                .or_else(|| s.parse::<Ipv6Addr>().ok().map(ipnet::Ipv6Net::from))
+        }) {
+            ensure!(
+                n.prefix_len() == 0 || !(v6.contains(&n.network()) || n.contains(&v6.network())),
+                "IPv6 虚拟地址段冲突"
+            );
         }
     }
     let raw = run("ip", &["-j", "-4", "route", "show", "table", "all"], "")?;
@@ -108,29 +121,37 @@ pub fn stats() -> Value {
 pub fn apply(c: &Value, mut text: String) -> Result<()> {
     let (plans, _) = policy::compile(c)?;
     let mut layer2 = String::new();
-    let mut peers=String::new();
-    let mut deny=String::new();
-    for (_,b) in c["bindings"].as_object().into_iter().flatten(){
-        if let Some(port)=b["port"].as_str().filter(|p|!p.is_empty()){
-            ensure!(port.len()<=15 && port.bytes().all(|v|v.is_ascii_alphanumeric()||b"_.-".contains(&v)),"端口名无效");
-            let ip:Ipv4Addr=engine::field(b,"ip")?.parse()?;
-            let mac=engine::field(b,"mac")?;
-            if b["held"]==true || b["native"]!=true || b["target"]!="direct" {
+    let mut peers = String::new();
+    let mut deny = String::new();
+    for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+        if let Some(port) = b["port"].as_str().filter(|p| !p.is_empty()) {
+            ensure!(
+                port.len() <= 15
+                    && port
+                        .bytes()
+                        .all(|v| v.is_ascii_alphanumeric() || b"_.-".contains(&v)),
+                "端口名无效"
+            );
+            let ip: Ipv4Addr = engine::field(b, "ip")?.parse()?;
+            let mac = engine::field(b, "mac")?;
+            if b["held"] == true || b["native"] != true || b["target"] != "direct" || plans.contains_key(id) || b["dns"].is_string() || b["rules"].as_array().is_some_and(|a| !a.is_empty()) {
                 layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\niifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
             }
-            if b["held"]==true{
-                let bridge=engine::field(b,"bridge")?;
-                deny+=&format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
+            if b["held"] == true {
+                let bridge = engine::field(b, "bridge")?;
+                deny += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
             }
         }
     }
-    if !deny.is_empty(){
+    if !deny.is_empty() {
         text+=&format!("table inet shlii_exit {{ chain quarantine {{ type filter hook prerouting priority -145; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{deny} }}\n}}\n");
     }
     text = format!("add table bridge shlii_source\ndelete table bridge shlii_source\n{text}");
     let mut st = STATE.lock().unwrap();
     if plans.is_empty() {
-        if !layer2.is_empty(){text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\n}}\n");}
+        if !layer2.is_empty() {
+            text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\n}}\n");
+        }
         run("nft", &["-f", "-"], &text)?;
         for (_, h) in st.handles.drain() {
             h.abort()
@@ -144,7 +165,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     check_pool()?;
     let mut clients = HashMap::new();
     let mut bridges = HashMap::new();
-    let mut bridges6=HashMap::new();
+    let mut bridges6 = HashMap::new();
     let mut slots = HashMap::new();
     let mut decl = String::from(
         "map app_real6 { type ipv6_addr : ipv6_addr; }\nmap app_real { type ipv4_addr : ipv4_addr; }\nchain app_0 { meta mark set 0 accept; }\n",
@@ -179,76 +200,119 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             engine::field(b, "mac")?
         );
         let base = format!("{src} ip saddr {ip}");
-        let dual=b["dual"]==true;
-        let strict=b["strict"]==true;
-        let mac=engine::field(b,"mac")?;
+        let dual = b["dual"] == true;
+        let strict = b["strict"] == true;
+        let mac = engine::field(b, "mac")?;
         if strict || dual {
-            let port=engine::field(b,"port")?;
-            ensure!(port.len()<=15 && port.bytes().all(|x| x.is_ascii_alphanumeric()||b"_.-".contains(&x)),"网卡端口无效");
+            let port = engine::field(b, "port")?;
+            ensure!(
+                port.len() <= 15
+                    && port
+                        .bytes()
+                        .all(|x| x.is_ascii_alphanumeric() || b"_.-".contains(&x)),
+                "网卡端口无效"
+            );
             layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\n");
-            if strict{
-                peers+=&format!("iifname \"{port}\" ether type {{ ip, ip6 }} counter drop\n");
+            if strict {
+                peers += &format!("iifname \"{port}\" ether type {{ ip, ip6 }} counter drop\n");
                 input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport {PORT} ct status dnat return\n{src} ip saddr {ip} tcp dport 18989 return\n{src} udp sport 68 udp dport 67 return\n{src} udp sport 546 udp dport 547 return\n{src} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{src} counter drop\n");
-                layer2+=&format!("iifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
+                layer2 += &format!(
+                    "iifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n"
+                );
             }
         }
-        let default=policy::actual(b).to_owned();
-        let guest=Guest{id:id.clone(),idx,plan:Arc::new(plan),default:default.clone(),dual,strict,dns:b["dns"].as_str().unwrap_or("1.1.1.1").parse()?};
+        let default = policy::actual(b).to_owned();
+        let guest = Guest {
+            id: id.clone(),
+            idx,
+            plan: Arc::new(plan),
+            default: default.clone(),
+            dual,
+            strict,
+            dns: b["dns"].as_str().unwrap_or("1.1.1.1").parse()?,
+        };
         if !bridges.contains_key(bridge) {
-            bridges.insert(bridge.to_owned(),IpAddr::V4(guest::address(bridge)?));
+            bridges.insert(bridge.to_owned(), IpAddr::V4(guest::address(bridge)?));
         }
         if strict {
             // Only the local, challenge-authenticated endpoint can be reached without a lease.
-            let gateway=bridges[bridge];
-            classify+=&format!("{base} ip daddr {gateway} tcp dport {} return\n",guest::PORT);
+            let gateway = bridges[bridge];
+            classify += &format!(
+                "{base} ip daddr {gateway} tcp dport {} return\n",
+                guest::PORT
+            );
         }
         decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\nmap apps6_{idx} {{ type ipv6_addr : verdict; }}\n");
-        for v6 in [false,true] {
-            let (key,fam,pool,suffix)=if v6 {
-                if !dual {continue}
-                let v:Ipv6Addr=engine::field(b,"ip6")?.parse()?;
-                let port=engine::field(b,"port")?;
-                layer2+=&format!("iifname \"{port}\" ip6 saddr != {{ ::, fe80::/10, {v} }} counter drop\n");
-                if !bridges6.contains_key(bridge){
-                    let data:Value=serde_json::from_str(&run("ip",&["-j","-6","addr","show","dev",bridge,"scope","global"],"")?)?;
-                    let a:Ipv6Addr=engine::field(&data[0]["addr_info"][0],"local")?.parse()?;
-                    bridges6.insert(bridge.to_owned(),IpAddr::V6(a));
+        for v6 in [false, true] {
+            let (key, fam, pool, suffix) = if v6 {
+                if !dual {
+                    continue;
                 }
-                ensure!(clients.insert((bridge.to_owned(),IpAddr::V6(v)),guest.clone()).is_none(),"IPv6 地址冲突");
-                (format!("{src} ip6 saddr {v}"),"ip6",POOL6,"6")
-            }else{
-                clients.insert((bridge.to_owned(),IpAddr::V4(ip)),guest.clone());
-                (base.clone(),"ip",POOL,"")
+                let v: Ipv6Addr = engine::field(b, "ip6")?.parse()?;
+                let port = engine::field(b, "port")?;
+                layer2 += &format!(
+                    "iifname \"{port}\" ip6 saddr != {{ ::, fe80::/10, {v} }} counter drop\n"
+                );
+                if !bridges6.contains_key(bridge) {
+                    let data: Value = serde_json::from_str(&run(
+                        "ip",
+                        &["-j", "-6", "addr", "show", "dev", bridge, "scope", "global"],
+                        "",
+                    )?)?;
+                    let a: Ipv6Addr = engine::field(&data[0]["addr_info"][0], "local")?.parse()?;
+                    bridges6.insert(bridge.to_owned(), IpAddr::V6(a));
+                }
+                ensure!(
+                    clients
+                        .insert((bridge.to_owned(), IpAddr::V6(v)), guest.clone())
+                        .is_none(),
+                    "IPv6 地址冲突"
+                );
+                (format!("{src} ip6 saddr {v}"), "ip6", POOL6, "6")
+            } else {
+                clients.insert((bridge.to_owned(), IpAddr::V4(ip)), guest.clone());
+                (base.clone(), "ip", POOL, "")
             };
-            let ask=format!("{key} meta l4proto {{ tcp, udp }} th dport 53");
-            classify+=&format!("{ask} return\n");
+            let ask = format!("{key} meta l4proto {{ tcp, udp }} th dport 53");
+            classify += &format!("{ask} return\n");
             if strict {
                 classify+=&format!("{key} meta l4proto {{ tcp, udp }} th dport 853 counter drop\n{key} udp dport 443 counter drop\n");
             }
             classify+=&format!("{key} {fam} daddr vmap @apps{suffix}_{idx}\n{key} {fam} daddr {pool} counter drop\n");
-            alias_nat+=&format!("{key} {fam} daddr {pool} dnat {fam} to {fam} daddr map @app_real{suffix}\n");
-            dns+=&format!("{ask} counter redirect to :{PORT}\n");
+            alias_nat += &format!(
+                "{key} {fam} daddr {pool} dnat {fam} to {fam} daddr map @app_real{suffix}\n"
+            );
+            dns += &format!("{ask} counter redirect to :{PORT}\n");
             input+=&format!("{key} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
-            protect+=&format!("{ask} counter drop\n{key} ct original {fam} daddr {pool} goto app_guard\n");
-            for (net,target) in &guest.plan.nets {
-                if net.contains(':')!=v6 || (strict && target!="block"){continue}
-                let rule=format!("{key} {fam} daddr {net}");
-                classify+=&format!("{rule} {}\n",verdict(&slots,target)?);
-                protect+=&format!("{rule} goto app_guard\n");
+            protect += &format!(
+                "{ask} counter drop\n{key} ct original {fam} daddr {pool} goto app_guard\n"
+            );
+            for (net, target) in &guest.plan.nets {
+                if net.contains(':') != v6 || (strict && target != "block") {
+                    continue;
+                }
+                let rule = format!("{key} {fam} daddr {net}");
+                classify += &format!("{rule} {}\n", verdict(&slots, target)?);
+                protect += &format!("{rule} goto app_guard\n");
             }
             if strict {
-                if v6 {classify+=&format!("{key} udp sport 546 udp dport 547 return\n");}
-                else {classify+=&format!("{key} udp sport 68 udp dport 67 return\n");}
-                if v6 {classify+=&format!("{key} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n");}
-                classify+=&format!("{key} counter drop\n");
-                protect+=&format!("{key} counter drop\n");
-            }else if v6 {
-                classify+=&format!("{key} {}\n",verdict(&slots,&default)?);
-                protect+=&format!("{key} goto app_guard\n");
+                if v6 {
+                    classify += &format!("{key} udp sport 546 udp dport 547 return\n");
+                } else {
+                    classify += &format!("{key} udp sport 68 udp dport 67 return\n");
+                }
+                if v6 {
+                    classify+=&format!("{key} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n");
+                }
+                classify += &format!("{key} counter drop\n");
+                protect += &format!("{key} counter drop\n");
+            } else if v6 {
+                classify += &format!("{key} {}\n", verdict(&slots, &default)?);
+                protect += &format!("{key} goto app_guard\n");
             }
         }
     }
-    if !layer2.is_empty(){
+    if !layer2.is_empty() {
         text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\nchain peers {{ type filter hook forward priority -301; policy accept;\n{peers} }}\n}}\n");
     }
 
@@ -287,7 +351,11 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     }
     run("nft", &["-f", "-"], &text)?;
     st.handles.retain(|k, h| {
-        if bridges.iter().chain(&bridges6).any(|(b, a)| format!("{b}/{a}") == *k) {
+        if bridges
+            .iter()
+            .chain(&bridges6)
+            .any(|(b, a)| format!("{b}/{a}") == *k)
+        {
             true
         } else {
             h.abort();
@@ -306,7 +374,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
 }
 fn element(idx: usize, a: Ipv4Addr, real: IpAddr, action: &str) -> String {
     if real.is_ipv6() {
-        let v=alias_ip(a,real);
+        let v = alias_ip(a, real);
         return format!("add element inet shlii_exit apps6_{idx} {{ {v} : {action} }}\nadd element inet shlii_exit app_real6 {{ {v} : {real} }}\n");
     }
     format!("add element inet shlii_exit apps_{idx} {{ {a} : {action} }}\nadd element inet shlii_exit app_real {{ {a} : {real} }}\n")
@@ -338,7 +406,7 @@ fn allocate(
                 "UPDATE leases SET expires=? WHERE alias=?",
                 params![until, a],
             )?;
-            out.push(alias_ip(Ipv4Addr::from(a),*ip));
+            out.push(alias_ip(Ipv4Addr::from(a), *ip));
             continue;
         }
         let count = tx.query_row("SELECT count(*) FROM leases", [], |r| r.get::<_, usize>(0))?;
@@ -358,7 +426,7 @@ fn allocate(
         ensure!(a != 0, "地址分配失败");
         let alias = Ipv4Addr::from(a);
         changes += &element(g.idx, alias, *ip, &action);
-        out.push(alias_ip(alias,*ip))
+        out.push(alias_ip(alias, *ip))
     }
     if !changes.is_empty() {
         run("nft", &["-f", "-"], &changes)?;
@@ -438,9 +506,12 @@ fn response(q: &[u8], end: usize, code: u8, ips: &[IpAddr]) -> Vec<u8> {
     b[6..12].fill(0);
     b[7] = ips.len() as u8;
     for ip in ips {
-        let (kind,len)=if ip.is_ipv4(){(1,4)}else{(28,16)};
-        b.extend_from_slice(&[192,12,0,kind,0,1,0,0,0,30,0,len]);
-        match ip {IpAddr::V4(a)=>b.extend(a.octets()),IpAddr::V6(a)=>b.extend(a.octets())}
+        let (kind, len) = if ip.is_ipv4() { (1, 4) } else { (28, 16) };
+        b.extend_from_slice(&[192, 12, 0, kind, 0, 1, 0, 0, 0, 30, 0, len]);
+        match ip {
+            IpAddr::V4(a) => b.extend(a.octets()),
+            IpAddr::V6(a) => b.extend(a.octets()),
+        }
     }
     b
 }
@@ -479,9 +550,9 @@ fn addresses(b: &[u8], mut p: usize) -> Result<BTreeSet<IpAddr>> {
                 "reserved"
             );
             ips.insert(ip.into());
-        } else if t==28 && class==1 && len==16 {
-            let ip=Ipv6Addr::from(<[u8;16]>::try_from(&b[p..p+16])?);
-            ensure!(ip.segments()[0] & 0xe000 == 0x2000,"reserved IPv6");
+        } else if t == 28 && class == 1 && len == 16 {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&b[p..p + 16])?);
+            ensure!(ip.segments()[0] & 0xe000 == 0x2000, "reserved IPv6");
             ips.insert(ip.into());
         }
         p += len;
@@ -525,7 +596,7 @@ fn exchange(req: &[u8], ip: Ipv4Addr, n: u64, tcp: bool) -> Result<Vec<u8>> {
     })
 }
 async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -> Option<Vec<u8>> {
-    let ip=peer.ip();
+    let ip = peer.ip();
     let g = {
         let st = STATE.lock().ok()?;
         let g = st.clients.get(&(br, ip))?.clone();
@@ -544,13 +615,16 @@ async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -
 fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     let (domain, t, end) = question(&q)?;
     ensure!(q[2] & 0xf8 == 0, "opcode");
-    if g.strict && (u16at(&q,6)?!=0 || u16at(&q,8)?!=0) {
-        return Ok(response(&q,end,5,&[]));
+    if g.strict && (u16at(&q, 6)? != 0 || u16at(&q, 8)? != 0) {
+        return Ok(response(&q, end, 5, &[]));
     }
     let matched = g.plan.lookup(&domain);
     let target = matched.map_or(g.default.as_str(), |v| v.0);
-    if target=="block" || (g.strict && (matched.is_none() || !matches!(t,1|28|64|65) || u16at(&q,end-2)?!=1)){
-        return Ok(response(&q,end,5,&[]));
+    if target == "block"
+        || (g.strict
+            && (matched.is_none() || !matches!(t, 1 | 28 | 64 | 65) || u16at(&q, end - 2)? != 1))
+    {
+        return Ok(response(&q, end, 5, &[]));
     }
     let cachekey = (g.id.clone(), format!("{t}/{domain}"));
     let n = {
@@ -561,10 +635,10 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
             if target == "block" {
                 return Ok(response(&q, end, 5, &[]));
             }
-            if (t==28 && !g.dual) || matches!(t,64|65) {
+            if (t == 28 && !g.dual) || matches!(t, 64 | 65) {
                 return Ok(response(&q, end, 0, &[]));
             }
-            if matches!(t,1|28) && u16at(&q, end - 2)? == 1 {
+            if matches!(t, 1 | 28) && u16at(&q, end - 2)? == 1 {
                 if let Some((until, buf)) = st.cache.get(&cachekey) {
                     if *until > std::time::Instant::now() {
                         let mut resp = buf.clone();
@@ -578,7 +652,13 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
         slot(&st.slots, target)?
     };
     // Strict mode never relays opaque additional records or client EDNS options.
-    let mut req = if g.strict { let mut v=q[..end].to_vec();v[10..12].fill(0);v } else { q.clone() };
+    let mut req = if g.strict {
+        let mut v = q[..end].to_vec();
+        v[10..12].fill(0);
+        v
+    } else {
+        q.clone()
+    };
     req[..2].copy_from_slice(&rand::random::<[u8; 2]>());
     let mut resp = exchange(&req, g.dns, n, tcp)?;
     ensure!(
@@ -591,14 +671,14 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     resp[..2].copy_from_slice(&q[..2]);
     let mut st = STATE.lock().unwrap();
     ensure!(st.generation == gen, "policy changed");
-    if matched.is_none() || !matches!(t,1|28) || u16at(&q, end - 2)? != 1 {
+    if matched.is_none() || !matches!(t, 1 | 28) || u16at(&q, end - 2)? != 1 {
         return Ok(resp);
     }
     if resp[3] & 15 != 0 {
         return Ok(response(&q, end, resp[3] & 15, &[]));
     }
     let mut ips = addresses(&resp, end)?;
-    ips.retain(|ip|ip.is_ipv4()==(t==1));
+    ips.retain(|ip| ip.is_ipv4() == (t == 1));
     if ips.is_empty() {
         return Ok(response(&q, end, 0, &[]));
     }
@@ -623,11 +703,13 @@ fn shared_address() {
     let q=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03okx\x03com\x00\x00\x01\x00\x01";
     let (d, _, p) = question(q).unwrap();
     assert_eq!(d, "www.okx.com");
-    let ip6: IpAddr="2606:4700:4700::1111".parse().unwrap();
-    let mut query=q.to_vec();
-    query[p-3]=28;
-    assert!(addresses(&response(&query,p,0,&[ip6]),p).unwrap().contains(&ip6));
-    assert!(alias_ip(Ipv4Addr::new(198,18,1,2),ip6).is_ipv6());
+    let ip6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+    let mut query = q.to_vec();
+    query[p - 3] = 28;
+    assert!(addresses(&response(&query, p, 0, &[ip6]), p)
+        .unwrap()
+        .contains(&ip6));
+    assert!(alias_ip(Ipv4Addr::new(198, 18, 1, 2), ip6).is_ipv6());
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8));
     assert!(addresses(&response(q, p, 0, &[ip]), p)
         .unwrap()
