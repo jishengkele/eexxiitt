@@ -58,7 +58,7 @@ pub fn apply(c:&Value,mut text:String)->Result<()>{
  let mut bridges=HashMap::new();
  let mut slots=HashMap::new();
  let mut decl=String::from("map app_real { type ipv4_addr : ipv4_addr; }\nchain app_0 { meta mark set 0 accept; }\n");
- let mut classify=String::new();let mut protect=String::new();let mut dns=String::new();let mut input=String::new();let mut snat=String::new();
+ let mut classify=String::new();let mut protect=String::new();let mut alias_nat=String::new();let mut dns=String::new();let mut input=String::new();let mut snat=String::new();
  let mut guards=String::new();
  for (name,e) in c["exits"].as_object().unwrap(){
  let n=e["slot"].as_u64().context("出口槽位")?;
@@ -80,7 +80,8 @@ pub fn apply(c:&Value,mut text:String)->Result<()>{
  if !bridges.contains_key(bridge){bridges.insert(bridge.to_owned(),guest::address(bridge)?);}
  decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\n");
  let ask=format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
- classify+=&format!("{ask} return\n{base} ip daddr {POOL} vmap @apps_{idx}\n{base} ip daddr {POOL} counter drop\n");
+ classify+=&format!("{ask} return\n{base} ip daddr vmap @apps_{idx}\n{base} ip daddr {POOL} counter drop\n");
+ alias_nat+=&format!("{base} ip daddr {POOL} dnat ip to ip daddr map @app_real\n");
  dns+=&format!("{ask} counter redirect to :{PORT}\n");
  input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
  protect+=&format!("{base} meta l4proto {{ tcp, udp }} th dport 53 counter drop\n{base} ct original ip daddr {POOL} goto app_guard\n");
@@ -111,7 +112,7 @@ pub fn apply(c:&Value,mut text:String)->Result<()>{
  text=text.replace("chain classify {",&format!("{decl}chain classify {{"))
  .replacen("ct direction reply return\n",&format!("ct direction reply return\n{classify}"),1)
  .replace("hook forward priority -140; policy accept;\nct direction reply return\n",&format!("hook forward priority -140; policy accept;\nct direction reply return\n{protect}"))
- .replace("hook prerouting priority -101; policy accept;\nct direction reply return\n",&format!("hook prerouting priority -101; policy accept;\nct direction reply return\n{dns}ip daddr {POOL} dnat ip to ip daddr map @app_real\n"))
+ .replace("hook prerouting priority -101; policy accept;\nct direction reply return\n",&format!("hook prerouting priority -101; policy accept;\nct direction reply return\n{dns}{alias_nat}"))
  .replace("hook input priority -140; policy accept;\nct direction reply return\n",&format!("hook input priority -140; policy accept;\nct direction reply return\n{input}"))
  .replace("hook postrouting priority 98; policy accept;\n",&format!("hook postrouting priority 98; policy accept;\n{snat}"));
  text+=&elements;
@@ -272,7 +273,7 @@ fn process(g:Guest,gen:u64,q:Vec<u8>,tcp:bool)->Result<Vec<u8>>{
  if t==1 && u16at(&q,end-2)?==1 {
  if let Some((until,buf))=st.cache.get(&cachekey){
  if *until>std::time::Instant::now(){
- let mut resp=buf.clone();resp[..end].get_mut(0..2).unwrap().copy_from_slice(&q[..2]);resp[12..end].copy_from_slice(&q[12..end]);return Ok(resp)
+ let mut resp=buf.clone();resp[..2].copy_from_slice(&q[..2]);resp[12..end].copy_from_slice(&q[12..end]);return Ok(resp)
  }
  }
  }

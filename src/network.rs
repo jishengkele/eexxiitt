@@ -45,7 +45,7 @@ fn valid(s: &str) -> bool {
 }
 fn rules(cfg: &Value) -> Result<String> {
     policy::compile(cfg)?;
-    for g in cfg["clients"].as_object().into_iter().flatten().map(|(_,g)|g){
+    for g in cfg["clients"].as_object().into_iter().flatten().map(|(_,g)|g).chain(cfg["enroll"].is_object().then_some(&cfg["enroll"])){
         for n in g["allowed"].as_array().context("授权列表格式错误")?{
             let name=n.as_str().context("授权出口无效")?;
             ensure!(name=="direct" || (slot(&cfg["exits"][name])>0 && cfg["exits"][name]["dedicated"]!=true),"自助出口已删除或为专用出口");
@@ -196,8 +196,25 @@ impl Manager {
     pub fn reconcile(&mut self) -> Result<()> {
         let old = self.read()?;
         let mut c = old.clone();
-        if !old["bindings"].as_object().unwrap().is_empty() {
+        if !old["bindings"].as_object().unwrap().is_empty() || old["enroll"].is_object() {
             let inventory = list()?;
+            let rows=inventory.as_array().unwrap();
+            if let Some(project)=old["enroll"]["project"].as_str(){
+                for row in rows.iter().filter(|r|r["project"]==project && r["status"]=="Running"){
+                    let Some(id)=row["id"].as_str().filter(|s|!s.is_empty()) else{continue};
+                    if !c["bindings"][id].is_object() && c["excluded"][id]!=true && row["ip"].as_str().is_some_and(|s|s.parse::<Ipv4Addr>().is_ok()) && !row["mac"].as_str().unwrap_or("").is_empty(){
+                        c["bindings"][id]=row.clone();
+                        c["bindings"][id]["target"]=old["enroll"]["target"].clone();
+                        c["clients"][id]=json!({"allowed":old["enroll"]["allowed"],"key":hex::encode(rand::random::<[u8;32]>())});
+                    }
+                }
+            }
+            if !rows.is_empty() && rows.iter().all(|r|r["id"].as_str().is_some_and(|s|!s.is_empty())){
+                for id in old["bindings"].as_object().unwrap().keys().filter(|id|!rows.iter().any(|r|r["id"].as_str()==Some(id.as_str()))){
+                    c["bindings"].as_object_mut().unwrap().remove(id);
+                    if let Some(cl)=c["clients"].as_object_mut(){cl.remove(id);}
+                }
+            }
             for (id, b) in c["bindings"].as_object_mut().unwrap() {
                 if let Some(i) = inventory
                     .as_array()
@@ -410,7 +427,7 @@ impl Manager {
         let result = self.execute(v, candidate);
         if matches!(
             op.as_str(),
-            "create" | "replace" | "bind" | "policy" | "delete" | "sync" | "clients" | "guest" | "govern"
+            "dns" | "default" | "create" | "replace" | "bind" | "policy" | "delete" | "sync" | "clients" | "guest" | "govern" | "enroll"
         ) {
             if self
                 .db
@@ -467,8 +484,18 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit,"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"instances":list()?,"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
+            }
+            "enroll"=>{
+                if v["enabled"]==true{
+                    let project=field(&v,"project")?;
+                    let target=field(&v,"target")?;
+                    let allowed=v["allowed"].as_array().context("授权列表")?;
+                    ensure!(allowed.contains(&v["target"]) && !target.is_empty(),"请选择默认出口并加入授权列表");
+                    c["enroll"]=json!({"project":project,"target":target,"allowed":allowed});
+                    rules(&c)?;
+                }else{c["enroll"]=Value::Null;}
             }
             "clients" => {
                 let ids=v["ids"].as_array().context("缺少实例")?;
@@ -478,6 +505,7 @@ impl Manager {
                 for id in ids{
                     let id=id.as_str().context("身份错误")?;
                     let b=&c["bindings"][id];
+                    c["excluded"][id]=json!(allowed.is_empty());
                     if allowed.is_empty(){
                         if let Some(clients)=c["clients"].as_object_mut(){clients.remove(id);}
                         continue
@@ -510,6 +538,22 @@ impl Manager {
                 b.as_object_mut().unwrap().remove("backup");
                 if b["home"]==t{b["backup"]=b["standby"].clone();}
                 b["target"]=json!(t);
+                apply(&c)?;
+            }
+            "dns"|"default"=>{
+                let ids=v["ids"].as_array().context("缺少实例")?;
+                ensure!(!ids.is_empty(),"请选择已接管实例");
+                for id in ids{
+                    let b=&mut c["bindings"][id.as_str().context("无效身份")?];
+                    ensure!(b.is_object(),"请先接管实例");
+                    if op=="dns"{
+                        if let Some(s)=v["dns"].as_str().filter(|s|!s.is_empty()){b["dns"]=json!(s)}else{b.as_object_mut().unwrap().remove("dns");}
+                    }else{
+                        b["target"]=v["target"].clone();
+                        for k in ["standby","home","backup","failed_over"]{b.as_object_mut().unwrap().remove(k);}
+                        if let Some(s)=v["backup"].as_str().filter(|s|!s.is_empty()){b["backup"]=json!(s)}
+                    }
+                }
                 apply(&c)?;
             }
             "policy" => {
@@ -577,7 +621,8 @@ impl Manager {
                 let target = field(&v, "target")?;
                 for id in ids {
                     let key = id.as_str().filter(|s| !s.is_empty()).context("缺少 UUID")?;
-                    if target == "direct" && v["managed"]!=true && v["rules"].as_array().is_none_or(Vec::is_empty) {
+                    if target == "direct" && v["managed"]!=true && !c["clients"][key].is_object() && v["rules"].as_array().is_none_or(Vec::is_empty) {
+                        c["excluded"][key]=json!(true);
                         if let Some(clients)=c["clients"].as_object_mut(){clients.remove(key);}
                         c["bindings"].as_object_mut().unwrap().remove(key);
                         continue;
@@ -612,7 +657,7 @@ impl Manager {
             .db
             .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
         {
-            if matches!(op, "bind" | "policy" | "replace" | "guest" | "govern") {
+            if matches!(op, "dns" | "default" | "bind" | "policy" | "replace" | "guest" | "govern") {
                 apply(&old)?
             }
             if op == "create" || op == "replace" {
@@ -628,7 +673,7 @@ impl Manager {
         if let Some((n, k)) = remove {
             engine::stop(n, k)
         }
-        if op=="clients" || op=="bind" {
+        if op=="clients" || op=="bind" || op=="enroll" {
             guest::sync(&c);
             for (id,_) in old["clients"].as_object().into_iter().flatten(){
                 if !c["clients"][id].is_object(){

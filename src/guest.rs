@@ -113,6 +113,7 @@ fi"#,b"")?;Ok(())
 }
 pub fn report()->Value{json!(*INSTALL.lock().unwrap())}
 pub fn sync(c:&Value){
+ watch(c["enroll"].is_object() || c["clients"].as_object().is_some_and(|a|!a.is_empty()));
  let mut ids=HashMap::new();
  let mut live=HashSet::new();
  let mut svc=SERVICES.lock().unwrap();
@@ -141,11 +142,15 @@ pub fn sync(c:&Value){
  statuses.retain(|id,_|c["clients"][id].is_object());
  if !jobs.is_empty(){
  tokio::task::spawn_blocking(move||{
+ let Ok(inv)=list() else{INSTALL.lock().unwrap().clear();return};
  for (id,b,key,addr) in jobs{
+ if !inv.as_array().unwrap().iter().any(|r|r["id"]==id && r["name"]==b["name"] && r["project"]==b["project"] && r["status"]=="Running"){
+ INSTALL.lock().unwrap().insert(id,"等待实例就绪".into());continue
+ }
  let current=|| IDENTITIES.lock().unwrap().values().any(|(a,k)|a==&id && k==&key);
- if !current(){continue}
+ if !current(){INSTALL.lock().unwrap().remove(&id);continue}
  let result=install(&id,&b,&key,addr).map(|_|"已安装".to_owned()).unwrap_or_else(|e|e.to_string());
- if current(){INSTALL.lock().unwrap().insert(id,result);}
+ if current(){INSTALL.lock().unwrap().insert(id,result);}else{INSTALL.lock().unwrap().remove(&id);}
  }
  });
  }
@@ -158,3 +163,28 @@ pub fn reply(c:&Value,id:&str)->Value{
  }).collect();
  json!({"ok":true,"current":b["target"],"items":items})
 }
+
+// Event stream only requests reconciliation. All identities and privileges come
+// from the fresh Incus inventory and the admin-selected UUIDs.
+static WATCH: LazyLock<Mutex<Option<std::process::Child>>>=LazyLock::new(Default::default);
+fn watch(enabled:bool){
+ let mut guard=WATCH.lock().unwrap();
+ if let Some(c)=guard.as_mut(){
+  if enabled && matches!(c.try_wait(),Ok(None)){return}
+  let _=c.kill();let _=c.wait();*guard=None;
+ }
+ if !enabled{return}
+ let Ok(mut c)=Command::new("incus").args(["monitor","--type=lifecycle","--all-projects","--format=json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else{return};
+ let input=c.stdout.take().unwrap();
+ *guard=Some(c);
+ std::thread::spawn(move||{
+ let mut last=None;
+ for line in BufReader::new(input).lines().map_while(std::result::Result::ok){
+ if !["instance-started","instance-deleted","instance-renamed","instance-restored","instance-updated"].iter().any(|s|line.contains(s)){continue}
+ if last.is_some_and(|t:std::time::Instant|t.elapsed()<Duration::from_secs(4)){continue}
+ std::thread::sleep(Duration::from_secs(1));
+ let _=rpc(&json!({"op":"sync"}));last=Some(std::time::Instant::now());
+ }
+ });
+}
+
