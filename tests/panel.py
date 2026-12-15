@@ -43,7 +43,10 @@ try:
     assert login(t)[0]==200
     print('PASS time bounds, default, TLS rotation, token, ban, restart, replay, inventory',flush=True)
     if '--wait' in sys.argv:
-        time.sleep(602)
+        time.sleep(590)
+        with socket.create_connection(('127.0.0.1',port),timeout=3):pass
+        print('PASS listening just before expiry',flush=True)
+        time.sleep(12)
         with socket.socket() as s:assert s.connect_ex(('127.0.0.1',port))!=0
         print('PASS timed shutdown')
 finally:stop()
