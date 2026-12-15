@@ -1,311 +1,536 @@
 //! Per-instance DNS identity lives independently of CDN IP addresses.
 use super::*;
-use std::{collections::{HashMap,BTreeSet},net::Ipv4Addr,sync::{LazyLock,Mutex,Arc}};
-use tokio::{task::JoinHandle,io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,UdpSocket}};
-use rusqlite::{Connection,params};
 use crate::policy::Plan;
-const POOL:&str="198.18.0.0/16";
-const PORT:u16=19553;
-const MAX:usize=16384;
+use rusqlite::{params, Connection};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::Ipv4Addr,
+    sync::{Arc, LazyLock, Mutex},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    task::JoinHandle,
+};
+const POOL: &str = "198.18.0.0/16";
+const PORT: u16 = 19553;
+const MAX: usize = 16384;
 #[derive(Clone)]
-struct Guest{
- id:String,idx:usize,plan:Arc<Plan>,default:String,dns:Ipv4Addr
+struct Guest {
+    id: String,
+    idx: usize,
+    plan: Arc<Plan>,
+    default: String,
+    dns: Ipv4Addr,
 }
 #[derive(Default)]
-struct State{
- generation:u64,clients:HashMap<(String,Ipv4Addr),Guest>,slots:HashMap<String,u64>,
- handles:HashMap<String,JoinHandle<()>>,db:Option<Connection>,
- hits:HashMap<(String,String),u64>,
- cache:HashMap<(String,String),(std::time::Instant,Vec<u8>)>
+struct State {
+    generation: u64,
+    clients: HashMap<(String, Ipv4Addr), Guest>,
+    slots: HashMap<String, u64>,
+    handles: HashMap<String, JoinHandle<()>>,
+    db: Option<Connection>,
+    hits: HashMap<(String, String), u64>,
+    cache: HashMap<(String, String), (std::time::Instant, Vec<u8>)>,
 }
-static STATE:LazyLock<Mutex<State>>=LazyLock::new(Default::default);
-fn now()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
-fn slot(map:&HashMap<String,u64>,target:&str)->Result<u64>{
- if target=="direct"{return Ok(0)}
- Ok(*map.get(target).context("应用出口不存在")?)
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
-fn verdict(map:&HashMap<String,u64>,target:&str)->Result<String>{
- if target=="block"{return Ok("drop".into())}
- Ok(format!("goto app_{}",slot(map,target)?))
+fn slot(map: &HashMap<String, u64>, target: &str) -> Result<u64> {
+    if target == "direct" {
+        return Ok(0);
+    }
+    Ok(*map.get(target).context("应用出口不存在")?)
 }
-fn check_pool()->Result<()>{
- let raw=run("ip",&["-j","-4","route","show","table","all"],"")?;
- let pool:ipnet::Ipv4Net=POOL.parse()?;
- for r in serde_json::from_str::<Vec<Value>>(&raw)?{
- if let Some(d)=r["dst"].as_str().filter(|s|*s!="default"){
- if let Ok(net)=d.parse::<ipnet::Ipv4Net>().or_else(|_|d.parse::<Ipv4Addr>().map(ipnet::Ipv4Net::from)){
- ensure!(net.prefix_len()==0|| !(pool.contains(&net.network())||net.contains(&pool.network())),"应用虚拟地址池与 {d} 冲突");
- }
- }
- }
- Ok(())
+fn verdict(map: &HashMap<String, u64>, target: &str) -> Result<String> {
+    if target == "block" {
+        return Ok("drop".into());
+    }
+    Ok(format!("goto app_{}", slot(map, target)?))
 }
-pub fn expired()->bool{
- STATE.lock().unwrap().db.as_ref().is_some_and(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE expires < ?)",[now()],|r|r.get::<_,bool>(0)).unwrap_or(false))
+fn check_pool() -> Result<()> {
+    let raw = run("ip", &["-j", "-4", "route", "show", "table", "all"], "")?;
+    let pool: ipnet::Ipv4Net = POOL.parse()?;
+    for r in serde_json::from_str::<Vec<Value>>(&raw)? {
+        if let Some(d) = r["dst"].as_str().filter(|s| *s != "default") {
+            if let Ok(net) = d
+                .parse::<ipnet::Ipv4Net>()
+                .or_else(|_| d.parse::<Ipv4Addr>().map(ipnet::Ipv4Net::from))
+            {
+                ensure!(
+                    net.prefix_len() == 0
+                        || !(pool.contains(&net.network()) || net.contains(&pool.network())),
+                    "应用虚拟地址池与 {d} 冲突"
+                );
+            }
+        }
+    }
+    Ok(())
 }
-pub fn stats()->Value{
- let st=STATE.lock().unwrap();
- json!(st.hits.iter().map(|((id,app),n)|json!({"id":id,"app":app,"queries":n})).collect::<Vec<_>>())
+pub fn expired() -> bool {
+    STATE.lock().unwrap().db.as_ref().is_some_and(|db| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE expires < ?)",
+            [now()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    })
 }
-pub fn apply(c:&Value,mut text:String)->Result<()>{
- let (plans,_)=policy::compile(c)?;
- let mut st=STATE.lock().unwrap();
- if plans.is_empty(){
- run("nft",&["-f","-"],&text)?;
- for (_,h) in st.handles.drain(){h.abort()}
- st.generation+=1;st.cache.clear();st.clients.clear();st.db=None;
- return Ok(())
- }
- check_pool()?;
- let mut clients=HashMap::new();
- let mut bridges=HashMap::new();
- let mut slots=HashMap::new();
- let mut decl=String::from("map app_real { type ipv4_addr : ipv4_addr; }\nchain app_0 { meta mark set 0 accept; }\n");
- let mut classify=String::new();let mut protect=String::new();let mut alias_nat=String::new();let mut dns=String::new();let mut input=String::new();let mut snat=String::new();
- let mut guards=String::new();
- for (name,e) in c["exits"].as_object().unwrap(){
- let n=e["slot"].as_u64().context("出口槽位")?;
- slots.insert(name.clone(),n);
- let m=engine::mark(n);
- decl+=&format!("chain app_{n} {{ meta mark set {m} counter accept; }}\n");
- guards+=&format!("meta mark {m} oifname != \"sle{n}\" counter drop\n");
- if e["kind"]=="wg"{guards+=&format!("meta mark {m} tcp flags & (syn | rst) == syn tcp option maxseg size > 1340 tcp option maxseg size set 1340\n")}
- snat+=&format!("oifname \"sle{n}\" meta mark {m} masquerade\n");
- }
- decl+=&format!("chain app_guard {{\n{guards}return\n}}\n");
- let mut ordered:Vec<_>=plans.into_iter().collect();
- ordered.sort_by(|a,b|a.0.cmp(&b.0));
- for (idx,(id,plan)) in ordered.into_iter().enumerate(){
- let b=&c["bindings"][&id];let bridge=engine::field(b,"bridge")?;let ip:Ipv4Addr=engine::field(b,"ip")?.parse()?;
- let src=format!("iifname \"{bridge}\" ether saddr {}",engine::field(b,"mac")?);
- let base=format!("{src} ip saddr {ip}");
- let default=policy::actual(b).to_owned();
- if !bridges.contains_key(bridge){bridges.insert(bridge.to_owned(),guest::address(bridge)?);}
- decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\n");
- let ask=format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
- classify+=&format!("{ask} return\n{base} ip daddr vmap @apps_{idx}\n{base} ip daddr {POOL} counter drop\n");
- alias_nat+=&format!("{base} ip daddr {POOL} dnat ip to ip daddr map @app_real\n");
- dns+=&format!("{ask} counter redirect to :{PORT}\n");
- input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
- protect+=&format!("{base} meta l4proto {{ tcp, udp }} th dport 53 counter drop\n{base} ct original ip daddr {POOL} goto app_guard\n");
- for (net,target) in &plan.nets{
- let key=format!("{base} ip daddr {net}");
- classify+=&format!("{key} {}\n",verdict(&slots,target)?);
- protect+=&format!("{key} goto app_guard\n");
- }
- clients.insert((bridge.to_owned(),ip),Guest{id,idx,plan:Arc::new(plan),default,dns:b["dns"].as_str().unwrap_or("1.1.1.1").parse()?});
- }
- let db=Connection::open(format!("{DATA}/leases.db"))?;
- db.execute_batch("CREATE TABLE IF NOT EXISTS leases(alias INTEGER PRIMARY KEY, guest TEXT, domain TEXT, real TEXT, expires INTEGER, UNIQUE(guest,domain,real));")?;
- db.execute("DELETE FROM leases WHERE expires<?",[now()])?;
- let mut elements=String::new();
- let by_id:HashMap<_,_>=clients.values().map(|g|(g.id.as_str(),g)).collect();
- {
- let mut q=db.prepare("SELECT alias,guest,domain,real FROM leases")?;
- let mut rows=q.query([])?;
- while let Some(row)=rows.next()?{
- let alias=Ipv4Addr::from(row.get::<_,u32>(0)?);
- let id:String=row.get(1)?;let domain:String=row.get(2)?;let real:Ipv4Addr=row.get::<_,String>(3)?.parse()?;
- if let Some(g)=by_id.get(id.as_str()){
- let action=g.plan.lookup(&domain).map(|v|v.0).unwrap_or("block");
- elements+=&element(g.idx,alias,real,&verdict(&slots,action)?);
- }
- }
- }
- text=text.replace("chain classify {",&format!("{decl}chain classify {{"))
+pub fn stats() -> Value {
+    let st = STATE.lock().unwrap();
+    json!(st
+        .hits
+        .iter()
+        .map(|((id, app), n)| json!({"id":id,"app":app,"queries":n}))
+        .collect::<Vec<_>>())
+}
+pub fn apply(c: &Value, mut text: String) -> Result<()> {
+    let (plans, _) = policy::compile(c)?;
+    let mut st = STATE.lock().unwrap();
+    if plans.is_empty() {
+        run("nft", &["-f", "-"], &text)?;
+        for (_, h) in st.handles.drain() {
+            h.abort()
+        }
+        st.generation += 1;
+        st.cache.clear();
+        st.clients.clear();
+        st.db = None;
+        return Ok(());
+    }
+    check_pool()?;
+    let mut clients = HashMap::new();
+    let mut bridges = HashMap::new();
+    let mut slots = HashMap::new();
+    let mut decl = String::from(
+        "map app_real { type ipv4_addr : ipv4_addr; }\nchain app_0 { meta mark set 0 accept; }\n",
+    );
+    let mut classify = String::new();
+    let mut protect = String::new();
+    let mut alias_nat = String::new();
+    let mut dns = String::new();
+    let mut input = String::new();
+    let mut snat = String::new();
+    let mut guards = String::new();
+    for (name, e) in c["exits"].as_object().unwrap() {
+        let n = e["slot"].as_u64().context("出口槽位")?;
+        slots.insert(name.clone(), n);
+        let m = engine::mark(n);
+        decl += &format!("chain app_{n} {{ meta mark set {m} counter accept; }}\n");
+        guards += &format!("meta mark {m} oifname != \"sle{n}\" counter drop\n");
+        if e["kind"] == "wg" {
+            guards+=&format!("meta mark {m} tcp flags & (syn | rst) == syn tcp option maxseg size > 1340 tcp option maxseg size set 1340\n")
+        }
+        snat += &format!("oifname \"sle{n}\" meta mark {m} masquerade\n");
+    }
+    decl += &format!("chain app_guard {{\n{guards}return\n}}\n");
+    let mut ordered: Vec<_> = plans.into_iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    for (idx, (id, plan)) in ordered.into_iter().enumerate() {
+        let b = &c["bindings"][&id];
+        let bridge = engine::field(b, "bridge")?;
+        let ip: Ipv4Addr = engine::field(b, "ip")?.parse()?;
+        let src = format!(
+            "iifname \"{bridge}\" ether saddr {}",
+            engine::field(b, "mac")?
+        );
+        let base = format!("{src} ip saddr {ip}");
+        let default = policy::actual(b).to_owned();
+        if !bridges.contains_key(bridge) {
+            bridges.insert(bridge.to_owned(), guest::address(bridge)?);
+        }
+        decl += &format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\n");
+        let ask = format!("{base} meta l4proto {{ tcp, udp }} th dport 53");
+        classify += &format!(
+            "{ask} return\n{base} ip daddr vmap @apps_{idx}\n{base} ip daddr {POOL} counter drop\n"
+        );
+        alias_nat += &format!("{base} ip daddr {POOL} dnat ip to ip daddr map @app_real\n");
+        dns += &format!("{ask} counter redirect to :{PORT}\n");
+        input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
+        protect+=&format!("{base} meta l4proto {{ tcp, udp }} th dport 53 counter drop\n{base} ct original ip daddr {POOL} goto app_guard\n");
+        for (net, target) in &plan.nets {
+            let key = format!("{base} ip daddr {net}");
+            classify += &format!("{key} {}\n", verdict(&slots, target)?);
+            protect += &format!("{key} goto app_guard\n");
+        }
+        clients.insert(
+            (bridge.to_owned(), ip),
+            Guest {
+                id,
+                idx,
+                plan: Arc::new(plan),
+                default,
+                dns: b["dns"].as_str().unwrap_or("1.1.1.1").parse()?,
+            },
+        );
+    }
+    let db = Connection::open(format!("{DATA}/leases.db"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS leases(alias INTEGER PRIMARY KEY, guest TEXT, domain TEXT, real TEXT, expires INTEGER, UNIQUE(guest,domain,real));")?;
+    db.execute("DELETE FROM leases WHERE expires<?", [now()])?;
+    let mut elements = String::new();
+    let by_id: HashMap<_, _> = clients.values().map(|g| (g.id.as_str(), g)).collect();
+    {
+        let mut q = db.prepare("SELECT alias,guest,domain,real FROM leases")?;
+        let mut rows = q.query([])?;
+        while let Some(row) = rows.next()? {
+            let alias = Ipv4Addr::from(row.get::<_, u32>(0)?);
+            let id: String = row.get(1)?;
+            let domain: String = row.get(2)?;
+            let real: Ipv4Addr = row.get::<_, String>(3)?.parse()?;
+            if let Some(g) = by_id.get(id.as_str()) {
+                let action = g.plan.lookup(&domain).map(|v| v.0).unwrap_or("block");
+                elements += &element(g.idx, alias, real, &verdict(&slots, action)?);
+            }
+        }
+    }
+    text=text.replace("chain classify {",&format!("{decl}chain classify {{"))
  .replacen("ct direction reply return\n",&format!("ct direction reply return\n{classify}"),1)
  .replace("hook forward priority -140; policy accept;\nct direction reply return\n",&format!("hook forward priority -140; policy accept;\nct direction reply return\n{protect}"))
  .replace("hook prerouting priority -101; policy accept;\nct direction reply return\n",&format!("hook prerouting priority -101; policy accept;\nct direction reply return\n{dns}{alias_nat}"))
  .replace("hook input priority -140; policy accept;\nct direction reply return\n",&format!("hook input priority -140; policy accept;\nct direction reply return\n{input}"))
  .replace("hook postrouting priority 98; policy accept;\n",&format!("hook postrouting priority 98; policy accept;\n{snat}"));
- text+=&elements;
- let mut added=vec![];
- for (br,addr) in &bridges{
- let label=format!("{br}/{addr}");
- if !st.handles.contains_key(&label){
- added.push((label,br.clone(),listen(br,*addr)?));
- }
- }
- run("nft",&["-f","-"],&text)?;
- st.handles.retain(|k,h|{if bridges.iter().any(|(b,a)|format!("{b}/{a}")==*k){true}else{h.abort();false}});
- for (label,br,(tcp,udp)) in added{st.handles.insert(label,tokio::spawn(serve(br,tcp,udp)));}
- st.clients=clients;st.slots=slots;st.db=Some(db);st.cache.clear();st.generation+=1;
- Ok(())
+    text += &elements;
+    let mut added = vec![];
+    for (br, addr) in &bridges {
+        let label = format!("{br}/{addr}");
+        if !st.handles.contains_key(&label) {
+            added.push((label, br.clone(), listen(br, *addr)?));
+        }
+    }
+    run("nft", &["-f", "-"], &text)?;
+    st.handles.retain(|k, h| {
+        if bridges.iter().any(|(b, a)| format!("{b}/{a}") == *k) {
+            true
+        } else {
+            h.abort();
+            false
+        }
+    });
+    for (label, br, (tcp, udp)) in added {
+        st.handles.insert(label, tokio::spawn(serve(br, tcp, udp)));
+    }
+    st.clients = clients;
+    st.slots = slots;
+    st.db = Some(db);
+    st.cache.clear();
+    st.generation += 1;
+    Ok(())
 }
-fn element(idx:usize,a:Ipv4Addr,real:Ipv4Addr,action:&str)->String{
- format!("add element inet shlii_exit apps_{idx} {{ {a} : {action} }}\nadd element inet shlii_exit app_real {{ {a} : {real} }}\n")
+fn element(idx: usize, a: Ipv4Addr, real: Ipv4Addr, action: &str) -> String {
+    format!("add element inet shlii_exit apps_{idx} {{ {a} : {action} }}\nadd element inet shlii_exit app_real {{ {a} : {real} }}\n")
 }
-fn allocate(st:&mut State,g:&Guest,domain:&str,target:&str,ips:&BTreeSet<Ipv4Addr>)->Result<Vec<Ipv4Addr>>{
- let action=verdict(&st.slots,target)?;
- let db=st.db.as_mut().context("DNS disabled")?;
- let tx=db.transaction()?;
- let mut changes=String::new();
- let mut out=Vec::new();
- let until=now()+3720;
- for ip in ips{
- let real=ip.to_string();
- if let Some(a)=tx.query_row("SELECT alias FROM leases WHERE guest=? AND domain=? AND real=?",params![g.id,domain,real],|r|r.get::<_,u32>(0)).optional()?{
- tx.execute("UPDATE leases SET expires=? WHERE alias=?",params![until,a])?;
- out.push(Ipv4Addr::from(a));continue
- }
- let count=tx.query_row("SELECT count(*) FROM leases",[],|r|r.get::<_,usize>(0))?;
- ensure!(count<MAX,"地址池已满");
- let mut a=0;
- for _ in 0..64{
- a=u32::from(Ipv4Addr::new(198,18,0,0))+1+rand::random::<u32>()%65534;
- if tx.execute("INSERT OR IGNORE INTO leases VALUES (?,?,?,?,?)",params![a,g.id,domain,real,until])?==1{break}
- a=0;
- }
- ensure!(a!=0,"地址分配失败");
- let alias=Ipv4Addr::from(a);
- changes+=&element(g.idx,alias,*ip,&action);
- out.push(alias)
- }
- if !changes.is_empty(){run("nft",&["-f","-"],&changes)?;}
- tx.commit()?;
- Ok(out)
+fn allocate(
+    st: &mut State,
+    g: &Guest,
+    domain: &str,
+    target: &str,
+    ips: &BTreeSet<Ipv4Addr>,
+) -> Result<Vec<Ipv4Addr>> {
+    let action = verdict(&st.slots, target)?;
+    let db = st.db.as_mut().context("DNS disabled")?;
+    let tx = db.transaction()?;
+    let mut changes = String::new();
+    let mut out = Vec::new();
+    let until = now() + 3720;
+    for ip in ips {
+        let real = ip.to_string();
+        if let Some(a) = tx
+            .query_row(
+                "SELECT alias FROM leases WHERE guest=? AND domain=? AND real=?",
+                params![g.id, domain, real],
+                |r| r.get::<_, u32>(0),
+            )
+            .optional()?
+        {
+            tx.execute(
+                "UPDATE leases SET expires=? WHERE alias=?",
+                params![until, a],
+            )?;
+            out.push(Ipv4Addr::from(a));
+            continue;
+        }
+        let count = tx.query_row("SELECT count(*) FROM leases", [], |r| r.get::<_, usize>(0))?;
+        ensure!(count < MAX, "地址池已满");
+        let mut a = 0;
+        for _ in 0..64 {
+            a = u32::from(Ipv4Addr::new(198, 18, 0, 0)) + 1 + rand::random::<u32>() % 65534;
+            if tx.execute(
+                "INSERT OR IGNORE INTO leases VALUES (?,?,?,?,?)",
+                params![a, g.id, domain, real, until],
+            )? == 1
+            {
+                break;
+            }
+            a = 0;
+        }
+        ensure!(a != 0, "地址分配失败");
+        let alias = Ipv4Addr::from(a);
+        changes += &element(g.idx, alias, *ip, &action);
+        out.push(alias)
+    }
+    if !changes.is_empty() {
+        run("nft", &["-f", "-"], &changes)?;
+    }
+    tx.commit()?;
+    Ok(out)
 }
 use rusqlite::OptionalExtension;
-fn listen(br:&str,addr:Ipv4Addr)->Result<(TcpListener,Arc<UdpSocket>)>{
- let tcp=std::net::TcpListener::bind((addr,PORT))?;guest::device(&tcp,br)?;tcp.set_nonblocking(true)?;
- let udp=std::net::UdpSocket::bind((addr,PORT))?;guest::device(&udp,br)?;udp.set_nonblocking(true)?;
- Ok((TcpListener::from_std(tcp)?,Arc::new(UdpSocket::from_std(udp)?)))
+fn listen(br: &str, addr: Ipv4Addr) -> Result<(TcpListener, Arc<UdpSocket>)> {
+    let tcp = std::net::TcpListener::bind((addr, PORT))?;
+    guest::device(&tcp, br)?;
+    tcp.set_nonblocking(true)?;
+    let udp = std::net::UdpSocket::bind((addr, PORT))?;
+    guest::device(&udp, br)?;
+    udp.set_nonblocking(true)?;
+    Ok((
+        TcpListener::from_std(tcp)?,
+        Arc::new(UdpSocket::from_std(udp)?),
+    ))
 }
-async fn serve(br:String,tcp:TcpListener,udp:Arc<UdpSocket>){
- let mut buf=[0;4096];
- let cap=Arc::new(tokio::sync::Semaphore::new(96));
- loop{tokio::select!{
- Ok((n,peer))=udp.recv_from(&mut buf)=>{
- let Ok(permit)=cap.clone().try_acquire_owned() else{continue};
- let request=buf[..n].to_vec();let sock=udp.clone();let br=br.clone();
- tokio::spawn(async move{let _p=permit;if let Some(resp)=answer(br,peer,request,false).await{let _=sock.send_to(&resp,peer).await;}});
- }
- Ok((mut s,peer))=tcp.accept()=>{
- let Ok(permit)=cap.clone().try_acquire_owned() else{continue};let br=br.clone();
- tokio::spawn(async move{let _p=permit;let _=tokio::time::timeout(Duration::from_secs(12),async{
- let len=s.read_u16().await? as usize;ensure!(len<=4096,"DNS length");
- let mut request=vec![0;len];s.read_exact(&mut request).await?;
- if let Some(resp)=answer(br,peer,request,true).await{s.write_u16(resp.len() as u16).await?;s.write_all(&resp).await?;}
- Ok::<_,anyhow::Error>(())
- }).await;});
- }
- }}
+async fn serve(br: String, tcp: TcpListener, udp: Arc<UdpSocket>) {
+    let mut buf = [0; 4096];
+    let cap = Arc::new(tokio::sync::Semaphore::new(96));
+    loop {
+        tokio::select! {
+        Ok((n,peer))=udp.recv_from(&mut buf)=>{
+        let Ok(permit)=cap.clone().try_acquire_owned() else{continue};
+        let request=buf[..n].to_vec();let sock=udp.clone();let br=br.clone();
+        tokio::spawn(async move{let _p=permit;if let Some(resp)=answer(br,peer,request,false).await{let _=sock.send_to(&resp,peer).await;}});
+        }
+        Ok((mut s,peer))=tcp.accept()=>{
+        let Ok(permit)=cap.clone().try_acquire_owned() else{continue};let br=br.clone();
+        tokio::spawn(async move{let _p=permit;let _=tokio::time::timeout(Duration::from_secs(12),async{
+        let len=s.read_u16().await? as usize;ensure!(len<=4096,"DNS length");
+        let mut request=vec![0;len];s.read_exact(&mut request).await?;
+        if let Some(resp)=answer(br,peer,request,true).await{s.write_u16(resp.len() as u16).await?;s.write_all(&resp).await?;}
+        Ok::<_,anyhow::Error>(())
+        }).await;});
+        }
+        }
+    }
 }
 
-fn u16at(buf:&[u8],p:usize)->Result<u16>{Ok(u16::from_be_bytes(buf.get(p..p+2).context("short")?.try_into()?))}
-fn question(b:&[u8])->Result<(String,u16,usize)>{
- ensure!(b.len()>=17 && u16at(b,4)?==1,"question");
- let mut p=12;let mut labels=vec![];
- loop{
- let n=*b.get(p).context("label")? as usize;p+=1;
- if n==0{break}
- ensure!(n<=63 && p+n<=b.len() && p+n<=266,"label length");
- let label=std::str::from_utf8(&b[p..p+n])?;
- ensure!(label.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_".contains(&c)),"invalid label");
- labels.push(label.to_ascii_lowercase());p+=n;
- }
- ensure!(b.len()>=p+4,"missing type");
- Ok((labels.join("."),u16at(b,p)?,p+4))
+fn u16at(buf: &[u8], p: usize) -> Result<u16> {
+    Ok(u16::from_be_bytes(
+        buf.get(p..p + 2).context("short")?.try_into()?,
+    ))
 }
-fn response(q:&[u8],end:usize,code:u8,ips:&[Ipv4Addr])->Vec<u8>{
- let mut b=q[..end].to_vec();
- b[2]=0x80|(q[2]&1);b[3]=0x80|code;b[6..12].fill(0);
- b[7]=ips.len() as u8;
- for ip in ips{b.extend_from_slice(&[192,12,0,1,0,1,0,0,0,30,0,4]);b.extend(ip.octets());}
- b
+fn question(b: &[u8]) -> Result<(String, u16, usize)> {
+    ensure!(b.len() >= 17 && u16at(b, 4)? == 1, "question");
+    let mut p = 12;
+    let mut labels = vec![];
+    loop {
+        let n = *b.get(p).context("label")? as usize;
+        p += 1;
+        if n == 0 {
+            break;
+        }
+        ensure!(n <= 63 && p + n <= b.len() && p + n <= 266, "label length");
+        let label = std::str::from_utf8(&b[p..p + n])?;
+        ensure!(
+            label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+            "invalid label"
+        );
+        labels.push(label.to_ascii_lowercase());
+        p += n;
+    }
+    ensure!(b.len() >= p + 4, "missing type");
+    Ok((labels.join("."), u16at(b, p)?, p + 4))
 }
-fn addresses(b:&[u8],mut p:usize)->Result<BTreeSet<Ipv4Addr>>{
- let mut ips=BTreeSet::new();
- for _ in 0..u16at(b,6)?{
- loop{let len=*b.get(p).context("name")?;p+=1;
- if len==0{break}
- if len&0xc0==0xc0{p+=1;break}
- ensure!(len<64,"bad label");p+=len as usize;}
- let t=u16at(b,p)?;let class=u16at(b,p+2)?;let len=u16at(b,p+8)? as usize;p+=10;
- ensure!(p+len<=b.len(),"short RR");
- if t==1 && class==1 && len==4{
- let ip=Ipv4Addr::new(b[p],b[p+1],b[p+2],b[p+3]);
- ensure!(!ip.is_private()&&!ip.is_loopback()&&!ip.is_multicast()&&!ip.is_link_local()&&!ip.is_unspecified()&&!ip.is_broadcast()&&!ip.octets().starts_with(&[198,18])&&!ip.octets().starts_with(&[198,19]),"reserved");
- ips.insert(ip);
- }
- p+=len;
- }
- ensure!(ips.len()<=24,"too many addresses");
- Ok(ips)
+fn response(q: &[u8], end: usize, code: u8, ips: &[Ipv4Addr]) -> Vec<u8> {
+    let mut b = q[..end].to_vec();
+    b[2] = 0x80 | (q[2] & 1);
+    b[3] = 0x80 | code;
+    b[6..12].fill(0);
+    b[7] = ips.len() as u8;
+    for ip in ips {
+        b.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+        b.extend(ip.octets());
+    }
+    b
 }
-fn exchange(req:&[u8],ip:Ipv4Addr,n:u64,tcp:bool)->Result<Vec<u8>>{
- let addr=(ip,53);
- let t=Some(Duration::from_secs(3));
- if !tcp{
- let s=std::net::UdpSocket::bind("0.0.0.0:0")?;
- if n!=0{guest::device(&s,&format!("sle{n}"))?;}
- s.set_read_timeout(t)?;s.connect(addr)?;s.send(req)?;
- let mut resp=vec![0;4096];let len=s.recv(&mut resp)?;
- resp.truncate(len);if len>=12 && resp[2]&2==0{return Ok(resp)}
- }
- let rt=tokio::runtime::Handle::current();
- rt.block_on(async {
- let s=tokio::net::TcpSocket::new_v4()?;
- if n!=0{guest::device(&s,&format!("sle{n}"))?;}
- tokio::time::timeout(Duration::from_secs(4),async{
- let mut s=s.connect(addr.into()).await?;s.write_u16(req.len() as u16).await?;s.write_all(req).await?;
- let mut buf=vec![0;s.read_u16().await? as usize];s.read_exact(&mut buf).await?;Ok::<_,anyhow::Error>(buf)
- }).await?
- })
+fn addresses(b: &[u8], mut p: usize) -> Result<BTreeSet<Ipv4Addr>> {
+    let mut ips = BTreeSet::new();
+    for _ in 0..u16at(b, 6)? {
+        loop {
+            let len = *b.get(p).context("name")?;
+            p += 1;
+            if len == 0 {
+                break;
+            }
+            if len & 0xc0 == 0xc0 {
+                p += 1;
+                break;
+            }
+            ensure!(len < 64, "bad label");
+            p += len as usize;
+        }
+        let t = u16at(b, p)?;
+        let class = u16at(b, p + 2)?;
+        let len = u16at(b, p + 8)? as usize;
+        p += 10;
+        ensure!(p + len <= b.len(), "short RR");
+        if t == 1 && class == 1 && len == 4 {
+            let ip = Ipv4Addr::new(b[p], b[p + 1], b[p + 2], b[p + 3]);
+            ensure!(
+                !ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_broadcast()
+                    && !ip.octets().starts_with(&[198, 18])
+                    && !ip.octets().starts_with(&[198, 19]),
+                "reserved"
+            );
+            ips.insert(ip);
+        }
+        p += len;
+    }
+    ensure!(ips.len() <= 24, "too many addresses");
+    Ok(ips)
 }
-async fn answer(br:String,peer:std::net::SocketAddr,q:Vec<u8>,tcp:bool)->Option<Vec<u8>>{
- let std::net::IpAddr::V4(ip)=peer.ip() else{return None};
- let g={let st=STATE.lock().ok()?;let g=st.clients.get(&(br,ip))?.clone();(g,st.generation)};
- let (_,_,end)=question(&q).ok()?;
- let fail=response(&q,end,2,&[]);
- Some(tokio::task::spawn_blocking(move||process(g.0,g.1,q,tcp)).await.ok().and_then(Result::ok).unwrap_or(fail))
+fn exchange(req: &[u8], ip: Ipv4Addr, n: u64, tcp: bool) -> Result<Vec<u8>> {
+    let addr = (ip, 53);
+    let t = Some(Duration::from_secs(3));
+    if !tcp {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        if n != 0 {
+            guest::device(&s, &format!("sle{n}"))?;
+        }
+        s.set_read_timeout(t)?;
+        s.connect(addr)?;
+        s.send(req)?;
+        let mut resp = vec![0; 4096];
+        let len = s.recv(&mut resp)?;
+        resp.truncate(len);
+        if len >= 12 && resp[2] & 2 == 0 {
+            return Ok(resp);
+        }
+    }
+    let rt = tokio::runtime::Handle::current();
+    rt.block_on(async {
+        let s = tokio::net::TcpSocket::new_v4()?;
+        if n != 0 {
+            guest::device(&s, &format!("sle{n}"))?;
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut s = s.connect(addr.into()).await?;
+            s.write_u16(req.len() as u16).await?;
+            s.write_all(req).await?;
+            let mut buf = vec![0; s.read_u16().await? as usize];
+            s.read_exact(&mut buf).await?;
+            Ok::<_, anyhow::Error>(buf)
+        })
+        .await?
+    })
 }
-fn process(g:Guest,gen:u64,q:Vec<u8>,tcp:bool)->Result<Vec<u8>>{
- let (domain,t,end)=question(&q)?;
- ensure!(q[2]&0xf8==0,"opcode");
- let matched=g.plan.lookup(&domain);
- let target=matched.map_or(g.default.as_str(),|v|v.0);
- let cachekey=(g.id.clone(),domain.clone());
- let n={
- let mut st=STATE.lock().unwrap();
- ensure!(st.generation==gen,"policy changed");
- if let Some((_,app))=matched{
- *st.hits.entry((g.id.clone(),app.into())).or_default()+=1;
- if target=="block"{return Ok(response(&q,end,5,&[]))}
- if matches!(t,28|64|65){return Ok(response(&q,end,0,&[]))}
- if t==1 && u16at(&q,end-2)?==1 {
- if let Some((until,buf))=st.cache.get(&cachekey){
- if *until>std::time::Instant::now(){
- let mut resp=buf.clone();resp[..2].copy_from_slice(&q[..2]);resp[12..end].copy_from_slice(&q[12..end]);return Ok(resp)
- }
- }
- }
- }
- slot(&st.slots,target)?
- };
- let mut req=q.clone();req[..2].copy_from_slice(&rand::random::<[u8;2]>());
- let mut resp=exchange(&req,g.dns,n,tcp)?;
- ensure!(resp.len()>=12 && resp[..2]==req[..2] && resp[2]&128!=0 && question(&resp)?==(domain.clone(),t,end),"bad DNS reply");
- resp[..2].copy_from_slice(&q[..2]);
- let mut st=STATE.lock().unwrap();
- ensure!(st.generation==gen,"policy changed");
- if matched.is_none()||t!=1||u16at(&q,end-2)?!=1{return Ok(resp)}
- if resp[3]&15!=0{return Ok(response(&q,end,resp[3]&15,&[]))}
- let ips=addresses(&resp,end)?;
- if ips.is_empty(){return Ok(response(&q,end,0,&[]))}
- let aliases=allocate(&mut st,&g,&domain,target,&ips)?;
- let result=response(&q,end,0,&aliases);
- if st.cache.len()>=4096{st.cache.retain(|_,(t,_)|*t>std::time::Instant::now());}
- if st.cache.len()<4096 {st.cache.insert(cachekey,(std::time::Instant::now()+Duration::from_secs(25),result.clone()));}
- Ok(result)
+async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -> Option<Vec<u8>> {
+    let std::net::IpAddr::V4(ip) = peer.ip() else {
+        return None;
+    };
+    let g = {
+        let st = STATE.lock().ok()?;
+        let g = st.clients.get(&(br, ip))?.clone();
+        (g, st.generation)
+    };
+    let (_, _, end) = question(&q).ok()?;
+    let fail = response(&q, end, 2, &[]);
+    Some(
+        tokio::task::spawn_blocking(move || process(g.0, g.1, q, tcp))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(fail),
+    )
+}
+fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
+    let (domain, t, end) = question(&q)?;
+    ensure!(q[2] & 0xf8 == 0, "opcode");
+    let matched = g.plan.lookup(&domain);
+    let target = matched.map_or(g.default.as_str(), |v| v.0);
+    let cachekey = (g.id.clone(), domain.clone());
+    let n = {
+        let mut st = STATE.lock().unwrap();
+        ensure!(st.generation == gen, "policy changed");
+        if let Some((_, app)) = matched {
+            *st.hits.entry((g.id.clone(), app.into())).or_default() += 1;
+            if target == "block" {
+                return Ok(response(&q, end, 5, &[]));
+            }
+            if matches!(t, 28 | 64 | 65) {
+                return Ok(response(&q, end, 0, &[]));
+            }
+            if t == 1 && u16at(&q, end - 2)? == 1 {
+                if let Some((until, buf)) = st.cache.get(&cachekey) {
+                    if *until > std::time::Instant::now() {
+                        let mut resp = buf.clone();
+                        resp[..2].copy_from_slice(&q[..2]);
+                        resp[12..end].copy_from_slice(&q[12..end]);
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+        slot(&st.slots, target)?
+    };
+    let mut req = q.clone();
+    req[..2].copy_from_slice(&rand::random::<[u8; 2]>());
+    let mut resp = exchange(&req, g.dns, n, tcp)?;
+    ensure!(
+        resp.len() >= 12
+            && resp[..2] == req[..2]
+            && resp[2] & 128 != 0
+            && question(&resp)? == (domain.clone(), t, end),
+        "bad DNS reply"
+    );
+    resp[..2].copy_from_slice(&q[..2]);
+    let mut st = STATE.lock().unwrap();
+    ensure!(st.generation == gen, "policy changed");
+    if matched.is_none() || t != 1 || u16at(&q, end - 2)? != 1 {
+        return Ok(resp);
+    }
+    if resp[3] & 15 != 0 {
+        return Ok(response(&q, end, resp[3] & 15, &[]));
+    }
+    let ips = addresses(&resp, end)?;
+    if ips.is_empty() {
+        return Ok(response(&q, end, 0, &[]));
+    }
+    let aliases = allocate(&mut st, &g, &domain, target, &ips)?;
+    let result = response(&q, end, 0, &aliases);
+    if st.cache.len() >= 4096 {
+        st.cache.retain(|_, (t, _)| *t > std::time::Instant::now());
+    }
+    if st.cache.len() < 4096 {
+        st.cache.insert(
+            cachekey,
+            (
+                std::time::Instant::now() + Duration::from_secs(25),
+                result.clone(),
+            ),
+        );
+    }
+    Ok(result)
 }
 #[test]
-fn shared_address(){
- let q=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03okx\x03com\x00\x00\x01\x00\x01";
- let (d,_,p)=question(q).unwrap();assert_eq!(d,"www.okx.com");
- let ip=Ipv4Addr::new(192,0,2,8);
- assert!(addresses(&response(q,p,0,&[ip]),p).unwrap().contains(&ip));
- for i in 0..q.len(){assert!(question(&q[..i]).is_err());}
- assert!(addresses(&response(q,p,0,&[Ipv4Addr::LOCALHOST]),p).is_err());
+fn shared_address() {
+    let q=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03okx\x03com\x00\x00\x01\x00\x01";
+    let (d, _, p) = question(q).unwrap();
+    assert_eq!(d, "www.okx.com");
+    let ip = Ipv4Addr::new(192, 0, 2, 8);
+    assert!(addresses(&response(q, p, 0, &[ip]), p)
+        .unwrap()
+        .contains(&ip));
+    for i in 0..q.len() {
+        assert!(question(&q[..i]).is_err());
+    }
+    assert!(addresses(&response(q, p, 0, &[Ipv4Addr::LOCALHOST]), p).is_err());
 }
-

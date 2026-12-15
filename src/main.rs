@@ -13,8 +13,8 @@ mod health;
 mod network;
 mod panel;
 mod policy;
-mod split;
 mod relay;
+mod split;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";
 fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
