@@ -56,6 +56,25 @@ pub fn device(s: &impl AsRawFd, bridge: &str) -> Result<()> {
     }
     Ok(())
 }
+type Request=(Value,std::sync::mpsc::Sender<Value>);
+static REQUESTS:LazyLock<std::sync::mpsc::SyncSender<Request>>=LazyLock::new(||{
+ let (tx,rx)=std::sync::mpsc::sync_channel::<Request>(160);
+ std::thread::spawn(move||while let Ok(first)=rx.recv(){
+ let mut batch=vec![first];
+ std::thread::sleep(Duration::from_millis(120));
+ batch.extend(rx.try_iter().take(159));
+ let requests=batch.iter().map(|r|&r.0).collect::<Vec<_>>();
+ let res=rpc(&json!({"op":"batch","requests":requests})).unwrap_or_default();
+ for (i,(_,reply)) in batch.into_iter().enumerate(){let _=reply.send(res["answers"][i].clone());}
+ });
+ tx
+});
+fn queue(v:Value)->Result<Value>{
+ if v["target"]==""{return rpc(&v)}
+ let (tx,rx)=std::sync::mpsc::channel();
+ REQUESTS.try_send((v,tx)).map_err(|_|anyhow::anyhow!("请求排队已满"))?;
+ Ok(rx.recv_timeout(Duration::from_secs(30))?)
+}
 async fn talk(
     mut stream: tokio::net::TcpStream,
     id: String,
@@ -78,7 +97,7 @@ async fn talk(
     let (who, target): (String, String) = serde_json::from_str(msg)?;
     ensure!(who == id, "身份不符");
     let v = json!({"op":"guest","key":key,"id":id,"ip":ip,"target":target});
-    let mut r = tokio::task::spawn_blocking(move || rpc(&v)).await??;
+    let mut r = tokio::task::spawn_blocking(move || queue(v)).await??;
     if r["ok"] != true {
         r = json!({"ok":false})
     }
@@ -116,7 +135,7 @@ fn serve(bridge: &str, addr: Ipv4Addr) -> Result<JoinHandle<()>> {
             };
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = tokio::time::timeout(Duration::from_secs(12), talk(s, id, key, ip)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(32), talk(s, id, key, ip)).await;
             });
         }
     }))

@@ -7,6 +7,7 @@ pub struct Manager {
     reports: std::collections::BTreeMap<String, Value>,
     retries: std::collections::BTreeMap<String, Retry>,
     cursor: usize,
+ probes:std::collections::BTreeMap<String,(Value,std::thread::JoinHandle<Value>)>,
 }
 struct Retry {
     address: String,
@@ -200,7 +201,7 @@ impl Manager {
             db,
             reports: Default::default(),
             retries: Default::default(),
-            cursor: 0,
+            cursor: 0,probes:Default::default(),
         };
         let c = m.read()?;
         if c["bindings"]
@@ -395,7 +396,15 @@ impl Manager {
         Ok(())
     }
     pub fn next_check(&mut self) -> Result<Duration> {
-        let state = self.read()?;
+        let ready=self.probes.iter().filter(|(_,(_,h))|h.is_finished()).map(|(n,_)|n.clone()).collect::<Vec<_>>();
+ for name in ready{
+ if let Some((e,h))=self.probes.remove(&name){
+ if self.read()?["exits"][&name]==e{
+ if let Ok(checks)=h.join(){self.finish_check(&name,json!({"checked":health::stamp()}),checks)?;}
+ }
+ }
+ }
+ let state = self.read()?;
         let monitored: Vec<_> = state["exits"]
             .as_object()
             .unwrap()
@@ -412,7 +421,11 @@ impl Manager {
         if !monitored.is_empty() {
             let (name, e) = monitored[self.cursor % monitored.len()];
             self.cursor = self.cursor.wrapping_add(1);
-            self.test_exit(name, e, false)?;
+            if e["ddns"]==true{self.test_exit(name,e,false)?;}
+ else if self.probes.len()<8&&!self.probes.contains_key(name){
+ let node=e.clone();
+ self.probes.insert(name.clone(),(e.clone(),std::thread::spawn(move||health::suite(slot(&node),&node,false))));
+ }
         }
         Ok(check_interval(monitored.len()))
     }
@@ -505,7 +518,26 @@ impl Manager {
         }
         let n = slot(&self.read()?["exits"][name]);
         let checks = health::suite(n, e, manual);
-        let ok = health::passes(e, &checks);
+        if manual{self.probes.remove(name);}
+ self.finish_check(name,report,checks)
+ }
+ fn finish_check(&mut self,name:&str,mut report:Value,checks:Value)->Result<()>{
+ let state=self.read()?;
+ let e=&state["exits"][name];
+ if e["kind"]=="wg"{
+ let dev=format!("sle{}",slot(e));
+ for (key,arg) in [("handshake","latest-handshakes"),("transfer","transfer")]{
+ if let Ok(out)=run("wg",&["show",&dev,arg],""){
+ report[key]=json!(out.split_whitespace().skip(1).filter_map(|v|v.parse::<u64>().ok()).collect::<Vec<_>>());
+ }
+ }
+ }
+ for family in ["tcp4","tcp6"]{
+ if let (Some(previous),Some(current))=(self.reports.get(name).and_then(|r|r["checks"][family]["ip"].as_str()),checks[family]["ip"].as_str()){
+ if previous!=current{metrics::record("地址变化",name,&json!({"before":previous,"after":current}));}
+ }
+ }
+ let ok = health::passes(e, &checks);
         if checks["tcp4"].is_object() {
             report["result"] = checks["tcp4"].clone();
         }
@@ -626,6 +658,68 @@ impl Manager {
         }
         result
     }
+    fn switch_one(&self,old:&Value,c:&mut Value,v:&Value,inventory:&[Value],tested:&mut std::collections::BTreeMap<String,bool>)->Result<Value>{
+ let id = field(&v, "id")?;
+                let exits=old["exits"].as_object().unwrap();let auth = &old["clients"][id];
+                let b=&c["bindings"][id];
+                ensure!(
+                    auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
+                    "无权操作"
+                );
+                if v["target"] == "" {
+                    return Ok(guest::reply(&old, id, &self.reports));
+                }
+                let t = field(&v, "target")?;
+                if b["target"]!=t{ops::admit(c,t)?;ensure!(old["limits"][t]["manual"]!=false,"禁止自选");}
+                ensure!(
+                    auth["allowed"]
+                        .as_array()
+                        .context("未授权")?
+                        .contains(&v["target"])
+                        && b["target"] != "block",
+                    "未授权"
+                );
+                ensure!(
+                    inventory.iter().any(|i| i["id"] == id
+                        && guard::ready(i)
+                        && guard::risk(i, b).is_none()
+                        && i["ip"] == b["ip"]
+                        && i["mac"] == b["mac"]
+                        && i["bridge"] == b["bridge"]
+                        && i["status"] == "Running"),
+                    "实例已变化"
+                );
+                if t != "direct" {
+                    ensure!(
+                        exits.get(t).is_some_and(|e| e["dedicated"] != true
+                            && health::state(e, self.reports.get(t)) != "故障"
+                            && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
+                                .exists()),
+                        "出口不可用"
+                    );
+                }
+                if b["target"] == t {
+                    return Ok(guest::reply(&old, id, &self.reports));
+                }
+                if t != "direct" {
+                    let e = &old["exits"][t];
+                    ensure!(*tested.entry(t.to_string()).or_insert_with(||health::verify(slot(e),e).is_ok()),"出口实际检测未通过");
+                }
+                ops::throttle(c,id)?;
+ let b=&mut c["bindings"][id];b.as_object_mut().unwrap().remove("redirect");
+ if b["backup"].is_string() {
+                    b["home"] = b["target"].clone();
+                    b["standby"] = b["backup"].clone();
+                }
+                b.as_object_mut().unwrap().remove("failed_over");
+                b.as_object_mut().unwrap().remove("backup");
+                if b["home"] == t {
+                    b["backup"] = b["standby"].clone();
+                }
+                b["target"] = json!(t);
+                Ok(json!({"ok":true}))
+
+ }
     fn execute(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
@@ -762,68 +856,33 @@ impl Manager {
                 }
                 rules(&c)?;
             }
-            "guest" => {
-                let id = field(&v, "id")?;
-                let auth = &old["clients"][id];
-                let b = &mut c["bindings"][id];
-                ensure!(
-                    auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
-                    "无权操作"
-                );
-                if v["target"] == "" {
-                    return Ok(guest::reply(&old, id, &self.reports));
-                }
-                let t = field(&v, "target")?;
-                if b["target"]!=t{ops::admit(&old,t)?;ensure!(old["limits"][t]["manual"]!=false,"禁止自选");}
-                ensure!(
-                    auth["allowed"]
-                        .as_array()
-                        .context("未授权")?
-                        .contains(&v["target"])
-                        && b["target"] != "block",
-                    "未授权"
-                );
-                ensure!(
-                    list()?.as_array().unwrap().iter().any(|i| i["id"] == id
-                        && guard::ready(i)
-                        && guard::risk(i, b).is_none()
-                        && i["ip"] == b["ip"]
-                        && i["mac"] == b["mac"]
-                        && i["bridge"] == b["bridge"]
-                        && i["status"] == "Running"),
-                    "实例已变化"
-                );
-                if t != "direct" {
-                    ensure!(
-                        exits.get(t).is_some_and(|e| e["dedicated"] != true
-                            && health::state(e, self.reports.get(t)) != "故障"
-                            && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
-                                .exists()),
-                        "出口不可用"
-                    );
-                }
-                if b["target"] == t {
-                    return Ok(guest::reply(&old, id, &self.reports));
-                }
-                if t != "direct" {
-                    let e = &old["exits"][t];
-                    health::verify(slot(e), e).context("出口实际检测未通过，原选择未改变")?;
-                }
-                if b["backup"].is_string() {
-                    b["home"] = b["target"].clone();
-                    b["standby"] = b["backup"].clone();
-                }
-                b.as_object_mut().unwrap().remove("failed_over");
-                b.as_object_mut().unwrap().remove("backup");
-                if b["home"] == t {
-                    b["backup"] = b["standby"].clone();
-                }
-                b["target"] = json!(t);
-                ops::throttle(&mut c,id)?;
-                ops::refresh(&mut c);
-                ops::validate(&old,&c)?;
-                apply(&c)?;
-            }
+            "guest" | "batch" => {
+ let single=[v.clone()];
+ let requests=if op=="batch"{v["requests"].as_array().context("缺少请求")?.as_slice()}else{&single};
+ ensure!(requests.len()<=160,"请求过多");
+ let inv=if requests.iter().all(|r|r["target"]==""){json!([])}else{list()?};
+ let mut tested=std::collections::BTreeMap::new();
+ let mut answers=Vec::new();
+ for req in requests{
+ let result=self.switch_one(&old,&mut c,req,inv.as_array().unwrap(),&mut tested);
+ if op=="guest"&&result.is_err(){return result}
+ answers.push(result.unwrap_or(json!({"ok":false})));
+ }
+ if c!=old{
+ ops::refresh(&mut c);ops::validate(&old,&c)?;
+ apply(&c)?;
+ if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){apply(&old)?;return Err(err.into());}
+ guest::refresh_resolvers(&old,&c);guest::sync(&c,false);
+ }
+ for (req,ans) in requests.iter().zip(answers.iter_mut()){
+ if req["target"]!=""{
+ let id=req["id"].as_str().unwrap_or("");
+ if op=="batch"{let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'guest',?,?)",rusqlite::params![id,ans["ok"]==true]);metrics::record("guest",id,&json!({"ok":ans["ok"],"target":if ans["ok"]==true{req["target"].clone()}else{Value::Null}}));}
+ if ans["ok"]==true{*ans=guest::reply(&c,id,&self.reports);}
+ }
+ }
+ return Ok(if op=="batch"{json!({"answers":answers})}else{answers.remove(0)})
+ }
             "dns" | "default" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
                 ensure!(!ids.is_empty(), "请选择已接管实例");
@@ -1026,7 +1085,7 @@ impl Manager {
         }
         if matches!(op, "delete" | "replace") {
             self.retries.remove(name);
-            self.reports.remove(name);
+            self.probes.remove(name);self.reports.remove(name);
         }
         if let Some((n, k)) = remove {
             engine::stop(n, k)

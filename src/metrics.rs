@@ -13,6 +13,7 @@ pub fn start(){
  std::thread::spawn(move||{
  let mut prev=std::collections::HashMap::new();
  let mut last=0;
+ let mut tick=0u64;
  for (kind,id,v) in rx{
  let res=(||->Result<()>{
  let mut d=db()?;
@@ -20,6 +21,8 @@ pub fn start(){
  let now=health::stamp();
  let t=d.transaction()?;
  if kind=="sample"{
+ t.execute_batch("CREATE TABLE IF NOT EXISTS live(kind TEXT,subject TEXT,up REAL,down REAL,at INTEGER,PRIMARY KEY(kind,subject));DELETE FROM live;")?;
+ let elapsed=now.saturating_sub(tick).max(1) as f64;tick=now;
  let dev=fs::read_to_string("/proc/net/dev")?;
  let mut seen=std::collections::HashSet::new();
  for line in dev.lines().skip(2){
@@ -34,6 +37,7 @@ pub fn start(){
  seen.insert(key.clone());
  if let Some((x,y))=prev.insert(key,(up,down)){
  if up<x||down<y{continue}
+ t.execute("INSERT OR REPLACE INTO live VALUES(?,?,?,?,?)",params![row[0].as_str(),row[1].as_str(),(up-x) as f64*8./elapsed/1e6,(down-y) as f64*8./elapsed/1e6,now])?;
  t.execute("INSERT INTO bytes VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET up=up+excluded.up,down=down+excluded.down",params![now/300*300,row[0].as_str(),row[1].as_str(),row[2].as_str().unwrap_or(""),up-x,down-y])?;
  }
  }
@@ -69,5 +73,11 @@ pub fn query(v:&Value)->Result<Value>{
  let events=q.query_map(params![since,name,name,kind,kind],|r|Ok(json!({"at":r.get::<_,u64>(0)?,"kind":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
  let mut q=d.prepare("SELECT kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at>=? GROUP BY kind,subject,pool ORDER BY sum(up+down) DESC LIMIT 2000")?;
  let bytes=q.query_map([since],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?,"pool":r.get::<_,String>(2)?,"up":r.get::<_,u64>(3)?,"down":r.get::<_,u64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
- Ok(json!({"events":events,"bytes":bytes,"hits":split::stats()}))
+ let live=if let Ok(mut q)=d.prepare("SELECT subject,up,down FROM live WHERE at>unixepoch()-60"){
+ q.query_map([],|r|Ok((r.get::<_,String>(0)?,json!([r.get::<_,f64>(1)?,r.get::<_,f64>(2)?]))))?.collect::<rusqlite::Result<serde_json::Map<String,Value>>>()?
+ }else{Default::default()};
+ let step=300.max((health::stamp().saturating_sub(since)/120).div_ceil(300)*300);
+ let mut q=d.prepare("SELECT (at/?1)*?1,sum(up),sum(down) FROM bytes WHERE at>=?2 AND ((?3='' AND kind='出口') OR subject=?3) GROUP BY 1 ORDER BY 1")?;
+ let trend=q.query_map(params![step,since,name],|r|Ok(json!([r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?])))?.collect::<rusqlite::Result<Vec<_>>>()?;
+ Ok(json!({"events":events,"bytes":bytes,"hits":split::stats(),"live":live,"trend":trend}))
 }

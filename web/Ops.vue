@@ -47,7 +47,8 @@ function exportLog(){
 </template>
 <template v-else-if="tab==='流量统计'">
 <p>接口增量按 5 分钟汇总，保留 30 天。实例含直连及内网，出口含探测流量。各维度请勿相加。</p>
-<article><table><thead><tr><th>维度</th><th>对象</th><th>上传</th><th>下载</th><th>总量</th></tr></thead><tbody><tr v-for="r in totals"><td>{{r.kind}}</td><td>{{guest(r.id)}}</td><td>{{fmt(r.up)}}</td><td>{{fmt(r.down)}}</td><td><meter :value="r.up+r.down" :max="Math.max(1,...totals.map(x=>x.up+x.down))"/> {{fmt(r.up+r.down)}}</td></tr></tbody></table></article>
+<article><select v-model="name"><option value="">全部出口趋势</option><option v-for="r in history.bytes" :value="r.id">{{guest(r.id)}}</option></select><div class="trend"><span v-for="t in history.trend" :style="{background:'#138a78',height:(2+88*(t[1]+t[2])/Math.max(1,...history.trend.map(x=>x[1]+x[2])))+'px'}" :title="when(t[0])+' '+fmt(t[1]+t[2])"></span></div></article>
+<article><table><thead><tr><th>维度</th><th>对象</th><th>实时 ↑ / ↓ Mbps</th><th>上传</th><th>下载</th><th>总量</th></tr></thead><tbody><tr v-for="r in totals"><td>{{r.kind}}</td><td>{{guest(r.id)}}</td><td>{{history.live?.[r.id]?.map(x=>x.toFixed(3)).join(" / ")||"—"}}</td><td>{{fmt(r.up)}}</td><td>{{fmt(r.down)}}</td><td><meter :value="r.up+r.down" :max="Math.max(1,...totals.map(x=>x.up+x.down))"/> {{fmt(r.up+r.down)}}</td></tr></tbody></table></article>
 <details><summary>应用 DNS 命中 · 本次启动以来</summary><p v-for="r in history.hits">{{guest(r.id)}} · {{r.app}} · {{r.queries}} 次</p></details>
 </template>
 <template v-else>
@@ -62,7 +63,7 @@ function exportLog(){
 <label v-if="edit.mode==='maintenance'">维护期间<select v-model="edit.to"><option value="block">阻断此出口</option><option v-for="e in status.exits.filter(x=>x.name!==edit.name)" :value="e.name">{{e.name}}</option></select></label>
 <button :disabled="working">预览并保存</button><button type="button" class="soft" @click="edit=null">取消</button></form>
 <article><table><thead><tr><th>出口 / 资源池</th><th>健康</th><th>维护</th><th>占用 / 名额</th><th>实际地址</th><th>能力</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small></td><td>{{e.state}}</td><td>{{tags[status.limits?.[e.name]?.mode||'normal']}}</td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}</td><td><small v-for="(x,k) in e.health?.checks">{{k}} · {{x?x.ms+' ms':'失败'}}</small></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
+<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small></td><td>{{e.state}}</td><td>{{tags[status.limits?.[e.name]?.mode||'normal']}}</td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><small v-for="(x,k) in e.health?.checks">{{k}} · {{x?x.ms+' ms':'失败'}}</small></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
 </template>
 <article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
 <div v-if="tab==='健康中心'" class="trend"><span v-for="r in history.events.slice(0,100).reverse()" :style="{background:r.data.error?'#c65338':'#138a78',height:Math.min(90,8+(r.data.result?.ms||0)/5)+'px'}" :title="when(r.at)+' '+r.id+' '+(r.data.result?.ms??'失败')"></span></div>
