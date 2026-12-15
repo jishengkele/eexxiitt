@@ -108,6 +108,7 @@ pub fn stats() -> Value {
 pub fn apply(c: &Value, mut text: String) -> Result<()> {
     let (plans, _) = policy::compile(c)?;
     let mut layer2 = String::new();
+    let mut peers=String::new();
     text = format!("add table bridge shlii_source\ndelete table bridge shlii_source\n{text}");
     let mut st = STATE.lock().unwrap();
     if plans.is_empty() {
@@ -167,6 +168,8 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             ensure!(port.len()<=15 && port.bytes().all(|x| x.is_ascii_alphanumeric()||b"_.-".contains(&x)),"网卡端口无效");
             layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\n");
             if strict{
+                peers+=&format!("iifname \"{port}\" ether type {{ ip, ip6 }} counter drop\n");
+                input+=&format!("{src} meta l4proto {{ tcp, udp }} th dport {PORT} ct status dnat return\n{src} ip saddr {ip} tcp dport 18989 return\n{src} udp sport 68 udp dport 67 return\n{src} udp sport 546 udp dport 547 return\n{src} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{src} counter drop\n");
                 layer2+=&format!("iifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
             }
         }
@@ -210,6 +213,8 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
                 protect+=&format!("{rule} goto app_guard\n");
             }
             if strict {
+                if v6 {classify+=&format!("{key} udp sport 546 udp dport 547 return\n");}
+                else {classify+=&format!("{key} udp sport 68 udp dport 67 return\n");}
                 if v6 {classify+=&format!("{key} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n");}
                 classify+=&format!("{key} counter drop\n");
                 protect+=&format!("{key} counter drop\n");
@@ -220,7 +225,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         }
     }
     if !layer2.is_empty(){
-        text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }} }}\n");
+        text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\nchain peers {{ type filter hook forward priority -301; policy accept;\n{peers} }}\n}}\n");
     }
 
     let db = Connection::open(format!("{DATA}/leases.db"))?;
@@ -590,6 +595,11 @@ fn shared_address() {
     let q=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03okx\x03com\x00\x00\x01\x00\x01";
     let (d, _, p) = question(q).unwrap();
     assert_eq!(d, "www.okx.com");
+    let ip6: IpAddr="2606:4700:4700::1111".parse().unwrap();
+    let mut query=q.to_vec();
+    query[p-3]=28;
+    assert!(addresses(&response(&query,p,0,&[ip6]),p).unwrap().contains(&ip6));
+    assert!(alias_ip(Ipv4Addr::new(198,18,1,2),ip6).is_ipv6());
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8));
     assert!(addresses(&response(q, p, 0, &[ip]), p)
         .unwrap()

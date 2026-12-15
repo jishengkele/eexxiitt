@@ -293,10 +293,11 @@ impl Manager {
             return Ok(());
         }
         let routes = run("ip", &["-4", "route", "show", "table", "all"], "")?;
+        let routes6=run("ip",&["-6","route","show","table","all"],"")?;
         for e in exits.values() {
             let n = slot(e);
             relay::restore(n, e);
-            if !routes
+            if (engine::supports6(e) && !routes6.lines().any(|l|l.contains(&format!("default dev sle{n} table {} ",engine::mark(n))))) || !routes
                 .lines()
                 .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
             {

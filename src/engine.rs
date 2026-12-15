@@ -226,12 +226,15 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
             fs::write(&file, cfg.to_string())?;
             run(SB, &["check", "-c", &file], "")?;
             run("systemctl", &["start", &format!("shlii-proxy@{n}")], "")?;
-            for _ in 0..50 {
-                if ip(&["link", "show", &dev]).is_ok() {
-                    break;
+            let mut ready=false;
+            for _ in 0..100 {
+                if ip(&["-o","link","show","dev",&dev,"up"]).is_ok_and(|r|!r.is_empty())
+                    && ip(&["-6","addr","show","dev",&dev]).is_ok_and(|r|r.contains("fd72:736c:6500:")) {
+                    ready=true;break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            ensure!(ready,"双栈隧道未就绪");
         }
         fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), "2")?;
         ip(&[
