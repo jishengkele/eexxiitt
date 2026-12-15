@@ -16,7 +16,15 @@ fi
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '版本应为 vX.Y.Z'; exit 1; }
 echo "拉取 Shlii Exit $tag"
 get "download/$tag/SHA256SUMS" SHA256SUMS
-for name in VERSION deploy.sh install.sh shliiexit shlii-exit-linux-amd64; do
+files=(VERSION deploy.sh install.sh shliiexit shlii-exit-linux-amd64)
+if grep -q '  out-linux-amd64 deploy.sh install.sh shliiexit shlii-exit-linux-amd64; do
+ get "download/$tag/$name" "$name"
+done
+[[ $(cat VERSION) == "$tag" ]]
+sha256sum -c --strict SHA256SUMS
+bash deploy.sh
+ SHA256SUMS; then files+=(out-linux-amd64); fi
+for name in "${files[@]}"; do
  get "download/$tag/$name" "$name"
 done
 [[ $(cat VERSION) == "$tag" ]]

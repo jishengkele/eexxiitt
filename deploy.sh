@@ -11,7 +11,7 @@ tag=$(cat VERSION)
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 if [[ -f /usr/local/lib/shlii-exit/SHA256SUMS ]] && cmp -s SHA256SUMS /usr/local/lib/shlii-exit/SHA256SUMS &&
    cmp -s shliiexit /usr/local/bin/shliiexit && cmp -s shlii-exit-linux-amd64 /usr/local/bin/shlii-exit &&
-   cmp -s install.sh /usr/local/lib/shlii-exit/install.sh && systemctl is-active --quiet shlii-exit; then
+   cmp -s out-linux-amd64 "/usr/local/lib/shlii-exit/out" && cmp -s install.sh /usr/local/lib/shlii-exit/install.sh && systemctl is-active --quiet shlii-exit; then
  echo "已安装 $tag，执行 shliiexit 进入管理菜单"
  exit 0
 fi
@@ -35,7 +35,7 @@ if [[ ! -x $dir/sing-box ]] || ! "$dir/sing-box" version | grep '^sing-box versi
 fi
 id shlii-panel &>/dev/null || useradd -r -U -M -s /usr/sbin/nologin shlii-panel
 install -d -m700 /var/lib/shlii-exit
-files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@}.service)
+files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@}.service)
 for path in "${files[@]}"; do
  if [[ -e $path || -L $path ]]; then cp -a --parents "$path" "$tmp"; fi
 done
@@ -51,6 +51,7 @@ rollback() {
  exit 1
 }
 trap rollback ERR
+install -m755 out-linux-amd64 "$dir/out"
 for file in shliiexit shlii-exit; do
  source=$file
  if [[ $file == shlii-exit ]];then source=shlii-exit-linux-amd64;fi
