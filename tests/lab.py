@@ -188,16 +188,25 @@ print(s.recv(64).decode())""")
             bind('other',[ids[3]])
             if os.getenv('LAB_HEALTH'):
                 rpc('bind',ids=[ids[0]],target='lab',backup='other')
+                def expect_failover(active):
+                    start=time.monotonic()
+                    if os.getenv('LAB_PERIODIC'):
+                        while time.monotonic()-start<70:
+                            if bool(rpc('status')['bindings'][ids[0]].get('failed_over'))==active:
+                                print('Periodic failover',active,'after',round(time.monotonic()-start,1),'s')
+                                return
+                            time.sleep(2)
+                        raise AssertionError('periodic failover timeout')
+                    for _ in range(2):
+                        assert rpc('probe',name='lab')['error' if active else 'result']
+                    assert rpc('status')['bindings'][ids[0]]['failed_over']==active
                 run('systemctl','stop','shlii-proxy@1')
-                for _ in range(2):
-                    assert rpc('probe',name='lab')['error']
-                assert rpc('status')['bindings'][ids[0]]['failed_over']
+                expect_failover(True)
                 assert probe(guests[0])=='192.0.2.2' and not probe(guests[1])
                 run('systemctl','start','shlii-proxy@1')
                 time.sleep(.5)
                 rpc('sync')
-                for _ in range(2): assert rpc('probe',name='lab')['result']
-                assert not rpc('status')['bindings'][ids[0]]['failed_over']
+                expect_failover(False)
                 print('PASS verified standby and automatic return')
             try:rpc('replace',name='lab',exit={'kind':'ss','port':0,'server':'invalid'})
             except RuntimeError:pass
