@@ -504,7 +504,7 @@ impl Manager {
                 let inventory=list()?;
                 for id in ids{
                     let id=id.as_str().context("身份错误")?;
-                    let b=&c["bindings"][id];
+                    let b=&old["bindings"][id];
                     c["excluded"][id]=json!(allowed.is_empty());
                     if allowed.is_empty(){
                         if let Some(clients)=c["clients"].as_object_mut(){clients.remove(id);}
