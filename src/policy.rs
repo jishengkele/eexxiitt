@@ -106,7 +106,9 @@ pub fn uses(c: &Value, name: &str) -> bool {
         })
 }
 pub fn actual<'a>(b: &'a Value) -> &'a str {
-    if let Some(dst)=b["redirect"].as_str(){return dst;}
+    if let Some(dst) = b["redirect"].as_str() {
+        return dst;
+    }
     if b["failed_over"] == true {
         b["backup"].as_str().unwrap_or("block")
     } else {
@@ -299,7 +301,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
         } else {
             target
         };
-        let dest=ops::route(c,dest);
+        let dest = ops::route(c, dest);
         let mut affected = 0;
         for (id, b) in c["bindings"]
             .as_object()

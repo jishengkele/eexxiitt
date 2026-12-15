@@ -7,13 +7,13 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-mod ops;
-mod metrics;
 mod engine;
 mod guard;
 mod guest;
 mod health;
+mod metrics;
 mod network;
+mod ops;
 mod panel;
 mod policy;
 mod relay;

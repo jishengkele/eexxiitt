@@ -7,7 +7,7 @@ pub struct Manager {
     reports: std::collections::BTreeMap<String, Value>,
     retries: std::collections::BTreeMap<String, Retry>,
     cursor: usize,
- probes:std::collections::BTreeMap<String,(Value,std::thread::JoinHandle<Value>)>,
+    probes: std::collections::BTreeMap<String, (Value, std::thread::JoinHandle<Value>)>,
 }
 struct Retry {
     address: String,
@@ -110,7 +110,10 @@ fn rules(cfg: &Value) -> Result<String> {
             ensure!(a.len() <= 128, "分流规则过多");
             for r in a {
                 let cidr: ipnet::Ipv4Net = field(r, "cidr")?.parse()?;
-                paths.push((format!(" ip daddr {cidr}"), ops::route(cfg,field(r, "target")?)));
+                paths.push((
+                    format!(" ip daddr {cidr}"),
+                    ops::route(cfg, field(r, "target")?),
+                ));
             }
         }
         let primary = field(b, "target")?;
@@ -129,8 +132,8 @@ fn rules(cfg: &Value) -> Result<String> {
         } else {
             primary
         };
-        let actual=b["redirect"].as_str().unwrap_or(actual);
-        if let Some(dns) = b["dns"].as_str().filter(|_|actual!="block") {
+        let actual = b["redirect"].as_str().unwrap_or(actual);
+        if let Some(dns) = b["dns"].as_str().filter(|_| actual != "block") {
             let resolver: Ipv4Addr = dns.parse().context("DNS 需要 IPv4 地址")?;
             ensure!(
                 !resolver.is_unspecified()
@@ -201,7 +204,8 @@ impl Manager {
             db,
             reports: Default::default(),
             retries: Default::default(),
-            cursor: 0,probes:Default::default(),
+            cursor: 0,
+            probes: Default::default(),
         };
         let c = m.read()?;
         if c["bindings"]
@@ -243,8 +247,12 @@ impl Manager {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
             guard::scan(&mut c, rows);
-            metrics::sample(&c,rows);
-            for (id,h) in c["holds"].as_object().into_iter().flatten(){if !old["holds"][id].is_object(){metrics::record("隔离",id,h);}}
+            metrics::sample(&c, rows);
+            for (id, h) in c["holds"].as_object().into_iter().flatten() {
+                if !old["holds"][id].is_object() {
+                    metrics::record("隔离", id, h);
+                }
+            }
             if old["holds"] != c["holds"]
                 || (old["roster"] != c["roster"]
                     && c["bindings"]
@@ -284,7 +292,7 @@ impl Manager {
                     if !c["bindings"][id].is_object()
                         && guard::ready(row)
                         && !c["holds"][id].is_object()
-                        && ops::admit(&c,old["enroll"]["target"].as_str().unwrap_or("")).is_ok()
+                        && ops::admit(&c, old["enroll"]["target"].as_str().unwrap_or("")).is_ok()
                         && c["excluded"][id] != true
                         && row["ip"]
                             .as_str()
@@ -302,7 +310,7 @@ impl Manager {
                     r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
                 })
             {
-                for k in ["holds", "misses", "excluded","switches"] {
+                for k in ["holds", "misses", "excluded", "switches"] {
                     if let Some(map) = c[k].as_object_mut() {
                         map.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
                     }
@@ -396,15 +404,22 @@ impl Manager {
         Ok(())
     }
     pub fn next_check(&mut self) -> Result<Duration> {
-        let ready=self.probes.iter().filter(|(_,(_,h))|h.is_finished()).map(|(n,_)|n.clone()).collect::<Vec<_>>();
- for name in ready{
- if let Some((e,h))=self.probes.remove(&name){
- if self.read()?["exits"][&name]==e{
- if let Ok(checks)=h.join(){self.finish_check(&name,json!({"checked":health::stamp()}),checks)?;}
- }
- }
- }
- let state = self.read()?;
+        let ready = self
+            .probes
+            .iter()
+            .filter(|(_, (_, h))| h.is_finished())
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>();
+        for name in ready {
+            if let Some((e, h)) = self.probes.remove(&name) {
+                if self.read()?["exits"][&name] == e {
+                    if let Ok(checks) = h.join() {
+                        self.finish_check(&name, json!({"checked":health::stamp()}), checks)?;
+                    }
+                }
+            }
+        }
+        let state = self.read()?;
         let monitored: Vec<_> = state["exits"]
             .as_object()
             .unwrap()
@@ -421,11 +436,18 @@ impl Manager {
         if !monitored.is_empty() {
             let (name, e) = monitored[self.cursor % monitored.len()];
             self.cursor = self.cursor.wrapping_add(1);
-            if e["ddns"]==true{self.test_exit(name,e,false)?;}
- else if self.probes.len()<8&&!self.probes.contains_key(name){
- let node=e.clone();
- self.probes.insert(name.clone(),(e.clone(),std::thread::spawn(move||health::suite(slot(&node),&node,false))));
- }
+            if e["ddns"] == true {
+                self.test_exit(name, e, false)?;
+            } else if self.probes.len() < 8 && !self.probes.contains_key(name) {
+                let node = e.clone();
+                self.probes.insert(
+                    name.clone(),
+                    (
+                        e.clone(),
+                        std::thread::spawn(move || health::suite(slot(&node), &node, false)),
+                    ),
+                );
+            }
         }
         Ok(check_interval(monitored.len()))
     }
@@ -518,26 +540,43 @@ impl Manager {
         }
         let n = slot(&self.read()?["exits"][name]);
         let checks = health::suite(n, e, manual);
-        if manual{self.probes.remove(name);}
- self.finish_check(name,report,checks)
- }
- fn finish_check(&mut self,name:&str,mut report:Value,checks:Value)->Result<()>{
- let state=self.read()?;
- let e=&state["exits"][name];
- if e["kind"]=="wg"{
- let dev=format!("sle{}",slot(e));
- for (key,arg) in [("handshake","latest-handshakes"),("transfer","transfer")]{
- if let Ok(out)=run("wg",&["show",&dev,arg],""){
- report[key]=json!(out.split_whitespace().skip(1).filter_map(|v|v.parse::<u64>().ok()).collect::<Vec<_>>());
- }
- }
- }
- for family in ["tcp4","tcp6"]{
- if let (Some(previous),Some(current))=(self.reports.get(name).and_then(|r|r["checks"][family]["ip"].as_str()),checks[family]["ip"].as_str()){
- if previous!=current{metrics::record("地址变化",name,&json!({"before":previous,"after":current}));}
- }
- }
- let ok = health::passes(e, &checks);
+        if manual {
+            self.probes.remove(name);
+        }
+        self.finish_check(name, report, checks)
+    }
+    fn finish_check(&mut self, name: &str, mut report: Value, checks: Value) -> Result<()> {
+        let state = self.read()?;
+        let e = &state["exits"][name];
+        if e["kind"] == "wg" {
+            let dev = format!("sle{}", slot(e));
+            for (key, arg) in [("handshake", "latest-handshakes"), ("transfer", "transfer")] {
+                if let Ok(out) = run("wg", &["show", &dev, arg], "") {
+                    report[key] = json!(out
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|v| v.parse::<u64>().ok())
+                        .collect::<Vec<_>>());
+                }
+            }
+        }
+        for family in ["tcp4", "tcp6"] {
+            if let (Some(previous), Some(current)) = (
+                self.reports
+                    .get(name)
+                    .and_then(|r| r["checks"][family]["ip"].as_str()),
+                checks[family]["ip"].as_str(),
+            ) {
+                if previous != current {
+                    metrics::record(
+                        "地址变化",
+                        name,
+                        &json!({"before":previous,"after":current}),
+                    );
+                }
+            }
+        }
+        let ok = health::passes(e, &checks);
         if checks["tcp4"].is_object() {
             report["result"] = checks["tcp4"].clone();
         }
@@ -553,27 +592,36 @@ impl Manager {
             .unwrap_or(0)
             + 1;
         report[count_key] = json!(count);
-        metrics::record("探测",name,&report);
+        report["threshold"]=json!(state["limits"][name]["fail"].as_u64().unwrap_or(2));
+        metrics::record("探测", name, &report);
         self.reports.insert(name.into(), report);
-        if count >= 2 {
+        let threshold=state["limits"][name][if ok{"recover"}else{"fail"}].as_u64().unwrap_or(2);
+        if count >= threshold {
             let old = self.read()?;
             let mut c = old.clone();
             if policy::uses(&old, name) {
                 c["bad"][name] = json!(!ok);
             }
-            let mut extra=std::collections::BTreeMap::<String,u64>::new();
+            let mut extra = std::collections::BTreeMap::<String, u64>::new();
             let mut tested = std::collections::BTreeMap::new();
             for b in c["bindings"].as_object_mut().unwrap().values_mut() {
-                if b["redirect"].is_string() || b["target"] != name || (b["failed_over"] == true) != ok {
+                if b["redirect"].is_string()
+                    || b["target"] != name
+                    || (b["failed_over"] == true) != ok
+                {
                     continue;
                 }
                 if let Some(backup) = b["backup"].as_str() {
-                    if !ok{
- let cap=old["limits"][backup]["max"].as_u64().unwrap_or(0);
- let delta=extra.entry(backup.to_string()).or_default();
- if ops::mode(&old,backup)!="normal"||cap>0&&ops::used(&old,backup)+*delta>=cap{continue}
- *delta+=1;
- }
+                    if !ok {
+                        let cap = old["limits"][backup]["max"].as_u64().unwrap_or(0);
+                        let delta = extra.entry(backup.to_string()).or_default();
+                        if ops::mode(&old, backup) != "normal"
+                            || cap > 0 && ops::used(&old, backup) + *delta >= cap
+                        {
+                            continue;
+                        }
+                        *delta += 1;
+                    }
                     if !ok
                         && !*tested.entry(backup.to_owned()).or_insert_with(|| {
                             health::verify(slot(&old["exits"][backup]), &old["exits"][backup])
@@ -595,7 +643,7 @@ impl Manager {
                     return Err(err.into());
                 }
                 guest::sync(&c, false);
-                metrics::record("主备变化",name,&json!({"backup":!ok}));
+                metrics::record("主备变化", name, &json!({"backup":!ok}));
                 eprintln!("主备状态变化 {name} 使用备用 {}", !ok);
             }
         }
@@ -619,7 +667,13 @@ impl Manager {
         };
         let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
-        if matches!(op.as_str(),"limits"|"allocate"|"rate"|"release_hold"|"reidentify"|"guest")&&!lookup{metrics::record(&op,&subject,&json!({"ok":result.is_ok()}));}
+        if matches!(
+            op.as_str(),
+            "limits" | "allocate" | "rate" | "release_hold" | "reidentify" | "guest"
+        ) && !lookup
+        {
+            metrics::record(&op, &subject, &json!({"ok":result.is_ok()}));
+        }
         if lookup {
             return result;
         }
@@ -658,68 +712,83 @@ impl Manager {
         }
         result
     }
-    fn switch_one(&self,old:&Value,c:&mut Value,v:&Value,inventory:&[Value],tested:&mut std::collections::BTreeMap<String,bool>)->Result<Value>{
- let id = field(&v, "id")?;
-                let exits=old["exits"].as_object().unwrap();let auth = &old["clients"][id];
-                let b=&c["bindings"][id];
-                ensure!(
-                    auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
-                    "无权操作"
-                );
-                if v["target"] == "" {
-                    return Ok(guest::reply(&old, id, &self.reports));
-                }
-                let t = field(&v, "target")?;
-                if b["target"]!=t{ops::admit(c,t)?;ensure!(old["limits"][t]["manual"]!=false,"禁止自选");}
-                ensure!(
-                    auth["allowed"]
-                        .as_array()
-                        .context("未授权")?
-                        .contains(&v["target"])
-                        && b["target"] != "block",
-                    "未授权"
-                );
-                ensure!(
-                    inventory.iter().any(|i| i["id"] == id
-                        && guard::ready(i)
-                        && guard::risk(i, b).is_none()
-                        && i["ip"] == b["ip"]
-                        && i["mac"] == b["mac"]
-                        && i["bridge"] == b["bridge"]
-                        && i["status"] == "Running"),
-                    "实例已变化"
-                );
-                if t != "direct" {
-                    ensure!(
-                        exits.get(t).is_some_and(|e| e["dedicated"] != true
-                            && health::state(e, self.reports.get(t)) != "故障"
-                            && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e)))
-                                .exists()),
-                        "出口不可用"
-                    );
-                }
-                if b["target"] == t {
-                    return Ok(guest::reply(&old, id, &self.reports));
-                }
-                if t != "direct" {
-                    let e = &old["exits"][t];
-                    ensure!(*tested.entry(t.to_string()).or_insert_with(||health::verify(slot(e),e).is_ok()),"出口实际检测未通过");
-                }
-                ops::throttle(c,id)?;
- let b=&mut c["bindings"][id];b.as_object_mut().unwrap().remove("redirect");
- if b["backup"].is_string() {
-                    b["home"] = b["target"].clone();
-                    b["standby"] = b["backup"].clone();
-                }
-                b.as_object_mut().unwrap().remove("failed_over");
-                b.as_object_mut().unwrap().remove("backup");
-                if b["home"] == t {
-                    b["backup"] = b["standby"].clone();
-                }
-                b["target"] = json!(t);
-                Ok(json!({"ok":true}))
-
- }
+    fn switch_one(
+        &self,
+        old: &Value,
+        c: &mut Value,
+        v: &Value,
+        inventory: &[Value],
+        tested: &mut std::collections::BTreeMap<String, bool>,
+    ) -> Result<Value> {
+        let id = field(&v, "id")?;
+        let exits = old["exits"].as_object().unwrap();
+        let auth = &old["clients"][id];
+        let b = &c["bindings"][id];
+        ensure!(
+            auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
+            "无权操作"
+        );
+        if v["target"] == "" {
+            return Ok(guest::reply(&old, id, &self.reports));
+        }
+        let t = field(&v, "target")?;
+        if b["target"] != t {
+            ops::admit(c, t)?;
+            ensure!(old["limits"][t]["manual"] != false, "禁止自选");
+        }
+        ensure!(
+            auth["allowed"]
+                .as_array()
+                .context("未授权")?
+                .contains(&v["target"])
+                && b["target"] != "block",
+            "未授权"
+        );
+        ensure!(
+            inventory.iter().any(|i| i["id"] == id
+                && guard::ready(i)
+                && guard::risk(i, b).is_none()
+                && i["ip"] == b["ip"]
+                && i["mac"] == b["mac"]
+                && i["bridge"] == b["bridge"]
+                && i["status"] == "Running"),
+            "实例已变化"
+        );
+        if t != "direct" {
+            ensure!(
+                exits.get(t).is_some_and(|e| e["dedicated"] != true
+                    && health::state(e, self.reports.get(t)) != "故障"
+                    && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e))).exists()),
+                "出口不可用"
+            );
+        }
+        if b["target"] == t {
+            return Ok(guest::reply(&old, id, &self.reports));
+        }
+        if t != "direct" {
+            let e = &old["exits"][t];
+            ensure!(
+                *tested
+                    .entry(t.to_string())
+                    .or_insert_with(|| health::verify(slot(e), e).is_ok()),
+                "出口实际检测未通过"
+            );
+        }
+        ops::throttle(c, id)?;
+        let b = &mut c["bindings"][id];
+        b.as_object_mut().unwrap().remove("redirect");
+        if b["backup"].is_string() {
+            b["home"] = b["target"].clone();
+            b["standby"] = b["backup"].clone();
+        }
+        b.as_object_mut().unwrap().remove("failed_over");
+        b.as_object_mut().unwrap().remove("backup");
+        if b["home"] == t {
+            b["backup"] = b["standby"].clone();
+        }
+        b["target"] = json!(t);
+        Ok(json!({"ok":true}))
+    }
     fn execute(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let old = self.read()?;
         let mut c = old.clone();
@@ -736,32 +805,57 @@ impl Manager {
         }
         let mut remove = None;
         match op {
- "history"=>return metrics::query(&v),
- "rate"=>{
- for k in ["seconds","day","hour"]{ensure!(v[k].as_u64().is_some_and(|x|x<=86400),"限制无效");}
- c["rate"]=json!({"seconds":v["seconds"],"hour":v["hour"],"day":v["day"]});
- }
- "limits"|"allocate"=>{
- let mut check=BTreeSet::new();
- let mut changes=json!({});
- if op=="limits"{
- ops::configure(&mut c,&v)?;
- let dst=ops::route(&c,name);
- if dst!="block"&&dst!=name{check.insert(dst.to_owned());}
- if ops::mode(&old,name)=="maintenance"&&ops::mode(&c,name)!="maintenance"{check.insert(name.to_owned());}
- for (id,b) in c["bindings"].as_object().unwrap(){if policy::actual(b)!=policy::actual(&old["bindings"][id]){changes[id]=json!(policy::actual(b));}}
- }else{
- changes=ops::allocate(&mut c,&v,&self.reports)?;
- for n in changes.as_object().unwrap().values(){check.insert(n.as_str().unwrap().to_string());}
- }
- ops::validate(&old,&c)?;
- rules(&c)?;
- let refs=c["govern"]["rules"].as_array().into_iter().flatten().filter(|r|r["target"]==name||r["backup"]==name).count();
- if v["preview"]==true{return Ok(json!({"changes":changes,"refs":refs}));}
- ensure!(v["confirm"]==changes,"分配结果已变化，请重新预览");
- for n in check{let e=&c["exits"][&n];health::verify(slot(e),e)?;}
- apply(&c)?;
- }
+            "history" => return metrics::query(&v),
+            "rate" => {
+                for k in ["seconds", "day", "hour"] {
+                    ensure!(v[k].as_u64().is_some_and(|x| x <= 86400), "限制无效");
+                }
+                c["rate"] = json!({"seconds":v["seconds"],"hour":v["hour"],"day":v["day"]});
+            }
+            "limits" | "allocate" => {
+                let mut check = BTreeSet::new();
+                let mut changes = json!({});
+                if op == "limits" {
+                    ops::configure(&mut c, &v)?;
+                    let dst = ops::route(&c, name);
+                    if dst != "block" && dst != name {
+                        check.insert(dst.to_owned());
+                    }
+                    if ops::mode(&old, name) == "maintenance"
+                        && ops::mode(&c, name) != "maintenance"
+                    {
+                        check.insert(name.to_owned());
+                    }
+                    for (id, b) in c["bindings"].as_object().unwrap() {
+                        if policy::actual(b) != policy::actual(&old["bindings"][id]) {
+                            changes[id] = json!(policy::actual(b));
+                        }
+                    }
+                } else {
+                    changes = ops::allocate(&mut c, &v, &self.reports)?;
+                    for n in changes.as_object().unwrap().values() {
+                        check.insert(n.as_str().unwrap().to_string());
+                    }
+                }
+                ops::validate(&old, &c)?;
+                rules(&c)?;
+                let dependencies=c["bindings"].as_object().unwrap().values().filter(|b|b["backup"]==name||b["rules"].as_array().is_some_and(|rs|rs.iter().any(|r|r["target"]==name))).count();
+                let refs = c["govern"]["rules"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["target"] == name || r["backup"] == name)
+                    .count();
+                if v["preview"] == true {
+                    return Ok(json!({"changes":changes,"refs":refs,"dependencies":dependencies}));
+                }
+                ensure!(v["confirm"] == changes, "分配结果已变化，请重新预览");
+                for n in check {
+                    let e = &c["exits"][&n];
+                    health::verify(slot(e), e)?;
+                }
+                apply(&c)?;
+            }
             "reidentify" => {
                 guard::intervene(&mut c, &v)?;
                 apply(&c)?;
@@ -857,32 +951,65 @@ impl Manager {
                 rules(&c)?;
             }
             "guest" | "batch" => {
- let single=[v.clone()];
- let requests=if op=="batch"{v["requests"].as_array().context("缺少请求")?.as_slice()}else{&single};
- ensure!(requests.len()<=160,"请求过多");
- let inv=if requests.iter().all(|r|r["target"]==""){json!([])}else{list()?};
- let mut tested=std::collections::BTreeMap::new();
- let mut answers=Vec::new();
- for req in requests{
- let result=self.switch_one(&old,&mut c,req,inv.as_array().unwrap(),&mut tested);
- if op=="guest"&&result.is_err(){return result}
- answers.push(result.unwrap_or(json!({"ok":false})));
- }
- if c!=old{
- ops::refresh(&mut c);ops::validate(&old,&c)?;
- apply(&c)?;
- if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[c.to_string()]){apply(&old)?;return Err(err.into());}
- guest::refresh_resolvers(&old,&c);guest::sync(&c,false);
- }
- for (req,ans) in requests.iter().zip(answers.iter_mut()){
- if req["target"]!=""{
- let id=req["id"].as_str().unwrap_or("");
- if op=="batch"{let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'guest',?,?)",rusqlite::params![id,ans["ok"]==true]);metrics::record("guest",id,&json!({"ok":ans["ok"],"target":if ans["ok"]==true{req["target"].clone()}else{Value::Null}}));}
- if ans["ok"]==true{*ans=guest::reply(&c,id,&self.reports);}
- }
- }
- return Ok(if op=="batch"{json!({"answers":answers})}else{answers.remove(0)})
- }
+                let single = [v.clone()];
+                let requests = if op == "batch" {
+                    v["requests"].as_array().context("缺少请求")?.as_slice()
+                } else {
+                    &single
+                };
+                ensure!(requests.len() <= 160, "请求过多");
+                let inv = if requests.iter().all(|r| r["target"] == "") {
+                    json!([])
+                } else {
+                    list()?
+                };
+                let mut tested = std::collections::BTreeMap::new();
+                let mut answers = Vec::new();
+                for req in requests {
+                    let result =
+                        self.switch_one(&old, &mut c, req, inv.as_array().unwrap(), &mut tested);
+                    if op == "guest" && result.is_err() {
+                        return result;
+                    }
+                    answers.push(result.unwrap_or(json!({"ok":false})));
+                }
+                if c != old {
+                    ops::refresh(&mut c);
+                    ops::validate(&old, &c)?;
+                    apply(&c)?;
+                    if let Err(err) = self
+                        .db
+                        .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])
+                    {
+                        apply(&old)?;
+                        return Err(err.into());
+                    }
+                    guest::refresh_resolvers(&old, &c);
+                    guest::sync(&c, false);
+                }
+                for (req, ans) in requests.iter().zip(answers.iter_mut()) {
+                    if req["target"] != "" {
+                        let id = req["id"].as_str().unwrap_or("");
+                        if op == "batch" {
+                            let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'guest',?,?)",rusqlite::params![id,ans["ok"]==true]);
+                            metrics::record(
+                                "guest",
+                                id,
+                                &json!({"ok":ans["ok"],"target":if ans["ok"]==true{req["target"].clone()}else{Value::Null}}),
+                            );
+                        }
+                        if ans["ok"] == true {
+                            *ans = guest::reply(&c, id, &self.reports);
+                        }
+                    }
+                }
+                if op=="batch"{let _=self.db.execute("DELETE FROM audit WHERE id <= (SELECT max(id)-1000 FROM audit)",[]);}
+                return Ok(if op == "batch" {
+                    json!({"answers":answers})
+                } else {
+                    answers.remove(0)
+                });
+            }
             "dns" | "default" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
                 ensure!(!ids.is_empty(), "请选择已接管实例");
@@ -904,7 +1031,9 @@ impl Manager {
                                 "请先调整或撤销 out 权限"
                             );
                         }
-                        if b["target"]!=v["target"]{ops::admit(&old,field(&v,"target")?)?;}
+                        if b["target"] != v["target"] {
+                            ops::admit(&old, field(&v, "target")?)?;
+                        }
                         b["target"] = v["target"].clone();
                         for k in ["standby", "home", "backup", "failed_over"] {
                             b.as_object_mut().unwrap().remove(k);
@@ -914,7 +1043,8 @@ impl Manager {
                         }
                     }
                 }
-                ops::refresh(&mut c);ops::validate(&old,&c)?;
+                ops::refresh(&mut c);
+                ops::validate(&old, &c)?;
                 apply(&c)?;
             }
             "policy" => {
@@ -938,6 +1068,8 @@ impl Manager {
                     "无效的出口名称"
                 );
                 if op == "replace" {
+                    ensure!(ops::mode(&old,name)!="maintenance"||old["limits"][name]["to"]=="block"||v["exit"]["protected"].as_bool().unwrap_or(false)==old["exits"][name]["protected"].as_bool().unwrap_or(false),"维护期间不可改变保护类别");
+                    ensure!(!old["limits"].as_object().into_iter().flatten().any(|(_,l)|l["mode"]=="maintenance"&&l["to"]==name),"不能替换正在接替维护的出口");
                     let previous = exits.get(name).context("要替换的出口不存在")?;
                     remove = Some((slot(previous), field(previous, "kind")?));
                 } else {
@@ -991,8 +1123,18 @@ impl Manager {
                 }
             }
             "delete" => {
-                ensure!(ops::mode(&old,name)=="normal"&&!old["limits"].as_object().into_iter().flatten().any(|(_,l)|l["to"]==name),"请先结束维护");
-                if let Some(m)=c["limits"].as_object_mut(){m.remove(name);}
+                ensure!(
+                    ops::mode(&old, name) == "normal"
+                        && !old["limits"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .any(|(_, l)| l["to"] == name),
+                    "请先结束维护"
+                );
+                if let Some(m) = c["limits"].as_object_mut() {
+                    m.remove(name);
+                }
                 let e = exits.get(name).context("未知出口")?;
                 c["exits"].as_object_mut().unwrap().remove(name);
                 rules(&c)?;
@@ -1036,7 +1178,9 @@ impl Manager {
                     if let Some(allowed) = c["clients"][key]["allowed"].as_array() {
                         ensure!(allowed.contains(&v["target"]), "请先调整或撤销 out 权限");
                     }
-                    if old["bindings"][key]["target"]!=target{ops::admit(&c,target)?;}
+                    if old["bindings"][key]["target"] != target {
+                        ops::admit(&c, target)?;
+                    }
                     let mut b = row.clone();
                     if let Some(dns) = v["dns"].as_str().filter(|s| !s.is_empty()) {
                         b["dns"] = json!(dns);
@@ -1051,7 +1195,8 @@ impl Manager {
                     b["rules"] = v["rules"].clone();
                     c["bindings"][key] = b;
                 }
-                ops::refresh(&mut c);ops::validate(&old,&c)?;
+                ops::refresh(&mut c);
+                ops::validate(&old, &c)?;
                 apply(&c)?
             }
             _ => bail!("不支持的操作"),
@@ -1062,7 +1207,9 @@ impl Manager {
         {
             if matches!(
                 op,
-                "dns" | "allocate" | "limits"
+                "dns"
+                    | "allocate"
+                    | "limits"
                     | "default"
                     | "bind"
                     | "policy"
@@ -1085,20 +1232,29 @@ impl Manager {
         }
         if matches!(op, "delete" | "replace") {
             self.retries.remove(name);
-            self.probes.remove(name);self.reports.remove(name);
+            self.probes.remove(name);
+            self.reports.remove(name);
         }
         if let Some((n, k)) = remove {
             engine::stop(n, k)
         }
         if matches!(
             op,
-            "limits"|"allocate"|"govern" | "bind" | "dns" | "default" | "guest" | "replace"
+            "limits" | "allocate" | "govern" | "bind" | "dns" | "default" | "guest" | "replace"
         ) {
             guest::refresh_resolvers(&old, &c);
         }
         if matches!(
             op,
-            "limits"|"allocate"|"guest"|"clients" | "bind" | "enroll" | "release_hold" | "reidentify" | "default"
+            "limits"
+                | "allocate"
+                | "guest"
+                | "clients"
+                | "bind"
+                | "enroll"
+                | "release_hold"
+                | "reidentify"
+                | "default"
         ) {
             guest::sync(&c, false);
         }

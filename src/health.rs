@@ -54,10 +54,22 @@ pub fn probe(n: u64) -> Result<Value> {
     trace(n, false)
 }
 fn trace(n: u64, six: bool) -> Result<Value> {
-    trace_at(n,six,false).or_else(|err|if std::env::var_os(if six{"SHLII_PROBE6_URL"}else{"SHLII_PROBE_URL"}).is_some(){Err(err)}else{trace_at(n,six,true)})
+    trace_at(n, six, false).or_else(|err| {
+        if std::env::var_os(if six {
+            "SHLII_PROBE6_URL"
+        } else {
+            "SHLII_PROBE_URL"
+        })
+        .is_some()
+        {
+            Err(err)
+        } else {
+            trace_at(n, six, true)
+        }
+    })
 }
-fn trace_at(n:u64,six:bool,secondary:bool)->Result<Value>{
- let dev = format!("sle{n}");
+fn trace_at(n: u64, six: bool, secondary: bool) -> Result<Value> {
+    let dev = format!("sle{n}");
     // Never accept an arbitrary test URL over the web API.
     let url = if six {
         std::env::var("SHLII_PROBE6_URL")
@@ -65,8 +77,16 @@ fn trace_at(n:u64,six:bool,secondary:bool)->Result<Value>{
     } else {
         std::env::var("SHLII_PROBE_URL").unwrap_or_else(|_| "https://1.1.1.1/cdn-cgi/trace".into())
     };
-    let url=if secondary{if six{"https://api6.ipify.org".into()}else{"https://api.ipify.org".into()}}else{url};
- let now = std::time::Instant::now();
+    let url = if secondary {
+        if six {
+            "https://api6.ipify.org".into()
+        } else {
+            "https://api.ipify.org".into()
+        }
+    } else {
+        url
+    };
+    let now = std::time::Instant::now();
     let body = run(
         "curl",
         &[
@@ -108,13 +128,21 @@ fn rotation() {
     assert!(choose("", "").is_err());
 }
 
-fn udp(n:u64,six:bool)->Result<Value>{udp_at(n,six,false).or_else(|_|udp_at(n,six,true))}
-fn udp_at(n: u64, six: bool, other:bool) -> Result<Value> {
+fn udp(n: u64, six: bool) -> Result<Value> {
+    udp_at(n, six, false).or_else(|_| udp_at(n, six, true))
+}
+fn udp_at(n: u64, six: bool, other: bool) -> Result<Value> {
     let start = std::time::Instant::now();
     let sock = UdpSocket::bind(if six { "[::]:0" } else { "0.0.0.0:0" })?;
     guest::device(&sock, &format!("sle{n}"))?;
     sock.set_read_timeout(Some(Duration::from_secs(3)))?;
-    sock.connect(if other{if six{"[2001:4860:4860::8888]:53"}else{"8.8.8.8:53"}}else if six {
+    sock.connect(if other {
+        if six {
+            "[2001:4860:4860::8888]:53"
+        } else {
+            "8.8.8.8:53"
+        }
+    } else if six {
         "[2606:4700:4700::1111]:53"
     } else {
         "1.1.1.1:53"
@@ -181,7 +209,7 @@ pub fn state(e: &Value, report: Option<&Value>) -> &'static str {
     if stamp().saturating_sub(r["checked"].as_u64().unwrap_or(0)) > 300 {
         return "已过期";
     }
-    if r["failures"].as_u64().unwrap_or(0) >= 2 {
+    if r["failures"].as_u64().unwrap_or(0) >= r["threshold"].as_u64().unwrap_or(2) {
         return "故障";
     }
     if r["error"].is_string() {

@@ -135,7 +135,7 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
         let b = &c["bindings"][id];
         let baseline = if b.is_object() { b } else { &c["roster"][id] };
         let mut reason = risk(row, baseline);
-        let previous=json!({"ip":baseline["ip"],"mac":baseline["mac"],"bridge":baseline["bridge"],"target":baseline["target"]});
+        let previous = json!({"ip":baseline["ip"],"mac":baseline["mac"],"bridge":baseline["bridge"],"target":baseline["target"]});
         if b.is_object()
             && row["actual4"].as_array().is_some_and(Vec::is_empty)
             && row["mac"] == b["mac"]

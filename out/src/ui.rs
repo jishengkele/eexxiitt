@@ -183,7 +183,12 @@ impl Screen {
                 let id = format!("[{}]", idx + 1);
                 let slot = rows.len().to_string().len() + 2;
                 let room = self.width.saturating_sub(slot + 11).max(1);
-                let display=if let Some(pool)=r["pool"].as_str().filter(|s|!s.is_empty()){format!("{pool} · {}",label(name))}else{label(name).to_string()};let text=fit(&display,room);
+                let display = if let Some(pool) = r["pool"].as_str().filter(|s| !s.is_empty()) {
+                    format!("{pool} · {}", label(name))
+                } else {
+                    label(name).to_string()
+                };
+                let text = fit(&display, room);
                 let _ = writeln!(
                     out,
                     "  {}{}  {}{}  {}",

@@ -56,24 +56,32 @@ pub fn device(s: &impl AsRawFd, bridge: &str) -> Result<()> {
     }
     Ok(())
 }
-type Request=(Value,std::sync::mpsc::Sender<Value>);
-static REQUESTS:LazyLock<std::sync::mpsc::SyncSender<Request>>=LazyLock::new(||{
- let (tx,rx)=std::sync::mpsc::sync_channel::<Request>(160);
- std::thread::spawn(move||while let Ok(first)=rx.recv(){
- let mut batch=vec![first];
- std::thread::sleep(Duration::from_millis(120));
- batch.extend(rx.try_iter().take(159));
- let requests=batch.iter().map(|r|&r.0).collect::<Vec<_>>();
- let res=rpc(&json!({"op":"batch","requests":requests})).unwrap_or_default();
- for (i,(_,reply)) in batch.into_iter().enumerate(){let _=reply.send(res["answers"][i].clone());}
- });
- tx
+type Request = (Value, std::sync::mpsc::Sender<Value>);
+static REQUESTS: LazyLock<std::sync::mpsc::SyncSender<Request>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(160);
+    std::thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut batch = vec![first];
+            std::thread::sleep(Duration::from_millis(120));
+            batch.extend(rx.try_iter().take(159));
+            let requests = batch.iter().map(|r| &r.0).collect::<Vec<_>>();
+            let res = rpc(&json!({"op":"batch","requests":requests})).unwrap_or_default();
+            for (i, (_, reply)) in batch.into_iter().enumerate() {
+                let _ = reply.send(res["answers"][i].clone());
+            }
+        }
+    });
+    tx
 });
-fn queue(v:Value)->Result<Value>{
- if v["target"]==""{return rpc(&v)}
- let (tx,rx)=std::sync::mpsc::channel();
- REQUESTS.try_send((v,tx)).map_err(|_|anyhow::anyhow!("请求排队已满"))?;
- Ok(rx.recv_timeout(Duration::from_secs(30))?)
+fn queue(v: Value) -> Result<Value> {
+    if v["target"] == "" {
+        return rpc(&v);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    REQUESTS
+        .try_send((v, tx))
+        .map_err(|_| anyhow::anyhow!("请求排队已满"))?;
+    Ok(rx.recv_timeout(Duration::from_secs(30))?)
 }
 async fn talk(
     mut stream: tokio::net::TcpStream,
@@ -265,7 +273,9 @@ pub fn sync(c: &Value, force: bool) {
         let held = c["holds"][id].is_object();
         let mut job = row.clone();
         job["held"] = json!(held);
-        job["target"] = if b["redirect"].is_string(){json!("维护中")}else if b["failed_over"] == true {
+        job["target"] = if b["redirect"].is_string() {
+            json!("维护中")
+        } else if b["failed_over"] == true {
             json!("备用线路")
         } else {
             b["target"].clone()
