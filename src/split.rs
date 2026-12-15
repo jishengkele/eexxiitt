@@ -134,7 +134,13 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             );
             let ip: Ipv4Addr = engine::field(b, "ip")?.parse()?;
             let mac = engine::field(b, "mac")?;
-            if b["held"] == true || b["native"] != true || b["target"] != "direct" || plans.contains_key(id) || b["dns"].is_string() || b["rules"].as_array().is_some_and(|a| !a.is_empty()) {
+            if b["held"] == true
+                || b["native"] != true
+                || b["target"] != "direct"
+                || plans.contains_key(id)
+                || b["dns"].is_string()
+                || b["rules"].as_array().is_some_and(|a| !a.is_empty())
+            {
                 layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\niifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
             }
             if b["held"] == true {
@@ -320,7 +326,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS leases(alias INTEGER PRIMARY KEY, guest TEXT, domain TEXT, real TEXT, expires INTEGER, UNIQUE(guest,domain,real));")?;
     db.execute("DELETE FROM leases WHERE expires<?", [now()])?;
     let mut elements = String::new();
-    let mut accounting=meter::setup();
+    let mut accounting = meter::setup();
     let by_id: HashMap<_, _> = clients.values().map(|g| (g.id.as_str(), g)).collect();
     {
         let mut q = db.prepare("SELECT alias,guest,domain,real FROM leases")?;
@@ -331,7 +337,9 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             let domain: String = row.get(2)?;
             let real: IpAddr = row.get::<_, String>(3)?.parse()?;
             if let Some(g) = by_id.get(id.as_str()) {
-                if let Some((_,app))=g.plan.lookup(&domain){accounting+=&meter::entry(alias_ip(alias,real),app);}
+                if let Some((_, app)) = g.plan.lookup(&domain) {
+                    accounting += &meter::entry(alias_ip(alias, real), app);
+                }
                 let action = g.plan.lookup(&domain).map(|v| v.0).unwrap_or("block");
                 elements += &element(g.idx, alias, real, &verdict(&slots, action)?);
             }
@@ -393,7 +401,7 @@ fn allocate(
     let db = st.db.as_mut().context("DNS disabled")?;
     let tx = db.transaction()?;
     let mut changes = String::new();
-    let mut accounting=String::new();
+    let mut accounting = String::new();
     let mut out = Vec::new();
     let until = now() + 3720;
     for ip in ips {
@@ -430,7 +438,9 @@ fn allocate(
         ensure!(a != 0, "地址分配失败");
         let alias = Ipv4Addr::from(a);
         changes += &element(g.idx, alias, *ip, &action);
-        if let Some((_,app))=g.plan.lookup(domain){accounting+=&meter::entry(alias_ip(alias,*ip),app);}
+        if let Some((_, app)) = g.plan.lookup(domain) {
+            accounting += &meter::entry(alias_ip(alias, *ip), app);
+        }
         out.push(alias_ip(alias, *ip))
     }
     if !changes.is_empty() {
