@@ -122,6 +122,9 @@ pub fn ready(row: &Value) -> bool {
 }
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
+    if let Some(m)=c["misses"].as_object_mut(){
+        m.retain(|id,_|rows.iter().any(|r|r["id"]==*id && r["status"]=="Running"));
+    }
     for row in rows.iter().filter(|r| r["status"] == "Running") {
         let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
@@ -133,10 +136,11 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
             && row["actual4"].as_array().is_some_and(Vec::is_empty)
             && row["mac"] == b["mac"]
         {
-            let misses = (c["misses"][id].as_u64().unwrap_or(0) + 1).min(2);
-            c["misses"][id] = json!(misses);
-            if misses >= 2 && reason.is_none() {
-                reason = Some("连续两次未观察到主 IPv4".into());
+            let now=health::stamp();
+            let since=c["misses"][id]["since"].as_u64().filter(|t|*t<=now).unwrap_or(now);
+            c["misses"][id]=json!({"since":since});
+            if now.saturating_sub(since)>=45 && reason.is_none() {
+                reason = Some("持续 45 秒未观察到主 IPv4".into());
             }
         } else if let Some(m) = c["misses"].as_object_mut() {
             m.remove(id);
@@ -282,3 +286,14 @@ pub fn boot()->Result<()>{
 }
 pub fn boot_done()->Result<()>{gate("shlii_boot",Default::default())}
 
+
+#[test]
+fn dhcp_grace_is_elapsed_time_not_poll_count(){
+ let mut c=json!({"bindings":{"x":{"mac":"a","ip":"10.0.0.2"}}});
+ let r=json!({"id":"x","status":"Running","mac":"a","actual4":[]});
+ for _ in 0..10{scan(&mut c,std::slice::from_ref(&r));}
+ assert!(c["holds"]["x"].is_null());
+ c["misses"]["x"]["since"]=json!(health::stamp()-46);
+ scan(&mut c,&[r]);
+ assert_eq!(c["bindings"]["x"]["held"],true);
+}

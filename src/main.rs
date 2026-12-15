@@ -40,7 +40,13 @@ fn list() -> Result<Value> {
         let cfg = &i["config"];
         let id = cfg["volatile.uuid"].as_str().unwrap_or("");
         let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
-        let devices = i["expanded_devices"].as_object().context("实例缺少设备")?;
+        let Some(devices)=i["expanded_devices"].as_object().filter(|m|!m.is_empty()) else{
+            // Incus can briefly return a placeholder while cloning or rebuilding.
+            row["pending"]=json!(true);
+            row["status"]=json!("Pending");
+            all.push(row);
+            continue;
+        };
         let nics: Vec<_> = devices.iter().filter(|(_, d)| d["type"] == "nic").collect();
         if nics.len() == 1 {
             let (key, d) = nics[0];

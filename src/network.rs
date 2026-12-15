@@ -269,8 +269,13 @@ impl Manager {
             if !rows.is_empty()
                 && rows
                     .iter()
-                    .all(|r| r["id"].as_str().is_some_and(|s| !s.is_empty()))
+                    .all(|r| r["pending"]!=true && r["id"].as_str().is_some_and(|s| !s.is_empty()))
             {
+                for k in ["holds","misses","excluded"]{
+                    if let Some(map)=c[k].as_object_mut(){
+                        map.retain(|id,_|rows.iter().any(|r|r["id"]==*id));
+                    }
+                }
                 for id in old["bindings"]
                     .as_object()
                     .unwrap()
@@ -323,6 +328,7 @@ impl Manager {
             }
         }
         if run("nft",&["list","table","inet","shlii_boot"],"").is_ok(){guard::boot_done()?;}
+        if c["holds"]!=old["holds"] {guard::emergency(&c)?;}
         guest::sync(&c, false);
         let exits = c["exits"].as_object().unwrap();
         if exits.is_empty() {
