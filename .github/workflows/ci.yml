@@ -16,11 +16,17 @@ jobs:
       - run: node --experimental-strip-types tests/links.mjs
       - run: test -s Cargo.lock
       - run: cargo fmt --all
-      - name: Static guest client
+      - name: Static controller and guest client
         run: |
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update -qq && sudo apt-get install -y musl-tools
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p out
+          cargo build --locked --release --target x86_64-unknown-linux-musl --workspace
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-musl/release/shlii-exit target/release/shlii-exit
+          for binary in target/release/shlii-exit target/x86_64-unknown-linux-musl/release/out; do
+            readelf -l "$binary" > /tmp/shlii-elf
+            if grep -q INTERP /tmp/shlii-elf; then echo "Dynamic interpreter in $binary"; exit 1; fi
+          done
           target/x86_64-unknown-linux-musl/release/out --version
       - uses: actions/upload-artifact@v4
         with:
@@ -29,8 +35,7 @@ jobs:
             Cargo.lock
             src/
             out/src/
-      - run: cargo test --locked --workspace
-      - run: cargo build --release --locked
+      - run: cargo test --locked --release --workspace --target x86_64-unknown-linux-musl
       - name: Browser smoke
         run: |
           npm install --no-save --ignore-scripts playwright-core@1.51.1

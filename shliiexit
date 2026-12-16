@@ -96,7 +96,7 @@ def summary(s):
     rows=s['instances']
     exits=s['exits']
     print('  实例总数     %d   在线 %d   已接管 %d' % (len(rows),sum(i['status']=='Running' for i in rows),len(s['bindings'])))
-    print('  落地出口     %d   正常 %d   维护 %d' % (len(exits),sum(e['state']=='正常' for e in exits),sum(l.get('mode')=='maintenance' for l in (s.get('limits') or {}).values())))
+    print('  落地出口     %d   可用 %d   维护 %d' % (len(exits),sum(e['state'] in ('正常','仅 TCP','TCP 可用') for e in exits),sum(l.get('mode')=='maintenance' for l in (s.get('limits') or {}).values())))
     print('  异常隔离     %d' % len(s.get('holds') or {}))
 
 def overview():

@@ -47,6 +47,8 @@ try{
  const protocol=page.locator('form select').first()
  assert.equal(await page.getByLabel('SS 加密方式').locator('option').count(),18)
  await protocol.selectOption('socks5')
+ await page.getByLabel('通过 SOCKS5 使用加密 DNS',{exact:false}).check()
+ await page.getByText('普通 DNS 请求通过当前落地加密解析',{exact:false}).waitFor()
  await page.getByText('UDP 使用 SOCKS5 服务器地址',{exact:false}).waitFor()
  await protocol.selectOption('wg')
  const listen=page.getByLabel('宿主机 UDP 监听端口',{exact:false})

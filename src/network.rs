@@ -488,8 +488,10 @@ impl Manager {
         for name in ready {
             if let Some((e, h)) = self.probes.remove(&name) {
                 if self.read()?["exits"][&name] == e {
-                    if let Ok(checks) = h.join() {
-                        self.finish_check(&name, json!({"checked":health::stamp()}), checks)?;
+                    if let Ok(mut sample) = h.join() {
+                        let checks = sample["checks"].take();
+                        sample["checked"] = json!(health::stamp());
+                        self.finish_check(&name, sample, checks)?;
                     }
                 }
             }
@@ -522,11 +524,14 @@ impl Manager {
                 self.test_exit(name, e, false)?;
             } else if self.probes.len() < 8 && !self.probes.contains_key(name) {
                 let node = e.clone();
+                let last = self.reports.get(name).cloned();
                 self.probes.insert(
                     name.clone(),
                     (
                         e.clone(),
-                        std::thread::spawn(move || health::suite(slot(&node), &node, false)),
+                        std::thread::spawn(move || {
+                            health::scheduled(slot(&node), &node, last.as_ref())
+                        }),
                     ),
                 );
             }
@@ -621,7 +626,11 @@ impl Manager {
             }
         }
         let n = slot(&self.read()?["exits"][name]);
-        let checks = health::suite(n, e, manual);
+        let mut sample =
+            health::scheduled(n, e, if manual { None } else { self.reports.get(name) });
+        report["slot"] = json!(n);
+        report["sampled"] = sample["sampled"].take();
+        let checks = sample["checks"].take();
         if manual {
             self.probes.remove(name);
         }
@@ -684,6 +693,8 @@ impl Manager {
                 "无有效握手"
             } else if !checks["tcp4"].is_object() {
                 "IPv4 HTTPS 失败"
+            } else if doh::needed(e) && !checks["doh"].is_object() {
+                "经落地出口的加密 DNS 失败"
             } else if e["check6"] == true && !checks["tcp6"].is_object() {
                 "IPv6 HTTPS 失败"
             } else {
@@ -1075,7 +1086,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"doh":doh::needed(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db

@@ -4,11 +4,12 @@ resolver = "2"
 
 [package]
 name = "shlii-exit"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 
 [dependencies]
 anyhow = "1"
+reqwest = {version="0.12", default-features=false, features=["blocking","rustls-tls-webpki-roots"]}
 axum = "0.8"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls = { version="0.23", default-features=false, features=["ring","std","tls12"] }

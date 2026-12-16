@@ -9,6 +9,7 @@ use std::{
 };
 mod access;
 mod diagnostics;
+mod doh;
 mod engine;
 mod guard;
 mod guest;

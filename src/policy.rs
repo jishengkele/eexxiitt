@@ -227,7 +227,9 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
     }
     ensure!(entries(&g["rules"]).count() <= 128, "策略上限 128 条");
     for (id, b) in c["bindings"].as_object().into_iter().flatten() {
-        if b["held"] != true && (b["strict"] == true || b["dual"] == true) {
+        if b["held"] != true
+            && (b["strict"] == true || b["dual"] == true || doh::needed(&c["exits"][actual(b)]))
+        {
             plans.insert(id.clone(), Plan::default());
         }
     }

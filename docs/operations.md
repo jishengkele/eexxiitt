@@ -1,10 +1,17 @@
 # Shlii Exit
 
-Incus LXC / VM 单宿主机出口管理。v0.6.1 已通过专用测试机短时回归，生产灰度和多日负载仍待验证。新安装启动控制服务和每日规则检查，自动给符合条件的各项目实例预装只读 out，默认不绑定出口。应用策略和自助客户端详见 [应用分流和实例 out](application-routing.md)。
+Incus LXC / VM 单宿主机出口管理。新安装启动控制服务和每日规则检查，自动给符合条件的各项目实例预装只读 out，默认不绑定出口。应用策略和自助客户端详见 [应用分流和实例 out](application-routing.md)。
+
+## v0.7.3 的出口与健康检查
+
+- HTTP/HTTPS 只承载 TCP。默认将实例的常规 DNS 请求交给所选出口，通过 HTTPS 查询 Cloudflare，失败时经同一出口尝试 Google。两个解析服务均不可用时返回失败。SOCKS5 可在编辑节点时单独开启加密 DNS。
+- 出口 DNS 建议留空。手动指定 1.1.1.1 或 8.8.8.8 会固定对应的加密解析服务，其他自定义解析器使用该出口的 TCP 53，需要解析器及代理允许。健康检查验证的是默认加密解析路径，自定义解析器请在实例内另行验证。
+- 业务仅需网页访问时可保留默认探测设置。IPv4 HTTPS 和已启用的加密 DNS 属于必选项。可选的 IPv6 或原生 UDP 未通过时面板仍显示 TCP 可用。只有管理员勾选为必选时，这些能力才会影响故障切换。手动检测会重新采样，定时检测约每五分钟刷新一次可选项。
+- 管理命令为 `shliiexit`。首次下发可选线路请在「同步与授权」预览后确认，新实例默认直连。执行 `shliiexit backup` 备份配置，`shliiexit update` 更新，`shliiexit uninstall --dry-run` 预览卸载，`shliiexit uninstall` 确认卸载。升级会重启控制器，卸载会移除网络限制，保留数据目录。
 
 ## 安装与校验
 
-在 GitHub Actions 的 Linux 成功运行页面下载 shlii-linux-amd64，核对 GitHub 提供的归档摘要后解压。目标环境为 Ubuntu 24.04 amd64，需 root、systemd、Incus、iproute2、nftables、curl、tar、python3、flock，使用 WireGuard 时另需 wireguard-tools。运行前保留带外控制台和宿主机快照。正式发布包及卸载方法见 [README](../README.md)。
+在 GitHub Actions 的 Linux 成功运行页面下载 shlii-linux-amd64，核对 GitHub 提供的归档摘要后解压。目标环境为 Linux amd64（控制器和客户端采用静态 musl 构建），需 root、systemd、Incus、iproute2、nftables、curl、tar、python3、flock，使用 WireGuard 时另需 wireguard-tools。运行前保留带外控制台和宿主机快照。安装命令见 [README](../README.md)。
 
 ```bash
 sha256sum -c SHA256SUMS

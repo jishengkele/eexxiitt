@@ -434,7 +434,7 @@ pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, V
             };
             let l=&c["limits"][k];
  let state=if ops::mode(c,k)!="normal"{"维护中"}else if l["manual"]==false{"暂停自选"}else if b["target"]!=k&&!ops::room(c,k,false){"已满"}else{state};
- json!({"name":name,"ms":reports.get(k).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
+ json!({"name":name,"tcp_only":matches!(c["exits"][k]["kind"].as_str(),Some("http"|"https")),"ms":reports.get(k).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
         })
         .collect();
     let active = policy::actual(b);

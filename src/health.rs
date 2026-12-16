@@ -168,16 +168,36 @@ fn udp_at(n: u64, six: bool, other: bool) -> Result<Value> {
     );
     Ok(json!({"ms":start.elapsed().as_millis()}))
 }
+// Keep optional capabilities visible between samples. Only required checks
+// affect failover and admission. Never carry samples across a slot change.
+pub fn scheduled(n: u64, e: &Value, last: Option<&Value>) -> Value {
+    let previous = last.filter(|r| r["slot"] == n);
+    let at = previous.and_then(|r| r["sampled"].as_u64()).unwrap_or(0);
+    let full = stamp().saturating_sub(at) >= 300;
+    let mut checks = suite(n, e, full);
+    if !full {
+        if let Some(r) = previous {
+            for k in ["tcp6", "udp4", "udp6"] {
+                if checks[k].is_null() && !r["checks"][k].is_null() {
+                    checks[k] = r["checks"][k].clone();
+                }
+            }
+        }
+    }
+    json!({"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}})
+}
 pub fn suite(n: u64, e: &Value, manual: bool) -> Value {
     let six = engine::supports6(e) && (manual || e["check6"] == true);
+    let connect = doh::needed(e);
     let dns =
         (manual || e["check_udp"] == true) && !matches!(e["kind"].as_str(), Some("http" | "https"));
     std::thread::scope(|scope| {
+        let encrypted = connect.then(|| scope.spawn(|| doh::probe(n)));
         let v6 = six.then(|| scope.spawn(|| trace(n, true)));
         let d4 = dns.then(|| scope.spawn(|| udp(n, false)));
         let d6 = (six && dns).then(|| scope.spawn(|| udp(n, true)));
         let mut v = json!({"tcp4":probe(n).unwrap_or(json!(false))});
-        for (name, t) in [("tcp6", v6), ("udp4", d4), ("udp6", d6)] {
+        for (name, t) in [("tcp6", v6), ("udp4", d4), ("udp6", d6), ("doh", encrypted)] {
             if let Some(t) = t {
                 v[name] = t.join().ok().and_then(Result::ok).unwrap_or(json!(false));
             }
@@ -187,6 +207,7 @@ pub fn suite(n: u64, e: &Value, manual: bool) -> Value {
 }
 pub fn passes(e: &Value, t: &Value) -> bool {
     t["tcp4"].is_object()
+        && (!doh::needed(e) || t["doh"].is_object())
         && (e["check6"] != true || t["tcp6"].is_object())
         && (e["check_udp"] != true
             || (t["udp4"].is_object() && (e["check6"] != true || t["udp6"].is_object())))
@@ -214,13 +235,37 @@ pub fn state(e: &Value, report: Option<&Value>) -> &'static str {
     if r["error"].is_string() {
         return "不稳定";
     }
-    if r["checks"]
-        .as_object()
-        .is_some_and(|a| a.values().any(|v| v == false))
-    {
-        return "部分异常";
+    available_label(e, &r["checks"])
+}
+fn available_label(e: &Value, checks: &Value) -> &'static str {
+    if matches!(e["kind"].as_str(), Some("http" | "https")) {
+        "仅 TCP"
+    } else if checks["udp4"] == false || checks["udp6"] == false || checks["tcp6"] == false {
+        "TCP 可用"
+    } else {
+        "正常"
     }
-    "正常"
+}
+
+#[test]
+fn optional_udp_does_not_fail_a_tcp_exit() {
+    let checks = json!({"tcp4":{},"udp4":false,"udp6":false,"tcp6":false,"doh":{}});
+    let e = json!({"kind":"socks5","doh":true});
+    assert!(passes(&e, &checks));
+    assert_eq!(available_label(&e, &checks), "TCP 可用");
+    assert_eq!(available_label(&json!({"kind":"http"}), &checks), "仅 TCP");
+    assert!(!passes(&json!({"kind":"socks5","check_udp":true}), &checks));
+}
+
+#[test]
+fn connect_requires_encrypted_dns_not_optional_ipv6() {
+    let e = json!({"kind":"https"});
+    let mut checks = json!({"tcp4":{},"tcp6":false,"doh":false});
+    assert!(!passes(&e, &checks));
+    checks["doh"] = json!({"ms":12});
+    assert!(passes(&e, &checks));
+    assert!(!passes(&json!({"kind":"https","check6":true}), &checks));
+    assert!(!passes(&json!({"kind":"ss","check_udp":true}), &checks));
 }
 pub fn stamp() -> u64 {
     std::time::SystemTime::now()

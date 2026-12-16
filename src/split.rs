@@ -32,13 +32,14 @@ struct Guest {
     strict: bool,
     plan: Arc<Plan>,
     default: String,
-    dns: Ipv4Addr,
+    dns: Option<Ipv4Addr>,
 }
 #[derive(Default)]
 struct State {
     generation: u64,
     clients: HashMap<(String, IpAddr), Guest>,
     slots: HashMap<String, u64>,
+    connect: BTreeSet<u64>,
     handles: HashMap<String, JoinHandle<()>>,
     db: Option<Connection>,
     hits: HashMap<(String, String), u64>,
@@ -235,7 +236,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             default: default.clone(),
             dual,
             strict,
-            dns: b["dns"].as_str().unwrap_or("1.1.1.1").parse()?,
+            dns: b["dns"].as_str().map(str::parse).transpose()?,
         };
         if !bridges.contains_key(bridge) {
             bridges.insert(bridge.to_owned(), IpAddr::V4(guest::address(bridge)?));
@@ -249,22 +250,32 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             );
         }
         decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\nmap apps6_{idx} {{ type ipv6_addr : verdict; }}\n");
+        // Incus can advertise a local IPv6 resolver even to IPv4-only customers.
+        // Proxy DNS on that address without enabling general IPv6 forwarding.
+        if !dual {
+            input += &format!("{src} meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
+        }
         for v6 in [false, true] {
             let (key, fam, pool, suffix) = if v6 {
-                if !dual {
+                if !dual && !b["ip6"].is_string() {
                     continue;
                 }
                 let v: Ipv6Addr = engine::field(b, "ip6")?.parse()?;
-                let port = engine::field(b, "port")?;
-                layer2 += &format!(
-                    "iifname \"{port}\" ip6 saddr != {{ ::, fe80::/10, {v} }} counter drop\n"
-                );
+                if dual {
+                    let port = engine::field(b, "port")?;
+                    layer2 += &format!(
+                        "iifname \"{port}\" ip6 saddr != {{ ::, fe80::/10, {v} }} counter drop\n"
+                    );
+                }
                 if !bridges6.contains_key(bridge) {
                     let data: Value = serde_json::from_str(&run(
                         "ip",
                         &["-j", "-6", "addr", "show", "dev", bridge, "scope", "global"],
                         "",
                     )?)?;
+                    if !dual && !data[0]["addr_info"][0]["local"].is_string() {
+                        continue;
+                    }
                     let a: Ipv6Addr = engine::field(&data[0]["addr_info"][0], "local")?.parse()?;
                     bridges6.insert(bridge.to_owned(), IpAddr::V6(a));
                 }
@@ -281,6 +292,14 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             };
             let ask = format!("{key} meta l4proto {{ tcp, udp }} th dport 53");
             classify += &format!("{ask} return\n");
+            if v6 && !dual {
+                dns += &format!("{ask} counter redirect to :{PORT}\n");
+                protect += &format!("{ask} counter drop\n");
+                if strict {
+                    classify+=&format!("{key} udp sport 546 udp dport 547 return\n{key} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{key} counter drop\n");
+                }
+                continue;
+            }
             if strict {
                 classify+=&format!("{key} meta l4proto {{ tcp, udp }} th dport 853 counter drop\n{key} udp dport 443 counter drop\n");
             }
@@ -377,6 +396,13 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         st.handles.insert(label, tokio::spawn(serve(br, tcp, udp)));
     }
     st.clients = clients;
+    st.connect = c["exits"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| doh::needed(e))
+        .map(|(name, _)| slots[name])
+        .collect();
     st.slots = slots;
     st.db = Some(db);
     st.cache.clear();
@@ -643,7 +669,7 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
         return Ok(response(&q, end, 5, &[]));
     }
     let cachekey = (g.id.clone(), format!("{t}/{domain}"));
-    let n = {
+    let (n, connect) = {
         let mut st = STATE.lock().unwrap();
         ensure!(st.generation == gen, "policy changed");
         if let Some((_, app)) = matched {
@@ -665,8 +691,12 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
                 }
             }
         }
-        slot(&st.slots, target)?
+        let n = slot(&st.slots, target)?;
+        (n, st.connect.contains(&n))
     };
+    if connect && !g.dual && t == 28 {
+        return Ok(response(&q, end, 0, &[]));
+    }
     // Strict mode never relays opaque additional records or client EDNS options.
     let mut req = if g.strict {
         let mut v = q[..end].to_vec();
@@ -676,7 +706,13 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
         q.clone()
     };
     req[..2].copy_from_slice(&rand::random::<[u8; 2]>());
-    let mut resp = exchange(&req, g.dns, n, tcp)?;
+    let ip = g.dns.unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
+    let mut resp = if connect && matches!(ip.octets(), [1, 1, 1, 1] | [8, 8, 8, 8]) {
+        doh::exchange(n, &req, g.dns)?
+    } else {
+        // An explicitly configured third-party resolver must not be silently replaced.
+        exchange(&req, ip, n, tcp || connect)?
+    };
     ensure!(
         resp.len() >= 12
             && resp[..2] == req[..2]
@@ -688,6 +724,11 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     let mut st = STATE.lock().unwrap();
     ensure!(st.generation == gen, "policy changed");
     if matched.is_none() || !matches!(t, 1 | 28) || u16at(&q, end - 2)? != 1 {
+        if connect && !tcp && resp.len() > 512 {
+            let mut short = response(&q, end, 0, &[]);
+            short[2] |= 2;
+            return Ok(short);
+        }
         return Ok(resp);
     }
     if resp[3] & 15 != 0 {

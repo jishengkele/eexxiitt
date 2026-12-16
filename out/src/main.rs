@@ -123,6 +123,12 @@ fn main() -> Result<()> {
                 label(name),
                 if r["up"] != true {
                     "不可用"
+                } else if r["tcp_only"] == true {
+                    if name == now {
+                        "当前使用 · 仅 TCP"
+                    } else {
+                        "可选 · 仅 TCP"
+                    }
                 } else if name == now {
                     "当前使用"
                 } else {

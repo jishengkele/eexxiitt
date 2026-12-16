@@ -177,6 +177,7 @@ impl Screen {
                     match r["state"].as_str() {
                         Some("未检测" | "已过期") => ("未检测", "93"),
                         Some("不稳定" | "部分异常") => ("需注意", "93"),
+                        Some("TCP 可用") => ("TCP 可用", "96"),
                         _ => ("可切换", "96"),
                     }
                 };
@@ -187,6 +188,11 @@ impl Screen {
                     format!("{pool} · {}", label(name))
                 } else {
                     label(name).to_string()
+                };
+                let display = if r["tcp_only"] == true {
+                    format!("仅 TCP · {display}")
+                } else {
+                    display
                 };
                 let display = if let Some(ms) = r["ms"].as_u64() {
                     format!("{display} · {ms}ms")
@@ -287,6 +293,7 @@ fn test_one(name: &str, last: bool) -> Result<()> {
     );
     for (k, title) in [
         ("tcp4", "IPv4 HTTPS"),
+        ("doh", "加密 DNS（DoH）"),
         ("tcp6", "IPv6 HTTPS"),
         ("udp4", "IPv4 UDP DNS"),
         ("udp6", "IPv6 UDP DNS"),

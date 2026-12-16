@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {ref,computed} from 'vue'
 import {watch} from 'vue'
+import Capabilities from './Capabilities.vue'
 import Access from './Access.vue'
 import Import from './Import.vue'
 import {methods} from './links'
@@ -24,7 +25,7 @@ function add(){go('落地出口');replacing.value=false;name.value='';form.value
 function fill(r:any){
  if(!replacing.value)name.value=r.name
  const prev=form.value||{}
- form.value={...r.exit,...(replacing.value?{admin:prev.admin,dedicated:prev.dedicated,protected:prev.protected,mbps:prev.mbps,down_mbps:prev.down_mbps,monitor:prev.monitor,ddns:prev.ddns,aaaa:prev.aaaa,check6:prev.check6,check_udp:prev.check_udp}: {})}
+ form.value={...r.exit,...(replacing.value?{admin:prev.admin,dedicated:prev.dedicated,protected:prev.protected,mbps:prev.mbps,down_mbps:prev.down_mbps,monitor:prev.monitor,ddns:prev.ddns,aaaa:prev.aaaa,check6:prev.check6,doh:r.exit.kind==='socks5'&&prev.doh,check_udp:!['http','https'].includes(r.exit.kind)&&prev.check_udp}: {})}
 }
 const usage=(e:any)=>e.dedicated?'分流专用':e.admin?'管理员专用':'普通出口'
 const filteredExits=computed(()=>status.value.exits.filter((e:any)=>[e.name,e.server,e.kind].join(' ').toLowerCase().includes(exitQuery.value.toLowerCase())&&(kindFilter.value==='全部用途'||usage(e)===kindFilter.value)&&(stateFilter.value==='全部状态'||e.state===stateFilter.value)))
@@ -34,7 +35,7 @@ function visible(r:any){const s=status.value;return filter.value==='全部'||(fi
 
 async function tryNode(){
  busy.value=true;trial.value='正在创建临时线路并验证实际 HTTPS 出网…'
- try{const r=await api('trial',{name:name.value||'trial',exit:form.value});trial.value=r.ok?'✓ 测试通过 · '+r.checks.tcp4.ip+' · '+r.checks.tcp4.ms+' ms':'未通过出网检测，请检查节点及必选能力'}
+ try{const r=await api('trial',{name:name.value||'trial',exit:form.value});trial.value=r.ok?'✓ 测试通过 · '+r.checks.tcp4.ip+' · '+r.checks.tcp4.ms+' ms':r.checks?.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'}
  catch(e:any){trial.value=e.message}finally{busy.value=false}
 }
 async function inherit(){
@@ -82,6 +83,10 @@ const backup=ref(''),dns=ref('')
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 watch([query,filter],()=>page.value=1)
 watch(form,()=>trial.value='',{deep:true})
+watch(()=>form.value?.kind,kind=>{
+ if(['http','https'].includes(kind))form.value.check_udp=false
+ if(form.value&&kind!=='socks5')delete form.value.doh
+})
 const protocols:any={http:'HTTP',https:'HTTPS',ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>visible(i)&&[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
 const destinations=computed(()=>['direct','block',...status.value.exits.filter((e:any)=>!e.dedicated).map((e:any)=>e.name)])
@@ -116,7 +121,7 @@ function replaceExit(e:any){
  windowTop()
  name.value=e.name
  replacing.value=true
- form.value={kind:e.kind,admin:e.admin,insecure:e.insecure,sni:e.sni,host:e.host,dedicated:e.dedicated,protected:e.protected,udp_peer:e.udp_peer,listen_port:e.listen_port,port:e.port,server:e.server,method:e.method||'aes-256-gcm',path:e.path||'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
+ form.value={kind:e.kind,admin:e.admin,insecure:e.insecure,sni:e.sni,host:e.host,dedicated:e.dedicated,protected:e.protected,doh:e.kind==='socks5'&&e.doh,udp_peer:e.udp_peer,listen_port:e.listen_port,port:e.port,server:e.server,method:e.method||'aes-256-gcm',path:e.path||'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
 }
 function save(){
  if(form.value.insecure&&!confirm('跳过 TLS 校验后无法验证代理身份，仍要继续？'))return
@@ -166,6 +171,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section><button @click="add">新增线路</button><button @click="go('同步与授权')">同步给实例</button><button @click="probes" :disabled="busy||!status.exits.length">测试全部出口</button><button @click="go('分流管理')">添加分流</button></section>
 <article><b>需要关注</b>
 <section><button class="soft" @click="go('健康中心')">故障线路 {{status.exits.filter(e=>e.state==='故障').length}}</button>
+<button class="soft" @click="go('健康中心')">TCP 可用 · 能力受限 {{status.exits.filter(e=>['仅 TCP','TCP 可用'].includes(e.state)).length}}</button>
 <button class="soft" @click="go('网络异常')">隔离实例 {{Object.keys(status.holds||{}).length}}</button>
 <button class="soft" @click="filter='未就绪';go('实例管理')">客户端未就绪 {{status.instances.filter(i=>!['已安装','只读'].includes(status.clients?.[i.id])).length}}</button></section>
 <section v-for="e in status.exits"><b>{{e.name}}</b><meter :value="e.used" :max="status.limits?.[e.name]?.max||status.instances.length||1"></meter>{{e.used||0}} / {{status.limits?.[e.name]?.max||'不限'}} · {{e.state}}</section></article>
@@ -186,7 +192,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button @click="change()" :disabled="busy||!selected.length">立即切换</button>
 <button v-if="target!=='block'" class="soft" @click="change(true)" :disabled="busy||!selected.length">切换并锁定</button>
 <button v-if="status.access?.mode&&status.access.mode!=='off'" @click="inherit" :disabled="busy||!selected.length">恢复全局继承</button><button class="soft" :disabled="!selected.length||busy" @click="clients(true)">禁止用户切换</button></section>
-<details v-if="advanced"><summary>高级网络策略 · 备用线路、DNS、双栈和严格白名单</summary><p>普通 VPS 保持默认即可。自定义 DNS 会改变内网解析；严格白名单可能阻断系统更新。修改前建议先备份。</p><section>
+<details v-if="advanced"><summary>高级网络策略 · 备用线路、DNS、双栈和严格白名单</summary><p>普通 VPS 保持默认即可。加密 DNS 线路建议留空。指定 1.1.1.1 或 8.8.8.8 时仅用对应的 DoH，其他自定义地址走该出口的 TCP 53。自定义 DNS 会改变内网解析；严格白名单可能阻断系统更新。修改前建议先备份。</p><section>
 <select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>!x.dedicated&&x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
 <label v-if="!['direct','block'].includes(target)">出口 DNS（可选）<input v-model="dns" placeholder="IPv4 地址，留空保持系统解析"></label>
 <small v-if="dns&&!['direct','block'].includes(target)">TCP/UDP 53 优先走当前主备出口，会覆盖内网 DNS 和 CIDR 规则。请确保出口支持 UDP。</small>
@@ -232,6 +238,8 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <p v-if="form.kind==='ss'&&form.method==='none'" class="warn">none 不加密，请确认线路用途。</p><label v-if="form.kind==='ss'">SS 加密方式<select v-model="form.method"><option v-for="m in methods">{{m}}</option></select></label>
 <template v-if="form.kind==='https'"><label>TLS 域名（可选）<input v-model.trim="form.sni" placeholder="默认使用服务器地址"></label><label class="warn"><input type="checkbox" v-model="form.insecure"> 跳过证书校验（存在冒充风险）</label></template>
 <p v-if="['http','https'].includes(form.kind)">HTTP CONNECT 仅支持 TCP。HTTP 到代理端的凭据为明文，建议使用 HTTPS。</p>
+<label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.doh">通过 SOCKS5 使用加密 DNS（适合 UDP 不通的线路）</label>
+<p v-if="['http','https'].includes(form.kind)||form.kind==='socks5'&&form.doh">普通 DNS 请求通过当前落地加密解析。默认使用 Cloudflare，失败时尝试 Google。不会回退到入口直连。<span v-if="form.kind!=='socks5'">仅支持 TCP，不支持游戏等普通 UDP 流量。</span></p>
 <label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.udp_peer">UDP 使用 SOCKS5 服务器地址（仅用于中继与服务器同 IP 的节点）</label>
 <label v-if="['socks5','http','https'].includes(form.kind)">用户名（可选）<input v-model="form.username"></label>
 <label v-if="['ss','socks5','http','https'].includes(form.kind)">密码<input type="password" v-model="form.password" :required="form.kind==='ss'||!!form.username"></label>
@@ -251,7 +259,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section class="wide"><button class="soft" type="button" @click="tryNode" :disabled="busy">测试连接</button><span>{{trial}}</span><button :disabled="busy">{{replacing?'替换并切换':'保存并按开放设置同步'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
 <section><input v-model="exitQuery" placeholder="搜索出口、服务器或协议"><select v-model="kindFilter"><option v-for="x in ['全部用途','普通出口','分流专用','管理员专用']">{{x}}</option></select><select v-model="stateFilter"><option v-for="x in new Set(['全部状态',...status.exits.map(e=>e.state)])">{{x}}</option></select></section><article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>使用 / 容量</th><th>发送 / 接收 Mbps</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in filteredExits"><td>{{e.name}}<small v-if="e.admin">管理员专用</small><small v-if="e.insecure" class="warn">不校验证书</small><small v-if="e.dedicated">分流专用</small><small v-if="e.protected">受保护家宽</small></td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||"不限"}}<small>{{e.device}}</small><small v-if="e.kind==='wg'">本机 UDP · {{e.listen_port||'自动'}}</small></td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.state}}<small v-if="e.ddns">{{e.aaaa?'AAAA':'A'}}</small></td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small><small v-for="(v,k) in e.health?.checks">{{k}} · {{v===false?'失败':(v.ip||'DNS 正常')+' · '+v.ms+' ms'}}</small></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">编辑 / 替换</button> <button class="soft" @click="query=e.name;filter='全部';go('实例管理')">查看实例</button> <button class="soft" @click="go('资源池',e.name)">容量</button> <button class="soft" @click="go('维护管理',e.name)">暂停 / 迁移</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
+<tbody><tr v-for="e in filteredExits"><td>{{e.name}}<small v-if="e.admin">管理员专用</small><small v-if="e.insecure" class="warn">不校验证书</small><small v-if="e.dedicated">分流专用</small><small v-if="e.protected">受保护家宽</small></td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||"不限"}}<small>{{e.device}}</small><small v-if="e.kind==='wg'">本机 UDP · {{e.listen_port||'自动'}}</small></td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.state}}<small v-if="e.ddns">{{e.aaaa?'AAAA':'A'}}</small></td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small><Capabilities :exit="e"/></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">编辑 / 替换</button> <button class="soft" @click="query=e.name;filter='全部';go('实例管理')">查看实例</button> <button class="soft" @click="go('资源池',e.name)">容量</button> <button class="soft" @click="go('维护管理',e.name)">暂停 / 迁移</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>
 <p>仅创建网卡无法确认出网。点击检测验证 HTTPS。新增普通出口按现有开放范围自动同步，指定列表请在同步与授权中勾选。</p>
 </template></main>
 </template>
