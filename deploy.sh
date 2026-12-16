@@ -22,6 +22,7 @@ trap 'rm -rf "$tmp"' EXIT
 [[ ! -L $dir && ! -L /var/lib/shlii-exit && ! -L /var/lib/shlii-exit/backups && ! -L /var/lib/shlii-exit/state.db ]] || { echo '安装目录或数据库不应为符号链接';exit 1; }
 install -d -m755 "$dir"
 if [[ -f /var/lib/shlii-exit/state.db ]]; then
+ echo '升级成功后将清理自动备份及旧版纯时间戳备份（含旧版手动备份），保留 manual- 手动备份。'
  bash shliiexit backup --upgrade
 fi
 version=1.14.9
@@ -193,7 +194,7 @@ import re
 root=Path('/var/lib/shlii-exit/backups')
 if root.is_dir() and not root.is_symlink():
     for f in root.iterdir():
-        if re.fullmatch(r'upgrade-[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.db',f.name) and not f.is_symlink() and f.is_file():
+        if re.fullmatch(r'(?:upgrade-)?[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.db',f.name) and not f.is_symlink() and f.is_file():
             f.unlink()
 PY
    echo "已安装 Shlii Exit $tag，执行 shliiexit 进入管理菜单"

@@ -324,7 +324,7 @@ def check_update():
         return
     def update():
         impact()
-        confirm('更新会重启控制器，成功后清理升级备份，继续？')
+        confirm('更新会重启控制器。成功后清理自动备份和旧版时间戳备份（含旧手动备份），保留 manual- 手动备份。继续？')
         run(cli,'update',tag)
         os.execl(cli,cli)
     return {'1':('更新到 '+tag,update)}

@@ -84,9 +84,13 @@ echo "{\\"version\\":\\"${QA_VERSION:-$(sed 's/^v//' "$QA/release/VERSION")}\\"}
     backups=db.parent/'backups'
     manual,=backups.glob('manual-*.db')
     legacy=backups/'20261216T105715.016211Z.db'
+    manual_contents=manual.read_bytes()
     shutil.copyfile(manual,legacy)
     assert (lib/'panel-owner').read_text().strip()=='external'
-    unrelated=backups/'notes.txt'
+    unrelated=backups/'archive-20261216T105715.016211Z.db'
+    # The cleanup must not follow a matching symlink into another file.
+    linked=backups/'20261216T105715.016212Z.db'
+    linked.symlink_to(unrelated)
     unrelated.write_text('keep')
     tag=(pkg/'VERSION').read_text().strip()
     # Force a real update instead of the no-change shortcut.
@@ -100,8 +104,10 @@ echo "{\\"version\\":\\"${QA_VERSION:-$(sed 's/^v//' "$QA/release/VERSION")}\\"}
     run(cli,'update',tag)
     assert db.read_bytes()==saved and (db.parent/'metrics.db').read_text()=='metrics'
     assert not list(backups.glob('upgrade-*.db')) and manual.exists() and unrelated.exists()
-    assert legacy.exists()
-    print('PASS failed update keeps recovery copy, successful update cleans temporary backups')
+    assert not legacy.exists() and linked.is_symlink()
+    assert manual.read_bytes()==manual_contents
+    linked.unlink()
+    print('PASS failed upgrade keeps backups, success removes legacy and automatic copies only')
     external=r/'external'
     external.write_text('unrelated')
     (db.parent/'link').symlink_to(external)
