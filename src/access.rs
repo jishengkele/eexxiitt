@@ -111,6 +111,12 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
     let individual = v["ids"].is_array();
     if explicit && !individual {
         let p = &v["settings"];
+        if matches!(p["mode"].as_str(), Some("all" | "selected")) {
+            ensure!(
+                p["target"] == "direct",
+                "新实例默认入口机直连，指定落地请在实例管理中切换"
+            );
+        }
         c["access"] = json!({"mode":p["mode"],"target":p["target"],"project":p["project"].as_str().unwrap_or("default"),"direct":p["direct"]!=false,"allowed":p["allowed"],"auto":p["auto"]==true});
         c["enroll"] = Value::Null;
     }
@@ -131,6 +137,7 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
     let mut blocked = 0;
     let mut conflicts = 0;
     let mut assigned = 0;
+    let mut adopted = 0;
     let mut changes = vec![];
     for r in rows {
         let Some(id) = r["id"].as_str().filter(|s| !s.is_empty()) else {
@@ -154,11 +161,18 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
             blocked += 1;
             continue;
         }
+        // Never replace an existing grant or a deliberate denial during normal publication.
+        let include_readonly = explicit
+            && v["include_readonly"] == true
+            && !a.is_empty()
+            && !c["clients"][id].is_object()
+            && a.contains(&prev["target"]);
         if !individual
             && (c["excluded"][id] == true
                 || (prev.is_object()
                     && prev["inherit"] != true
                     && prev["paused"] != true
+                    && !include_readonly
                     && !(explicit && v["adopt"] == true)))
         {
             except += 1;
@@ -215,6 +229,9 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
         if individual {
             c["excluded"][id] = json!(false);
         }
+        if prev.is_object() && old.is_null() && !a.is_empty() {
+            adopted += 1;
+        }
         c["bindings"][id]["inherit"] = json!(true);
         refresh_one(c, id, &a);
         if p["mode"] == "off" {
@@ -246,7 +263,7 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
         json!([p, a, changes]).to_string().as_bytes(),
     ));
     Ok(
-        json!({"ready":ready,"changed":changed,"waiting":waiting,"blocked":blocked,"except":except,"conflicts":conflicts,"assigned":assigned,"allowed":a,"hash":hash}),
+        json!({"adopted":adopted,"ready":ready,"changed":changed,"waiting":waiting,"blocked":blocked,"except":except,"conflicts":conflicts,"assigned":assigned,"allowed":a,"hash":hash}),
     )
 }
 
@@ -299,4 +316,36 @@ fn grants_and_exceptions() {
     c["holds"]["b"] = json!({});
     refresh(&mut c).unwrap();
     assert!(c["clients"]["b"].is_null());
+}
+
+#[test]
+fn publish_preserves_routes_and_exceptions() {
+    let rows = ["new", "bound", "manual", "denied", "held", "private"].map(|id|
+        json!({"id":id,"ip":"10.0.0.2","project":"default","observed":true,"mac":"01","bridge":"br0","status":"Running"}));
+    let mut c = json!({"bindings":{},"exits":{"x":{},"special":{"admin":true}},
+        "clients":{"manual":{"key":"old","allowed":["direct"]}},
+        "excluded":{"denied":true},"holds":{"held":{}}});
+    for r in &rows[1..] {
+        let id = r["id"].as_str().unwrap();
+        c["bindings"][id] = r.clone();
+        c["bindings"][id]["target"] = json!(match id {
+            "manual" => "direct",
+            "private" => "special",
+            _ => "x",
+        });
+    }
+    let mut v = json!({"settings":{"mode":"all","auto":true,"target":"x"},"include_readonly":true});
+    assert!(sync(&mut c, &rows, Some(&v)).is_err());
+    v["settings"]["target"] = json!("direct");
+    let preview = sync(&mut c.clone(), &rows, Some(&v)).unwrap();
+    assert_eq!(preview["adopted"], 1);
+    assert_eq!(preview, sync(&mut c, &rows, Some(&v)).unwrap());
+    assert_eq!(c["bindings"]["new"]["target"], "direct");
+    assert_eq!(c["bindings"]["bound"]["target"], "x");
+    assert_eq!(c["clients"]["bound"]["allowed"], json!(["direct", "x"]));
+    assert_eq!(c["clients"]["manual"]["allowed"], json!(["direct"]));
+    for id in ["denied", "held", "private"] {
+        assert!(c["clients"][id].is_null());
+    }
+    assert_eq!(sync(&mut c, &rows, Some(&v)).unwrap()["changed"], 0);
 }

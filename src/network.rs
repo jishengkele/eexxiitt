@@ -1275,7 +1275,23 @@ impl Manager {
                             b.as_object_mut().unwrap().remove("dns");
                         }
                     } else {
-                        if let Some(allowed) =
+                        if v["lock"] == true {
+                            let key = id.as_str().unwrap();
+                            ensure!(
+                                b["held"] != true && v["target"] != "block",
+                                "无法锁定隔离实例或阻断出口"
+                            );
+                            ensure!(
+                                old["exits"][field(&v, "target")?]["dedicated"] != true,
+                                "分流专用出口不可锁定"
+                            );
+                            b.as_object_mut().unwrap().remove("inherit");
+                            b.as_object_mut().unwrap().remove("paused");
+                            if let Some(clients) = c["clients"].as_object_mut() {
+                                clients.remove(key);
+                            }
+                            c["excluded"][key] = json!(true);
+                        } else if let Some(allowed) =
                             old["clients"][id.as_str().unwrap()]["allowed"].as_array()
                         {
                             ensure!(
@@ -1283,6 +1299,7 @@ impl Manager {
                                 "请先调整或撤销 out 权限"
                             );
                         }
+                        let b = &mut c["bindings"][id.as_str().unwrap()];
                         if b["target"] != v["target"] {
                             ops::admit(&old, field(&v, "target")?)?;
                         }

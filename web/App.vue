@@ -49,9 +49,10 @@ async function probes(){
  status.value=await api('status');msg.value='测试完成，请查看线路状态'}
  catch(e:any){msg.value=e.message}finally{busy.value=false}
 }
-async function change(){
- if(!confirm('将 '+selected.value.length+' 台实例切换到 '+label(target.value)+'？已有连接可能中断。'))return
- await submit('default',{ids:selected.value,target:target.value,backup:['direct','block'].includes(target.value)?'':backup.value})
+async function change(lock=false){
+ const note=lock?'切换并禁止用户自行更改。单独授权和资源池订阅将撤销，恢复自选需要重新授权。':'立即切换，保留用户原有切换权限。'
+ if(!confirm('将 '+selected.value.length+' 台实例切换到 '+label(target.value)+'？'+note+'已有连接可能中断，原主备设置将被替换。'))return
+ await submit('default',{lock,ids:selected.value,target:target.value,backup:['direct','block'].includes(target.value)?'':backup.value})
 }
 
 function windowTop(){window.scrollTo(0,0)}
@@ -84,7 +85,7 @@ watch(form,()=>trial.value='',{deep:true})
 const protocols:any={http:'HTTP',https:'HTTPS',ss:'Shadowsocks',socks5:'SOCKS5',wg:'WireGuard',vless:'VLESS · TCP','vless-ws':'VLESS · WS + TLS'}
 const rows=computed(()=>status.value?.instances.filter((i:any)=>visible(i)&&[i.name,i.ip,i.kind,i.os,i.project,status.value.bindings[i.id]?.target].join(' ').toLowerCase().includes(query.value.toLowerCase()))||[])
 const destinations=computed(()=>['direct','block',...status.value.exits.filter((e:any)=>!e.dedicated).map((e:any)=>e.name)])
-const label=(s:string)=>s==='direct'?'宿主机直连':s==='block'?'禁止出网':s
+const label=(s:string)=>s==='direct'?'入口机直连':s==='block'?'禁止出网':s
 const ttl=computed(()=>Math.floor(left.value/60)+':'+String(left.value%60).padStart(2,'0'))
 function clear(){status.value=null;form.value=null;token.value='';selected.value=[];detail.value=null;deleting.value=null}
 setInterval(()=>{if(left.value>0 && --left.value===0){clear();msg.value='授权已结束'}},1000)
@@ -93,8 +94,9 @@ async function api(op:string,data:any={}){
  if(!res.ok)throw Error(op==='login'?'认证未通过，错误一次限制 10 分钟':'授权已失效或服务不可用')
  const result=await res.json()
  if(result.error && op!=='probe')throw Error(result.error)
- left.value=result.left
- return result
+ const {left:seconds,...payload}=result
+ left.value=seconds
+ return payload
 }
 async function submit(op:string,data:any={}){
  if(busy.value)return
@@ -179,9 +181,10 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 
 <Ops v-else-if="['运行总览','健康中心','网络异常','资源池','维护管理','流量统计'].includes(tab)" :key="tab+focus" :focus="focus" :tab="tab" :api="api" :submit="submit" :status="status" :selected="selected" :release="release" :reidentify="reidentify"/>
 <Policy v-else-if="tab==='分流管理'" :api="api" :status="status" :selected="selected"/>
-<template v-else-if="tab==='实例管理'"><section><button v-for="t in ['全部','已开放','只读','异常','未就绪']" :class="{soft:filter!==t}" @click="filter=t">{{t}}</button><button class="soft" @click="selected=rows.map(i=>i.id).filter(Boolean)">选择筛选结果（{{rows.length}}）</button><button class="soft" @click="submit('sync')" :disabled="busy">同步并修复 out</button></section>
+<template v-else-if="tab==='实例管理'"><p>仅下发可选线路请去「同步与授权」。以下操作直接更改已接管实例的出口。「立即切换」保留原权限，「切换并锁定」禁止用户改回，恢复全局继承即可重新开放。</p><section><button v-for="t in ['全部','已开放','只读','异常','未就绪']" :class="{soft:filter!==t}" @click="filter=t">{{t}}</button><button class="soft" @click="selected=rows.map(i=>i.id).filter(Boolean)">选择筛选结果（{{rows.length}}）</button><button class="soft" @click="submit('sync')" :disabled="busy">同步并修复 out</button></section>
 <section><input v-model="query" placeholder="搜索实例、IP、系统或出口"><span>已选 {{selected.length}} 台</span><button class="soft" @click="selected=[]">清空选择</button>
-<select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button @click="change" :disabled="busy||!selected.length">切换所选实例</button>
+<select v-model="target"><option v-for="n in destinations" :value="n">{{label(n)}}</option></select><button @click="change()" :disabled="busy||!selected.length">立即切换</button>
+<button v-if="target!=='block'" class="soft" @click="change(true)" :disabled="busy||!selected.length">切换并锁定</button>
 <button v-if="status.access?.mode&&status.access.mode!=='off'" @click="inherit" :disabled="busy||!selected.length">恢复全局继承</button><button class="soft" :disabled="!selected.length||busy" @click="clients(true)">禁止用户切换</button></section>
 <details v-if="advanced"><summary>高级网络策略 · 备用线路、DNS、双栈和严格白名单</summary><p>普通 VPS 保持默认即可。自定义 DNS 会改变内网解析；严格白名单可能阻断系统更新。修改前建议先备份。</p><section>
 <select v-if="!['direct','block'].includes(target)" v-model="backup"><option value="">故障时阻断</option><option v-for="e in status.exits.filter(x=>!x.dedicated&&x.name!==target)" :value="e.name">备用 · {{e.name}}</option></select>
@@ -191,7 +194,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label><input type="checkbox" v-model="dual">双栈分流（要求实例和出口支持 IPv6）</label><label><input type="checkbox" v-model="strict">严格白名单</label><p v-if="strict">仅允许已匹配的应用虚拟地址。禁止未知域名、原始地址、853 和 UDP 443。先配置应用许可，避免实例断网。不能鉴别同地址隧道内的加密内容。</p><button :disabled="!selected.length||busy" @click="bind">应用出口与规则</button></section>
 <section>
 <label v-if="target==='direct'"><input type="checkbox" v-model="keep">直连仍受管</label><label v-if="keep&&target==='direct'"><input type="checkbox" v-model="native">无 DNS 和分流规则时保留原生双栈</label>
-<button class="soft" :disabled="busy||!selected.length" @click="change">仅改默认与备用</button>
+<button class="soft" :disabled="busy||!selected.length" @click="change()">仅改默认与备用</button>
 <button class="soft" :disabled="busy||!selected.length" @click="submit('dns',{ids:selected,dns:dns.trim()})">仅改 DNS（空则清除）</button>
 <button class="soft" :disabled="busy" @click="submit('status')">刷新状态</button></section></details>
 <article v-if="Object.keys(status.holds||{}).length"><b>网络异常隔离</b><p>已接管实例暂停主动出网。撤销切换凭据并尝试卸载 out。修复后人工复核，解除时恢复原绑定，自助权限需重新授权。</p><p v-for="(h,k) in status.holds">{{status.instances.find(i=>i.id===k)?.name||k}} · {{h.reason}} · {{status.clients?.[k]}} <button class="soft" :disabled="busy" @click="release(String(k))">复核并解除</button> <button v-if="status.bindings[k]" :disabled="busy" class="soft" @click="reidentify(String(k))">重新登记身份</button></p></article>
@@ -210,7 +213,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 </template>
 <template v-else-if="tab==='操作记录'">
 <article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
-<tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({guest:'用户出口切换',isolate:'网络隔离',reidentify:'重新登记',release_hold:'解除隔离',govern:'应用策略',clients:'客户端权限',enroll:'自动接管',dns:'更新 DNS',default:'默认出口',bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]||row.op}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
+<tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({access:'下发自助权限',guest:'用户出口切换',isolate:'网络隔离',reidentify:'重新登记',release_hold:'解除隔离',govern:'应用策略',clients:'客户端权限',enroll:'自动接管',dns:'更新 DNS',default:'默认出口',bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]||row.op}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <article v-if="deleting"><h3>删除前检查 · {{deleting.n}}</h3>
