@@ -42,7 +42,7 @@ try:
     expect(prompt,'2',contains='未开启',absent='https://')
     expect(prompt,'r',contains='立即开启')
     expect(main,'')
-    expect(prompt,'1',contains='管理端口')
+    expect(prompt,'1',contains='随机 9000–9999')
     expect(prompt,'70000',contains='65535')
     expect(prompt,'',contains='有效分钟')
     expect(prompt,'9',contains='60')

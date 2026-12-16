@@ -137,7 +137,7 @@ def pause():
 def launch():
     active=state('shlii-panel')=='active'
     if active:confirm('重新开启会注销当前面板会话，继续？')
-    port=number('管理端口 [自动]', 'auto',1024,65535)
+    port=number('管理端口 [随机 9000–9999]', 'auto',1024,65535)
     mins=number('有效分钟 [30]', '30',10,60)
     run(cli,'web',*([port] if port!='auto' else []),'--minutes',mins)
     panel_status()
@@ -492,7 +492,7 @@ esac
 ip=${SHLII_IP:-$(ip -4 route get 1.1.1.1 | awk '/src/{for(i=1;i<NF;i++)if($i=="src"){print $(i+1);exit}}')}
 port=${1:-}
 if [[ $port == --minutes ]];then port=
-elif [[ -z $port ]];then read -rp '管理端口 [回车自动，0 取消] ' port; [[ $port != 0 ]] || exit 0
+elif [[ -z $port ]];then read -rp '管理端口 [回车随机 9000–9999，0 取消] ' port; [[ $port != 0 ]] || exit 0
 else shift;fi
 if [[ ${1:-} == --minutes ]]; then mins=$2; else
  read -rp '有效期 10–60 分钟 [30，0 取消] ' mins;mins=${mins:-30};[[ $mins != 0 ]] || exit 0
@@ -511,15 +511,22 @@ for line in rules.splitlines():
  if 'dnat' in line or 'redirect' in line:
   for a,b in re.findall(r'\b(\d+)(?:-(\d+))?\b',line.split('dnat')[0]):
    ports.append((int(a),int(b or a)))
-for _ in range(100):
- p=int(sys.argv[2]) if sys.argv[2] else 1024+secrets.randbelow(64512)
+if sys.argv[2]:
+ if not re.fullmatch(r'[0-9]{1,5}',sys.argv[2]):sys.exit('管理端口应为 1024–65535 之间的整数')
+ candidates=[int(sys.argv[2])]
+else:
+ candidates=list(range(9000,10000))
+ secrets.SystemRandom().shuffle(candidates)
+for p in candidates:
  if not 1024<=p<=65535 or any(a<=p<=b for a,b in ports):continue
  if sys.argv[3]==f"{addr}:{p}":print(p);break
  try:
   with socket.socket() as s:s.bind((addr,p))
  except OSError:continue
  print(p);break
-else:sys.exit('端口已占用、越界或与 NAT 冲突')
+else:
+ if sys.argv[2]:sys.exit('端口已占用、越界或与 NAT 冲突')
+ sys.exit('9000–9999 范围内没有可用的管理端口，请手动指定其他端口')
 PY
 )
 systemctl stop shlii-panel

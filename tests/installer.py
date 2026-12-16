@@ -42,6 +42,28 @@ with tempfile.TemporaryDirectory() as tmp:
     menu=subprocess.run([cli],input='2\n0\n0\n',text=True,capture_output=True,check=True,timeout=20)
     assert '当前无可用管理地址' in menu.stdout and '39635' not in menu.stdout
     assert menu.stdout.count('宿主机管理')==2 and '\033' not in menu.stdout
+    # Exercise the installed CLI with a temporary panel and deterministic NAT exclusions.
+    (r/'run/shlii-panel').mkdir()
+    with (r/'mock/systemctl').open('a') as f:
+        f.write('if [[ "$*" == "start shlii-panel" ]];then echo ready > "$QA/run/shlii-panel/ready";fi\n')
+    with (r/'mock/nft').open('a') as f:
+        f.write('if [[ "$*" == "list ruleset" ]];then echo "${NAT_RULE:-}";fi\n')
+    def web(*args,rule='',keys='',ok=True):
+        result=subprocess.run([cli,'web',*args],input=keys,text=True,capture_output=True,
+            env=dict(os.environ,SHLII_IP='127.0.0.1',NAT_RULE=rule),timeout=10)
+        assert (result.returncode==0)==ok,result.stderr
+        if not ok:return result.stderr
+        return int(dict(line.split('=',1) for line in (r/'run/shlii-exit/panel.env').read_text().splitlines())['PORT'])
+    assert 9000<=web(keys='\n\n')<=9999
+    assert web('--minutes','10',rule='tcp dport 9001-9999 dnat to 10.0.0.2')==9000
+    assert web('--minutes','10',rule='tcp dport 9000-9998 redirect to :80')==9999
+    assert web('39635','--minutes','10')==39635
+    assert '9000–9999' in web('--minutes','10',rule='tcp dport 9000-9999 dnat to 10.0.0.2',ok=False)
+    assert 'PORT=39635' in (r/'run/shlii-exit/panel.env').read_text()
+    with socket.socket() as occupied:
+        occupied.bind(('127.0.0.1',0))
+        web(str(occupied.getsockname()[1]),'--minutes','10',ok=False)
+    print('PASS panel automatic range, boundaries, exhaustion, custom port and occupied port')
     db=r/'var/lib/shlii-exit/state.db'
     with sqlite3.connect(db) as c:
         c.execute('create table state(id primary key,data text)')
