@@ -1123,6 +1123,9 @@ impl Manager {
                     c["enroll"] = Value::Null;
                 }
             }
+            "renew_guest" => {
+                access::rotate(&mut c, &v)?;
+            }
             "clients" => {
                 let ids = v["ids"].as_array().context("缺少实例")?;
                 ensure!(!ids.is_empty(), "请先选择实例");
@@ -1563,6 +1566,7 @@ impl Manager {
                 | "allocate"
                 | "guest"
                 | "clients"
+                | "renew_guest"
                 | "bind"
                 | "enroll"
                 | "access"

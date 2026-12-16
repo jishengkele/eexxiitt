@@ -3,6 +3,39 @@
 use super::*;
 use anyhow::Context;
 use sha2::{Digest, Sha256};
+pub fn rotate(c: &mut Value, v: &Value) -> Result<()> {
+    let id = engine::field(v, "id")?;
+    let key = engine::field(v, "key")?;
+    let next = engine::field(v, "next")?;
+    ensure!(
+        next.len() == 64 && next.bytes().all(|b| b.is_ascii_hexdigit()) && key != next,
+        "凭据格式错误"
+    );
+    let b = &c["bindings"][id];
+    ensure!(
+        c["clients"][id]["key"] == key
+            && !c["holds"][id].is_object()
+            && b["held"] != true
+            && b["ip"] == v["ip"]
+            && b["mac"] == v["mac"]
+            && b["ip"].is_string()
+            && b["mac"].is_string(),
+        "身份或授权已变化"
+    );
+    c["clients"][id]["key"] = json!(next);
+    Ok(())
+}
+#[test]
+fn renewal_is_conditional() {
+    let mut c = json!({"clients":{"id":{"key":"old","allowed":["direct"]}},"bindings":{"id":{"ip":"10.0.0.1","mac":"a"}}});
+    let req = json!({"id":"id","key":"old","next":"1".repeat(64),"ip":"10.0.0.1","mac":"a"});
+    c["holds"] = json!({"id":{}});
+    assert!(rotate(&mut c, &req).is_err());
+    c["holds"] = Value::Null;
+    rotate(&mut c, &req).unwrap();
+    assert!(rotate(&mut c, &req).is_err());
+    assert_eq!(c["clients"]["id"]["allowed"], json!(["direct"]));
+}
 pub fn public(e: &Value) -> bool {
     e.is_object() && e["admin"] != true && e["dedicated"] != true
 }

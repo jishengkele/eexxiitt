@@ -182,7 +182,7 @@ fn install(id: &str, b: &Value, key: &str, addr: Ipv4Addr) -> Result<()> {
         std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
     let bin = fs::read(path).context("缺少 out 安装包")?;
     let hash = hex::encode(Sha256::digest(&bin));
-    let conf=if key.is_empty(){
+    let mut conf=if key.is_empty(){
         json!({"id":id,"readonly":true,"current":b["target"].as_str().unwrap_or("direct"),"disabled":b["disabled"],"owner":"shlii-exit","sha256":hash})
     }else{json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash})}.to_string();
     let digest = hex::encode(Sha256::digest(conf.as_bytes()));
@@ -194,7 +194,7 @@ p=/usr/local/bin/out
 k=/etc/shlii-out.key
 test ! -L "$p"
 test ! -L "$k"
-if [ -e "$k" ];then grep -q '"owner":"shlii-exit"' "$k" || exit 1;fi
+if [ -e "$k" ];then grep -q '"owner":"shlii-exit"' "$k" || exit 1;else echo MISSING;fi
 if [ -e "$p" ];then
  if [ ! -e "$k" ];then
     test "$(sha256sum "$p"|cut -d' ' -f1)" = "APP_SHA"
@@ -211,6 +211,18 @@ exit 0"#
     )?;
     if status.trim() == digest {
         return Ok(());
+    }
+    // Incus can preserve both UUID and IP on rebuild. Never reinstall a
+    // previous tenant's secret into a new root filesystem.
+    if !key.is_empty() && status.trim() == "MISSING" {
+        let next = hex::encode(rand::random::<[u8; 32]>());
+        let result = rpc(
+            &json!({"op":"renew_guest","id":id,"key":key,"next":next,"ip":b["ip"],"mac":b["mac"]}),
+        )?;
+        ensure!(result["ok"] == true, "实例授权已变化，等待复查");
+        let mut settings: Value = serde_json::from_str(&conf)?;
+        settings["secret"] = json!(next);
+        conf = settings.to_string();
     }
     let script = format!(
         r#"set -eu
@@ -473,6 +485,7 @@ fn watch(enabled: bool) {
                 "instance-deleted",
                 "instance-renamed",
                 "instance-restored",
+                "instance-rebuilt",
                 "instance-updated",
             ]
             .iter()
