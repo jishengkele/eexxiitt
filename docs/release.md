@@ -1,8 +1,10 @@
-Shlii Exit v0.7.3 · Linux amd64 · out v0.4.1
+Shlii Exit v0.7.4 · Linux amd64 · out v0.4.1
 
-- HTTP 和 HTTPS 落地默认通过自身隧道使用加密 DNS。普通 UDP 流量仍不支持。SOCKS5 可手动开启加密 DNS。
-- 健康中心分别显示 IPv4、IPv6、UDP DNS 和加密 DNS。可选能力失败会单独显示提示，IPv4 TCP 仍可使用，只有必选项参与故障切换。
-- 控制器和 out 均采用静态 musl 构建，消除宿主机 glibc 版本依赖。宿主机仍需 Incus、systemd、nftables 等运行环境。
-- 已安装的宿主机可用 `shliiexit update` 更新，更新会重启控制器并保留配置。
+**升级或卸载前，请先把需要长期保留的备份复制到 /var/lib/shlii-exit 目录之外。**
 
-[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.3/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.3/docs/operations.md)
+- 执行 `shliiexit update` 会保留当前配置。升级验证通过后，自动清理升级备份和旧版纯时间戳备份，包含旧版手动创建的同名格式备份。升级失败时保留已生成的恢复副本。
+- 新版手动备份带有 `manual-` 前缀，升级时保留。
+- 确认执行 `shliiexit uninstall` 将永久删除程序数据、配置、统计和目录内全部备份，并清理可确认归属的专用面板账号。重新安装将从空配置开始。
+- 卸载保留 Incus 实例和端口映射。离线、不可访问或文件不匹配的实例可能残留 out，请查看卸载提示。
+
+[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.4/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.4/docs/operations.md)
