@@ -284,7 +284,61 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
 pub fn supports6(e: &Value) -> bool {
     e["kind"] != "wg" || e["address6"].as_str().is_some_and(|s| !s.is_empty())
 }
+// Only reuse the complete fail-closed policy left by a previously managed
+// tunnel. Newly assigned slots still require completely unused tables.
+fn detached(n: u64, rules: &str, routes: &str, six: bool) -> bool {
+    let t = mark(n);
+    let prefix = format!("{t}:");
+    let mut expected = vec![
+        format!("{t}: from all oif sle{n} [detached] lookup {t}"),
+        format!("{t}: from all fwmark {t:#x} lookup {t}"),
+    ];
+    for rule in rules.lines().filter(|l| l.starts_with(&prefix)) {
+        let line = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(i) = expected.iter().position(|v| v == &line) else {
+            return false;
+        };
+        expected.remove(i);
+    }
+    let guard = if six {
+        "unreachable default dev lo metric 32760 pref medium"
+    } else {
+        "unreachable default metric 32760"
+    };
+    expected.is_empty() && routes.trim() == guard
+}
+
+#[test]
+fn reuse_requires_exact_detached_policy() {
+    let rules = "12001: from all oif sle1 [detached] lookup 12001\n12001: from all fwmark 0x2ee1 lookup 12001\n";
+    let guard = "unreachable default metric 32760";
+    assert!(detached(1, rules, guard, false));
+    assert!(detached(1, rules, "unreachable default dev lo metric 32760 pref medium", true));
+    assert!(!detached(1, rules, "", false));
+    assert!(!detached(1, &rules.replace("sle1", "eth0"), guard, false));
+    assert!(!detached(1, &format!("{rules}12001: from all lookup 12001"), guard, false));
+    assert!(!detached(1, rules, &format!("{guard}\ndefault dev other"), false));
+}
+
+pub fn restore(n: u64, e: &Value) -> Result<()> {
+    let t = mark(n).to_string();
+    let rules = ip(&["rule"])?;
+    if !rules.lines().any(|l| l.starts_with(&format!("{t}:"))) {
+        return start(n, e);
+    }
+    ensure!(
+        detached(n, &rules, &ip(&["route", "show", "table", &t])?, false)
+            && detached(n, &ip(&["-6", "rule"])?, &ip(&["-6", "route", "show", "table", &t])?, true),
+        "路由优先级冲突或阻断规则不完整"
+    );
+    launch(n, e, true)
+}
+
 pub fn start(n: u64, e: &Value) -> Result<()> {
+    launch(n, e, false)
+}
+
+fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
     let mut cfg = config(e, n)?;
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
@@ -292,27 +346,29 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         !std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(),
         "设备已存在"
     );
-    ensure!(
-        !ip(&["rule"])?
-            .lines()
-            .any(|l| l.starts_with(&format!("{t}:"))),
-        "路由优先级冲突"
-    );
-    ensure!(
-        ip(&["route", "show", "table", &t])
-            .unwrap_or_default()
-            .is_empty(),
-        "路由表冲突"
-    );
-    ensure!(
-        !ip(&["-6", "rule"])?
-            .lines()
-            .any(|l| l.starts_with(&format!("{t}:")))
-            && ip(&["-6", "route", "show", "table", &t])
+    if !reuse {
+        ensure!(
+            !ip(&["rule"])?
+                .lines()
+                .any(|l| l.starts_with(&format!("{t}:"))),
+            "路由优先级冲突"
+        );
+        ensure!(
+            ip(&["route", "show", "table", &t])
                 .unwrap_or_default()
                 .is_empty(),
-        "IPv6 路由表冲突"
-    );
+            "路由表冲突"
+        );
+        ensure!(
+            !ip(&["-6", "rule"])?
+                .lines()
+                .any(|l| l.starts_with(&format!("{t}:")))
+                && ip(&["-6", "route", "show", "table", &t])
+                    .unwrap_or_default()
+                    .is_empty(),
+            "IPv6 路由表冲突"
+        );
+    }
     let result = (|| -> Result<()> {
         if e["kind"] == "wg" {
             wg(e, &dev)?
@@ -336,6 +392,10 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             ensure!(ready, "双栈隧道未就绪");
+        }
+        if reuse {
+            ensure!(std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(), "隧道未就绪");
+            return repair(n, e);
         }
         fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), "2")?;
         ip(&[
@@ -374,7 +434,7 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
         limits(&dev, e)?;
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && !reuse {
         stop(n, field(e, "kind")?)
     }
     result

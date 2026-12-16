@@ -234,7 +234,7 @@ impl Manager {
         for e in c["exits"].as_object().unwrap().values() {
             let n = slot(e);
             if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists() {
-                if let Err(err) = engine::start(n, e) {
+                if let Err(err) = engine::restore(n, e) {
                     eprintln!("出口 {n} 未恢复 {err}")
                 }
             } else {
