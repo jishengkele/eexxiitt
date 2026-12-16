@@ -104,9 +104,12 @@ async fn talk(
     );
     let (who, target): (String, String) = serde_json::from_str(msg)?;
     ensure!(who == id, "身份不符");
-    let v = json!({"op":"guest","key":key,"id":id,"ip":ip,"target":target});
+    let test = target
+        .strip_prefix("!test:")
+        .or_else(|| target.strip_prefix("!last:"));
+    let v = json!({"op":"guest","key":key,"id":id,"ip":ip,"target":if test.is_some(){""}else{&target},"test":test,"last":target.starts_with("!last:")});
     let mut r = tokio::task::spawn_blocking(move || queue(v)).await??;
-    if r["ok"] != true {
+    if r["ok"] != true && !r["reason"].is_string() {
         r = json!({"ok":false})
     }
     let body = r.to_string();
@@ -419,7 +422,7 @@ pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, V
             };
             let l=&c["limits"][k];
  let state=if ops::mode(c,k)!="normal"{"维护中"}else if l["manual"]==false{"暂停自选"}else if b["target"]!=k&&!ops::room(c,k,false){"已满"}else{state};
- json!({"name":name,"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
+ json!({"name":name,"ms":reports.get(k).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
         })
         .collect();
     let active = policy::actual(b);

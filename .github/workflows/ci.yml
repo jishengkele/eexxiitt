@@ -13,6 +13,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci && npm run build
         working-directory: web
+      - run: node --experimental-strip-types tests/links.mjs
       - run: test -s Cargo.lock
       - run: cargo fmt --all
       - name: Static guest client

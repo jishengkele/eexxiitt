@@ -64,12 +64,14 @@ function addGroup(){if(!group.value.trim()||!props.selected.length||['__proto__'
 <template v-else>
 <template v-if="page==='分流策略'&&!draft">
 <button @click="edit()">＋ 新建策略</button>
+<section><b>常用模板</b><button class="soft" v-for="[title,dest] in [['禁止访问','block'],['使用入口机','direct'],['指定专线',exits[0]],['主备切换',exits[1]]]" :disabled="!dest" @click="edit();draft.name=title;draft.target=title==='主备切换'?exits[0]:dest;draft.backup=title==='主备切换'?exits[1]:''">{{title}}</button></section>
+<small>模板只会填写草稿，专线预选第一条线路，请核对后再提交。主备需要两条出口。共享 CDN 地址优先使用域名规则，避免把同 IP 的其他应用一同分流。</small>
 <article><table><thead><tr><th>顺序</th><th>名称</th><th>应用</th><th>范围</th><th>动作 / 备用</th><th>启用</th><th>操作</th></tr></thead>
 <tbody><tr v-for="(r,i) in g.rules"><td><button class="soft" :disabled="!i" @click="shift(i,-1)">↑</button> <button class="soft" :disabled="i===g.rules.length-1" @click="shift(i,1)">↓</button></td><td>{{r.name}}</td><td>{{r.apps.length}} 个 · {{r.categories?.length||0}} 类</td><td>{{scopes[r.scope]}}</td><td>{{r.pool?'组 · '+r.pool+' → ':''}}{{label(r.target)}} {{r.backup?' / '+r.backup:''}}</td><td><input type="checkbox" v-model="r.enabled"></td><td><button class="soft" @click="edit(i)">编辑</button> <button class="soft" @click="edit(i,true)">复制</button> <button class="soft" @click="g.rules.splice(i,1)">删除</button></td></tr>
 <tr v-if="!g.rules.length"><td colspan="7">尚无强制策略。新建后可按应用、实例或受保护出口指定动作。</td></tr></tbody></table></article>
 </template>
 <article v-if="draft">
-<h3>1　策略名称与生效范围</h3>
+<h3>1　策略名称与生效范围</h3><p>全部受管实例包含后续自动接管的实例。只想应用到部分客户时请改为指定实例或实例组。</p>
 <section><input v-model="draft.name" maxlength="72" placeholder="策略名称"><select v-model="draft.scope" @change="draft.members=[]"><option v-for="(s,k) in scopes" :value="k">{{s}}</option></select><button class="soft" v-if="draft.scope==='ids'" @click="draft.members=[...selected]">使用实例页已选项</button></section>
 <div class="choices" v-if="members.length"><label v-for="[k,n] in members"><input type="checkbox" v-model="draft.members" :value="k">{{n}}</label></div>
 <h3>2　选择应用 · 已选 {{draft.apps.length}} 个</h3>
@@ -85,7 +87,7 @@ function addGroup(){if(!group.value.trim()||!props.selected.length||['__proto__'
 <article v-if="!draft"><h3>自定义应用</h3><input v-model="custom" placeholder="自定义应用名称"><p>每行一个域名后缀、=精确域名或 CIDR。IPv6 网段仅对双栈实例生效。严格模式不允许通过网段放行。</p><textarea v-model="lines" rows="5" placeholder="example.com"></textarea><section><button @click="addCustom">{{detail.startsWith('user_')?'修改':'新增'}}至草稿</button></section></article>
 </template>
 <article v-if="draft"><h3>3　处理方式</h3><section><select v-if="Object.keys(g.pools).length" v-model="draft.pool" @change="draft.pool&&Object.assign(draft,g.pools[draft.pool])"><option value="">单独指定</option><option v-for="(_,n) in g.pools" :value="n">出口组 · {{n}}</option></select><select :disabled="!!draft.pool" v-model="draft.target" @change="draft.backup=''"><option v-for="t in ['block','direct',...exits]" :value="t">{{label(t)}}</option></select><select v-if="exits.includes(draft.target)" :disabled="!!draft.pool" v-model="draft.backup"><option value="">故障时阻断</option><option v-for="n in exits.filter(x=>x!==draft.target)" :value="n">备用 · {{n}}</option></select></section>
-<section><button @click="save">加入草稿</button><button class="soft" @click="draft=null">取消编辑</button></section></article>
+<h3>4　核对并提交</h3><p>{{scopes[draft.scope]}} · {{draft.apps.length}} 个应用 → {{label(draft.target)}} {{draft.backup? "备用 "+draft.backup:""}}。加入草稿后点击预览影响并保存。</p><section><button @click="save">加入草稿</button><button class="soft" @click="draft=null">取消编辑</button></section></article>
 <article v-if="page==='实例组'"><p>先在实例管理勾选实例，输入组名后保存。使用同名将替换组成员。</p><section><input v-model="group" placeholder="实例组名称"><button :disabled="!selected.length" @click="addGroup">保存 {{selected.length}} 台到草稿</button></section><p v-for="(ids,n) in g.groups">{{n}} · {{ids.length}} 台 <button class="soft" @click="removeGroup(n)">移除</button></p></article>
 <article v-if="page==='出口组'"><p>多个策略可共用一对主备出口。同名保存将同步修改引用它的策略。</p><section><input v-model="poolName" placeholder="出口组名称"><select v-model="primary" @change="standby=''"><option value="">选择主出口</option><option v-for="n in exits" :value="n">{{n}}</option></select><select v-model="standby"><option value="">故障时阻断</option><option v-for="n in exits.filter(n=>n!==primary)" :value="n">{{n}}</option></select><button :disabled="!primary||!poolName.trim()" @click="addPool">保存到草稿</button></section><p v-for="(pool,n) in g.pools">{{n}} · {{pool.target}} / {{pool.backup||'阻断'}} <button class="soft" @click="delete g.pools[n]">移除</button></p></article>
 <article v-if="page==='分流诊断'"><p>按已保存的域名策略计算。实际流量还受 DNS 缓存、连接复用和设备状态影响。</p><section><select v-model="id"><option value="">选择已接管实例</option><option v-for="i in managed" :value="i.id">{{i.project}} / {{i.name}}</option></select><input v-model="domain" placeholder="输入要分析的域名"><button :disabled="!id||!domain||dirty" @click="work(async()=>diag=await props.api('diagnose',{id,domain}))">分析匹配</button></section>

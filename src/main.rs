@@ -7,6 +7,8 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+mod access;
+mod diagnostics;
 mod engine;
 mod guard;
 mod guest;

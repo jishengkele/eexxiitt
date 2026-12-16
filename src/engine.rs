@@ -60,6 +60,35 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
             o["method"] = json!(field(e, "method")?);
             o["password"] = json!(field(e, "password")?)
         }
+        "http" | "https" => {
+            ensure!(e["check_udp"] != true, "HTTP CONNECT 不支持 UDP");
+            o["type"] = json!("http");
+            if e["username"].as_str().is_some_and(|x| !x.is_empty()) {
+                let user = field(e, "username")?;
+                let pass = field(e, "password")?;
+                ensure!(
+                    !user.contains(':') && !user.chars().chain(pass.chars()).any(char::is_control),
+                    "代理凭据格式错误"
+                );
+                o["username"] = json!(user);
+                o["password"] = json!(pass);
+            } else {
+                ensure!(
+                    e["password"].as_str().unwrap_or("").is_empty(),
+                    "请填写代理用户名"
+                );
+            }
+            if kind == "https" {
+                let sni = e["sni"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(field(e, "server")?);
+                ensure!(hostname(sni), "TLS 名称错误");
+                o["tls"] = json!({"enabled":true,"server_name":sni,"insecure":e["insecure"]==true});
+            } else {
+                ensure!(e["insecure"] != true, "HTTP 不使用 TLS");
+            }
+        }
         "socks5" => {
             o["type"] = json!("socks");
             o["version"] = json!("5");
@@ -115,7 +144,9 @@ pub fn wg_port(e: &Value) -> Result<Option<u16>> {
     if e["listen_port"].is_null() {
         return Ok(None);
     }
-    let p = e["listen_port"].as_u64().filter(|v| (1..=65535).contains(v))
+    let p = e["listen_port"]
+        .as_u64()
+        .filter(|v| (1..=65535).contains(v))
         .context("WireGuard 本机监听端口应为 1 到 65535 的整数")?;
     Ok(Some(p as u16))
 }
@@ -126,14 +157,23 @@ fn wg_local_port_is_optional_and_numeric() {
     for value in [1, 48516, 65535] {
         assert_eq!(wg_port(&json!({"listen_port":value})).unwrap(), Some(value));
     }
-    for invalid in [json!(0), json!(-1), json!(65536), json!(1.5), json!("51820"), json!(true)] {
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(65536),
+        json!(1.5),
+        json!("51820"),
+        json!(true),
+    ] {
         assert!(wg_port(&json!({"listen_port":invalid})).is_err());
     }
 }
 
 fn wg(e: &Value, dev: &str) -> Result<()> {
     let port = wg_port(e)?;
-    let listen = port.map(|p| format!("ListenPort = {p}\n")).unwrap_or_default();
+    let listen = port
+        .map(|p| format!("ListenPort = {p}\n"))
+        .unwrap_or_default();
     let dest = (endpoint(e)?, e["port"].as_u64().unwrap() as u16)
         .to_socket_addrs()?
         .next()
@@ -165,7 +205,10 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
     let up = ip(&["link", "set", dev, "mtu", &WG_MTU.to_string(), "up"]);
     if let Some(p) = port {
         up.with_context(|| format!("WireGuard 启动失败，请检查本机 UDP {p} 是否已占用"))?;
-        ensure!(run("wg", &["show", dev, "listen-port"], "")?.trim() == p.to_string(), "WireGuard 监听端口与配置不符");
+        ensure!(
+            run("wg", &["show", dev, "listen-port"], "")?.trim() == p.to_string(),
+            "WireGuard 监听端口与配置不符"
+        );
     } else {
         up?;
     }
@@ -355,6 +398,21 @@ fn policy_precedes_main() {
     for n in 1..=512 {
         assert!(mark(n) < 32766);
     }
+}
+#[test]
+fn connect_tls() {
+    let mut e =
+        json!({"server":"192.0.2.1","port":443,"kind":"https","username":"u","password":"p"});
+    let out = |e: &Value| config(e, 1).unwrap()["outbounds"][0].clone();
+    assert_eq!(out(&e)["tls"]["insecure"], false);
+    e["insecure"] = json!(true);
+    assert_eq!(out(&e)["tls"]["insecure"], true);
+    e["kind"] = json!("http");
+    assert!(config(&e, 1).is_err());
+    e["insecure"] = json!(false);
+    assert!(out(&e)["tls"].is_null());
+    e["check_udp"] = json!(true);
+    assert!(config(&e, 1).is_err());
 }
 #[test]
 fn protocol_scope() {

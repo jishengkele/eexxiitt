@@ -4,7 +4,7 @@ mkdir -p /run/shlii-{panel,exit} /var/lib/shlii-exit
 fake=$(mktemp -d)
 cat > "$fake/incus" <<'EOF'
 #!/bin/bash
-echo '[{"name":"fixture-01","type":"container","config":{"volatile.uuid":"a"},"expanded_devices":{}},{"name":"fixture-02","type":"virtual-machine","config":{"volatile.uuid":"b"},"expanded_devices":{}}]'
+echo '[{"name":"fixture-01","project":"default","type":"container","config":{"volatile.uuid":"a"},"expanded_devices":{}},{"name":"fixture-02","project":"default","type":"virtual-machine","config":{"volatile.uuid":"b"},"expanded_devices":{}}]'
 EOF
 chmod +x "$fake/incus"
 PATH="$fake:$PATH" target/release/shlii-exit daemon &

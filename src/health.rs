@@ -87,26 +87,24 @@ fn trace_at(n: u64, six: bool, secondary: bool) -> Result<Value> {
         url
     };
     let now = std::time::Instant::now();
-    let body = run(
-        "curl",
-        &[
-            "-q",
-            if six { "-6" } else { "-4" },
-            "--fail",
-            "--silent",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "5",
-            "--max-filesize",
-            "4096",
-            "--interface",
-            &format!("if!{dev}"),
-            "--url",
-            &url,
-        ],
-        "",
-    )?;
+    let iface = format!("if!{dev}");
+    let mut args = vec![
+        "-q",
+        if six { "-6" } else { "-4" },
+        "--fail",
+        "--silent",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "5",
+        "--max-filesize",
+        "4096",
+    ];
+    if n != 0 {
+        args.extend(["--interface", iface.as_str()]);
+    }
+    args.extend(["--url", &url]);
+    let body = run("curl", &args, "")?;
     let ip = body
         .lines()
         .find_map(|l| l.strip_prefix("ip="))
@@ -172,7 +170,8 @@ fn udp_at(n: u64, six: bool, other: bool) -> Result<Value> {
 }
 pub fn suite(n: u64, e: &Value, manual: bool) -> Value {
     let six = engine::supports6(e) && (manual || e["check6"] == true);
-    let dns = manual || e["check_udp"] == true;
+    let dns =
+        (manual || e["check_udp"] == true) && !matches!(e["kind"].as_str(), Some("http" | "https"));
     std::thread::scope(|scope| {
         let v6 = six.then(|| scope.spawn(|| trace(n, true)));
         let d4 = dns.then(|| scope.spawn(|| udp(n, false)));

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch,onUnmounted} from 'vue'
-const p=defineProps<{tab:string,status:any,api:any,submit:any,selected:string[],release:any,reidentify:any}>()
-const history=ref<any>({bytes:[],events:[],hits:[]}),name=ref(''),hours=ref(24),search=ref(''),error=ref(''),working=ref(false)
+const p=defineProps<{focus?:string,tab:string,status:any,api:any,submit:any,selected:string[],release:any,reidentify:any}>()
+const history=ref<any>({bytes:[],events:[],hits:[]}),name=ref(''),hours=ref(24),search=ref(p.focus||''),error=ref(''),working=ref(false)
 const edit=ref<any>(),pool=ref(''),weighted=ref(false),rate=ref({seconds:60,hour:10,day:0,...p.status.rate})
 const exits=computed(()=>p.status.exits.filter((e:any)=>[e.name,e.kind,e.state,p.status.limits?.[e.name]?.pool].join(' ').toLowerCase().includes(search.value.toLowerCase())))
 const pools=computed(()=>[...new Set<string>(p.status.exits.map((e:any)=>p.status.limits?.[e.name]?.pool).filter(Boolean))])
@@ -23,6 +23,7 @@ watch([()=>p.tab,hours,name],load,{immediate:true})
 const timer=setInterval(()=>{if(!document.hidden&&!working.value&&!edit.value){p.submit('status');load()}},30000)
 onUnmounted(()=>clearInterval(timer))
 function open(e:any){edit.value={name:e.name,mode:'normal',max:0,reserve:0,weight:1,fail:2,recover:2,manual:true,auto:true,pool:'',to:'block',...p.status.limits?.[e.name]}}
+if(p.focus){const e=p.status.exits.find((x:any)=>x.name===p.focus);if(e)open(e)}
 async function plan(op:string,data:any){
  working.value=true
  try{const r=await p.api(op,{...data,preview:true})
@@ -62,6 +63,7 @@ function exportLog(){
 <section><input v-model="search" placeholder="搜索出口、协议、资源池"><button :disabled="working" @click="check(exits)">检测筛选结果</button></section>
 <article v-if="tab==='资源池'"><b>按资源池批量分配 · 在实例管理中选择受管实例</b><section><select v-model="pool"><option value="">选择池</option><option v-for="n in pools">{{n}}</option></select><select v-model="strategy"><option value="load">按占用率</option><option value="least">最少用户</option><option value="sticky">优先保留现有</option><option value="fixed">指定成员</option></select><select v-if="strategy==='fixed'" v-model="fixed"><option v-for="e in status.exits.filter(e=>status.limits?.[e.name]?.pool===pool)">{{e.name}}</option></select><label v-if="strategy==='load'"><input type="checkbox" v-model="weighted">按权重均衡</label><button :disabled="working||!pool||!selected.length" @click="plan('allocate',{pool,weighted:strategy==='load'&&weighted,strategy,fixed,ids:selected})">预览分配 {{selected.length}} 台</button></section>
 <details><summary>用户切换频率 · 0 不限制</summary><form @submit.prevent="submit('rate',rate)"><label v-for="(s,k) in {seconds:'冷却秒数',hour:'每小时次数',day:'每天次数'}">{{s}}<input required type="number" min="0" max="86400" v-model.number="rate[k]"></label><button>保存</button></form></details></article>
+<p v-if="edit">普通限制只需设置名额。预留名额用于故障接替，权重越大，均衡分配时越容易选中。暂停新增保留现有用户，维护会按下方设置迁移或阻断流量。锁定 IPv4 后若地址变化，需人工解锁。</p>
 <form v-if="edit" @submit.prevent="plan('limits',edit)">
 <b>{{edit.name}}</b><label>资源池名称<input v-model.trim="edit.pool"></label>
 <label v-for="(s,k) in {max:'名额 · 0 不限',reserve:'预留名额',weight:'权重',fail:'连续失败切换次数',recover:'连续成功回切次数'}">{{s}}<input type="number" required min="0" v-model.number="edit[k]"></label>

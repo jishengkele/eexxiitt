@@ -44,7 +44,13 @@ fn query(target: &str) -> Result<Value> {
         "响应验证失败"
     );
     let v: Value = serde_json::from_str(body)?;
-    ensure!(v["ok"] == true, "切换被拒绝，请检查权限或联系管理员");
+    ensure!(
+        v["ok"] == true,
+        "{}",
+        v["reason"]
+            .as_str()
+            .unwrap_or("请求未获准，请检查权限或刷新状态")
+    );
     Ok(v)
 }
 fn label(s: &str) -> &str {
@@ -58,7 +64,9 @@ fn input(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Ok("0".into());
+    }
     Ok(line.trim().to_owned())
 }
 fn main() -> Result<()> {
@@ -69,16 +77,18 @@ fn main() -> Result<()> {
     }
     let op = args.first().map(String::as_str).unwrap_or("");
     ensure!(
-        matches!(op, "" | "list" | "current" | "use")
+        matches!(op, "" | "list" | "current" | "use" | "test")
             && args.len()
                 == if op == "use" {
+                    2
+                } else if op == "test" && args.len() == 2 {
                     2
                 } else if op.is_empty() {
                     0
                 } else {
                     1
                 },
-        "用法：out | out list | out current | out use 编号或名称"
+        "用法：out | out list | out current | out use 编号或名称 | out test [编号、名称或 --all]"
     );
     if op.is_empty() {
         return ui::menu();
@@ -96,6 +106,9 @@ fn main() -> Result<()> {
             "主线路：{}（使用备用）",
             label(v["selected"].as_str().unwrap_or("-"))
         );
+    }
+    if op == "test" {
+        return ui::test(&v, args.get(1).map(String::as_str).unwrap_or(""), false);
     }
     if op == "current" {
         return Ok(());

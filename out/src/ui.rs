@@ -135,7 +135,7 @@ impl Screen {
                 &fit(label(now), self.width - 11)
             )
         );
-        if readonly || rows.is_empty() {
+        if readonly {
             let _ = writeln!(
                 out,
                 "  {}  {}",
@@ -188,6 +188,11 @@ impl Screen {
                 } else {
                     label(name).to_string()
                 };
+                let display = if let Some(ms) = r["ms"].as_u64() {
+                    format!("{display} · {ms}ms")
+                } else {
+                    display
+                };
                 let text = fit(&display, room);
                 let _ = writeln!(
                     out,
@@ -216,13 +221,259 @@ impl Screen {
     }
 }
 
+fn instance_path() {
+    println!("  当前实例实测 · 仅反映此测试域名的策略");
+    let dns = std::net::ToSocketAddrs::to_socket_addrs(&("api.ipify.org", 443)).is_ok();
+    println!("  实例 DNS  {}", if dns { "正常" } else { "未能解析" });
+    for (family, url) in [
+        ("-4", "https://api.ipify.org"),
+        ("-6", "https://api6.ipify.org"),
+    ] {
+        let r = std::process::Command::new("curl")
+            .args([
+                "-q",
+                family,
+                "-fsS",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "5",
+                "--max-filesize",
+                "128",
+                url,
+            ])
+            .output();
+        let Ok(r) = r else {
+            println!("  实例未安装 curl，跳过实例 HTTPS 检查");
+            break;
+        };
+        let ip = String::from_utf8_lossy(&r.stdout)
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .filter(|_| r.status.success());
+        println!(
+            "  IPv{} HTTPS  {}",
+            &family[1..],
+            ip.map(|x| x.to_string()).unwrap_or("未启用或不可达".into())
+        );
+    }
+}
+fn test_one(name: &str, last: bool) -> Result<()> {
+    let start = std::time::Instant::now();
+    let op = if last { "!last:" } else { "!test:" };
+    let r = loop {
+        let v = query(&format!("{op}{name}"))?;
+        if last || (v["pending"] != true && v["busy"] != true) {
+            break v;
+        }
+        ensure!(start.elapsed().as_secs() < 25, "探测排队或超时，请稍后重试");
+        std::thread::sleep(Duration::from_millis(900));
+    };
+    let t = &r["test"];
+    let c = &t["checks"];
+    if !t.is_object() {
+        println!("  {}  暂无近期结果", label(name));
+        return Ok(());
+    }
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .saturating_sub(t["at"].as_u64().unwrap_or_default());
+    println!(
+        "\n  {}  ·  宿主机线路探测  ·  {} 秒前",
+        label(name),
+        elapsed
+    );
+    for (k, title) in [
+        ("tcp4", "IPv4 HTTPS"),
+        ("tcp6", "IPv6 HTTPS"),
+        ("udp4", "IPv4 UDP DNS"),
+        ("udp6", "IPv6 UDP DNS"),
+    ] {
+        if c[k].is_object() {
+            println!(
+                "  {title}  {}  {} ms",
+                c[k]["ip"].as_str().unwrap_or("正常"),
+                c[k]["ms"]
+            )
+        } else if c[k] == false {
+            println!("  {title}  不通或未启用")
+        }
+    }
+    let l = &t["latency"];
+    if let Some(times) = l["ms"].as_array() {
+        let ms: Vec<_> = times.iter().filter_map(Value::as_f64).collect();
+        if ms.is_empty() {
+            println!("  节点未响应延迟探测，请以实际 HTTPS 出网为准")
+        } else {
+            println!(
+                "  入口至节点 {}  {} / 3 次成功，平均 {:.1} ms",
+                l["method"].as_str().unwrap_or("-"),
+                ms.len(),
+                ms.iter().sum::<f64>() / ms.len() as f64
+            );
+            for v in ms {
+                print!("  {v:.1} ms")
+            }
+            println!();
+        }
+    }
+    Ok(())
+}
+pub fn test(v: &Value, raw: &str, last: bool) -> Result<()> {
+    let rows = v["items"].as_array().context("未授权")?;
+    if raw == "--all" {
+        for row in rows {
+            if let Some(n) = row["name"].as_str() {
+                if let Err(e) = test_one(n, last) {
+                    println!("  {} · {}", label(n), e)
+                }
+            }
+        }
+        return Ok(());
+    }
+    let now = v["current"].as_str().unwrap_or("");
+    let n = if raw.is_empty() {
+        now
+    } else if let Ok(i) = raw.parse::<usize>() {
+        rows.get(i.wrapping_sub(1))
+            .and_then(|r| r["name"].as_str())
+            .context("编号无效")?
+    } else {
+        raw
+    };
+    if n == now && !last {
+        instance_path()
+    }
+    if rows.iter().any(|r| r["name"] == n) {
+        test_one(n, last)
+    } else {
+        println!("  当前线路不开放独立探测");
+        Ok(())
+    }
+}
 pub fn menu() -> Result<()> {
+    let mut notice = String::new();
+    loop {
+        let v = query("")?;
+        let screen = Screen::detect();
+        let now = v["current"].as_str().unwrap_or("-");
+        let rows = v["items"].as_array().context("列表不可用")?;
+        let readonly = v["readonly"] == true || rows.is_empty();
+        if readonly {
+            return listing(false);
+        }
+        let header = screen.render(now, rows, false, 0, "");
+        print!(
+            "{}",
+            header
+                .split("出口列表")
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(' ')
+        );
+        println!(
+            "{}可选线路  {} 项\n {}",
+            screen.ink("0", ""),
+            rows.iter().filter(|x| x["up"] == true).count(),
+            screen.divider()
+        );
+        println!(
+            "  {} 当前出口      {} 可用出口\n  {} 切换出口      {} 出口测试",
+            screen.key("1"),
+            screen.key("2"),
+            screen.key("3"),
+            screen.key("4")
+        );
+        let direct = rows
+            .iter()
+            .any(|r| r["name"] == "direct" && r["up"] == true);
+        if direct {
+            println!("  {} 恢复入口机直连", screen.key("5"))
+        }
+        println!(
+            "  {} 刷新          {} 退出\n {}",
+            screen.key("R"),
+            screen.key("0"),
+            screen.divider()
+        );
+        if !notice.is_empty() {
+            println!("  {}", screen.ink("1;93", &notice));
+            notice.clear()
+        }
+        let cmd = input("  请选择操作 › ")?;
+        match cmd.as_str() {
+            "" | "0" | "q" | "Q" => return Ok(()),
+            "r" | "R" => continue,
+            "1" => {
+                println!("  当前出口  {}", label(now));
+                if v["failover"] == true {
+                    println!("  主线路故障，正在使用备用出口")
+                }
+                input("  回车返回 ")?;
+            }
+            "2" | "3" => {
+                if let Err(e) = listing(cmd == "3") {
+                    notice = e.to_string()
+                }
+            }
+            "4" => loop {
+                let choice=input("\n  [1] 当前出口    [2] 指定出口\n  [3] 全部出口    [4] 最近结果    [0] 返回\n  请选择 › ")?;
+                let raw = match choice.as_str() {
+                    "0" | "" => break,
+                    "1" => String::new(),
+                    "2" => {
+                        for (i, r) in rows.iter().enumerate() {
+                            println!("  [{}] {}", i + 1, label(r["name"].as_str().unwrap_or("")))
+                        }
+                        let s = input("  选择编号或名称（0 返回） › ")?;
+                        if s == "0" || s.is_empty() {
+                            continue;
+                        }
+                        s
+                    }
+                    "3" | "4" => "--all".into(),
+                    _ => continue,
+                };
+                println!("  测试不切换当前出口。相同线路 30 秒内复用结果。");
+                if let Err(e) = test(&v, &raw, choice == "4") {
+                    println!("  {e}")
+                }
+                input("  回车返回 ")?;
+            },
+            "5" if direct => {
+                if input("  确认恢复入口机直连？已有连接可能中断 [y/N] ")?.eq_ignore_ascii_case("y")
+                {
+                    notice = query("direct")
+                        .map(|_| "已恢复入口机直连".into())
+                        .unwrap_or_else(|e| e.to_string());
+                }
+            }
+            _ => notice = "无效选项".into(),
+        }
+    }
+}
+fn listing(switch: bool) -> Result<()> {
+    let mut term = String::new();
     let mut page = 0usize;
     let mut notice = String::new();
     loop {
         let v = query("")?;
         let now = v["current"].as_str().unwrap_or("-");
-        let rows = v["items"].as_array().context("列表不可用")?;
+        let list = v["items"].as_array().context("列表不可用")?;
+        let filtered: Vec<_> = list
+            .iter()
+            .filter(|i| {
+                i["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&term)
+            })
+            .cloned()
+            .collect();
+        let rows = &filtered;
         let readonly = v["readonly"] == true || rows.is_empty();
         let screen = Screen::detect();
         let pages = rows.len().div_ceil(screen.size()).max(1);
@@ -230,7 +481,7 @@ pub fn menu() -> Result<()> {
         let prompt = if readonly {
             "选项（回车退出）"
         } else {
-            "输入出口编号"
+            "编号切换 · S 搜索 · 0 返回"
         };
         if v["failover"] == true {
             println!(
@@ -238,12 +489,37 @@ pub fn menu() -> Result<()> {
                 clean(label(v["selected"].as_str().unwrap_or("-")))
             );
         }
-        print!("{}", screen.render(now, rows, readonly, page, &notice));
+        let view = screen.render(now, rows, v["readonly"] == true, page, &notice);
+        print!(
+            "{}",
+            if v["readonly"] == true {
+                view
+            } else {
+                view.replace("退出", "返回")
+            }
+        );
+        if rows.is_empty() && !term.is_empty() {
+            println!("  未找到。输入 S 重新搜索。")
+        }
+        if !switch && !readonly {
+            println!("  输入编号也可切换，或按 T 测试本页指定线路")
+        }
         notice.clear();
         let s = input(&screen.ink("1;96", &format!("\n  > {prompt}  ")))?;
         match s.as_str() {
             "" | "0" => return Ok(()),
             "R" | "r" => continue,
+            "S" | "s" if v["readonly"] != true => {
+                term = input("  关键词（留空清除） › ")?.to_lowercase();
+                page = 0;
+                continue;
+            }
+            "T" | "t" if !readonly => {
+                let n = input("  原列表中的线路名称 › ")?;
+                test(&v, &n, false)?;
+                input("  回车返回 ")?;
+                continue;
+            }
             "P" | "p" if pages > 1 => {
                 page = page.saturating_sub(1);
                 continue;
@@ -280,14 +556,25 @@ pub fn menu() -> Result<()> {
             clean(label(now)),
             screen.ink("1;92", &clean(label(target)))
         );
-        let confirm = input("  确认切换？[Y/n] ")?;
+        let confirm = input("  已有连接可能中断，确认切换？[Y/n] ")?;
         if !matches!(confirm.to_ascii_lowercase().as_str(), "" | "y" | "yes") {
             notice = "已取消切换。".into();
             continue;
         }
         match query(target) {
-            Ok(_) => notice = format!("切换成功  {}", clean(label(target))),
-            Err(_) => notice = "切换失败，请刷新后重试。".into(),
+            Ok(_) => {
+                println!("  ✓ 切换成功  {}", clean(label(target)));
+                match input("  [1] 测试当前出口  [2] 继续切换  [0] 返回 › ")?.as_str()
+                {
+                    "1" => {
+                        test(&query("")?, "", false)?;
+                        input("  回车返回 ")?;
+                    }
+                    "2" => continue,
+                    _ => return Ok(()),
+                }
+            }
+            Err(e) => notice = e.to_string(),
         }
     }
 }

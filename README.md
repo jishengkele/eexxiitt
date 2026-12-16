@@ -19,11 +19,50 @@
 curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/latest/download/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh
 ```
 
-本次灰度如需固定到 v0.6.2，使用以下命令。
+本次灰度如需固定到 v0.7.0，使用以下命令。
 
 ```bash
-curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/download/v0.6.2/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh v0.6.2
+curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/download/v0.7.0/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh v0.7.0
 ```
+
+## 三步开放用户自助出口
+
+在宿主机执行 `shliiexit` 选择 1，用 SSH 终端提供的一次性令牌登录临时 HTTPS 面板。
+
+1. **落地出口**　粘贴节点链接并解析，核对名称、用途、服务器及端口。也可以手动填写。先点「测试连接」，再保存。测试会临时创建线路并检查实际出网。
+2. **同步与授权**　选择 Incus 项目或全部项目。普通出租场景可选「开放全部普通出口」，保留入口机直连，勾选新实例自动继承。默认使用入口直连。点击「预览影响」核对数量，再「保存并立即同步」。
+3. **实例管理**　刷新查看安装结果。客户在实例内输入 `out` 选择 3 切换、4 测试。应用分流始终由管理员设置。
+
+首次安装只预装只读客户端。**升级不会自动扩大现有授权**。原先的按项目自动接管继续有效，直到保存新策略。需要把原有手动配置纳入继承时，勾选「将原有手动授权和已管理实例改为继承」并核对预览。手动禁用和隔离优先，已禁用实例需显式恢复继承。若当前出口不在新列表内，先补选或迁移。单独授权会覆盖继承。
+
+| 开放方式 | 保存后的行为 |
+| --- | --- |
+| 全部普通出口 | 已继承实例可选现有及以后新增的普通出口。新增线路不会强制用户切换 |
+| 仅开放指定出口 | 只开放勾选列表，新线路需要另行勾选 |
+| 仅应用分流 | 继承实例无自助权限，保留现有路由，新实例默认直连 |
+| 暂不开放 | 撤回继承的切换权限，停用新增自动接管，保留现有绑定与分流。需要停用落地时请另行迁移 |
+
+新接管实例纯直连且未配置 DNS 和分流时保留原生双栈。普通落地可能限制主动 IPv6。需要双栈、主备、严格访问控制或 CIDR 时点击 **展开高级管理**。请先在单台验证，严格白名单可能阻断未匹配流量。切换默认出口不会绕过应用分流。
+
+## 链接导入及测试
+
+每行一条，最多 50 条。单条回填可编辑表单，批量逐条保存，成功项保留、失败项单独显示。解析由浏览器本地完成。名称从 `#` 后提取并规整为英文、数字、点、下划线或短横线，保存前可改名。下列仅为格式示例，不含可用凭据。
+
+```text
+ss://BASE64_METHOD_AND_PASSWORD@node.example:8388#ss-01
+socks5://user:password@node.example:1080#socks-01
+vless://00112233-4455-6677-8899-aabbccddeeff@node.example:443?type=ws&security=tls&sni=node.example&host=node.example&path=%2Fws#ws-01
+wg://PRIVATE_KEY@node.example:51820?publickey=PUBLIC_KEY&address=10.0.0.2%2F32#wg-01
+http://user:password@node.example:8080#http-01
+https://node.example:443#https-01
+https://192.0.2.1:443?insecure=1#lab-only
+```
+
+- SS 支持常用 SIP002、旧式整体 Base64 和 SS2022 多段密钥。手动填写从下拉框选择算法。SOCKS5 兼容 `socks://`、`sk5://` 以及 Base64 用户名密码。VLESS 支持无 TLS 的 TCP 和 WS + TLS。WireGuard 支持上述字段及手动填写，链接中的特殊字符请用百分号编码。
+- HTTP、HTTPS 使用 CONNECT，仅支持 TCP，不适合作为依赖 UDP 的出口。HTTP 到代理的凭据不受 TLS 保护。HTTPS 默认验证服务器证书，支持 `sni`。显式指定 `insecure=1` 会跳过证书身份校验，仍使用 TLS，存在代理冒充和凭据泄露风险。
+- 普通出口可对用户开放。分流专用用于应用策略。管理员专用不出现在客户选择列表。替换时重新提供凭据，新线路会先验证再接替原配置。
+- 选择 **分流管理**，选常用模板、范围、应用和去向，加入草稿后预览并保存。共享 CDN 地址优先用域名规则。私有 DNS、缓存和长连接可能影响实际匹配。
+- `out test` 额外检查当前实例的 DNS 与 HTTPS，实例内缺少 curl 时跳过本机 HTTPS。指定出口用宿主机独立隧道，测试不会切换用户默认出口。节点延迟优先采样 ICMP，TCP 节点无响应时尝试连接配置端口。节点延迟、HTTPS 请求耗时、UDP DNS 是不同指标。相同线路 30 秒内共享结果，最多同时探测 4 条，最近结果保留约 5 分钟。
 
 ## 管理与检查
 
@@ -33,7 +72,7 @@ shliiexit doctor
 shliiexit
 ```
 
-### 宿主机交互菜单 · v0.6.2
+### 宿主机交互菜单 · v0.7.0
 
 通过 SSH 输入 `shliiexit` 或 `shlii`。首页显示版本、主机架构、服务状态、实例与出口统计。选择 `2` 查看面板状态，按回车即可返回继续操作。带参数的命令仍执行一次后退出。
 
@@ -67,6 +106,7 @@ SHLII_IP=127.0.0.1 shliiexit web 36589 --minutes 30
 | `shliiexit sync` | 立即检查实例、客户端及路由 |
 | `shliiexit backup` | 备份核心配置到 `/var/lib/shlii-exit/backups/`，含凭据，需妥善保管 |
 | `out` / `out list` / `out current` | 在实例内打开菜单、查看线路或当前出口 |
+| `out test` / `out test 2` / `out test --all` | 测试当前、指定或全部开放线路 |
 | `out use 2` | 在已授权实例中选择列表第 2 项 |
 
 建议先用一台测试实例核对直连、指定出口、DNS、SSH 映射和重启恢复，再逐步增加实例。新建实例需要等待网络和 Agent 就绪。客户端缺失后自动复查约需两分钟，文件冲突、实例离线和隔离可能阻止安装。
@@ -77,7 +117,7 @@ SHLII_IP=127.0.0.1 shliiexit web 36589 --minutes 30
 shliiexit update
 ```
 
-更新到指定版本可执行 `shliiexit update v0.6.2`。老版本安装器如不支持新版文件清单，请直接重新运行上方固定版本安装命令。部署会自动备份已有核心数据库并重启控制器，建议在维护窗口操作。跨版本回退需要匹配的程序和数据库备份，请勿直接降级。
+更新到指定版本可执行 `shliiexit update v0.7.0`。老版本安装器如不支持新版文件清单，请直接重新运行上方固定版本安装命令。部署会自动备份已有核心数据库并重启控制器，建议在维护窗口操作。跨版本回退需要匹配的程序和数据库备份，请勿直接降级。
 
 ## 一键卸载
 

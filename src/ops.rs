@@ -192,6 +192,7 @@ pub fn inherit(c: &mut Value) -> Result<()> {
         for (n, l) in limits.as_object().into_iter().flatten() {
             if exits[n].is_object()
                 && exits[n]["dedicated"] != true
+                && exits[n]["admin"] != true
                 && l["pool"] != ""
                 && pools.contains(&l["pool"])
                 && !allowed.contains(&json!(n))
@@ -232,6 +233,7 @@ pub fn allocate(
             if l["pool"] != pool
                 || l["auto"] == false
                 || e["dedicated"] == true
+                || e["admin"] == true
                 || mode(c, n) != "normal"
                 || b["dual"] == true && !engine::supports6(e)
                 || !room(c, n, false) && b["target"] != *n

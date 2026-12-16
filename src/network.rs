@@ -69,7 +69,7 @@ fn rules(cfg: &Value) -> Result<String> {
             let name = n.as_str().context("授权出口无效")?;
             ensure!(
                 name == "direct"
-                    || (slot(&cfg["exits"][name]) > 0 && cfg["exits"][name]["dedicated"] != true),
+                    || (slot(&cfg["exits"][name]) > 0 && access::public(&cfg["exits"][name])),
                 "自助出口已删除或为专用出口"
             );
         }
@@ -352,6 +352,7 @@ impl Manager {
                     eprintln!("紧急隔离失败 {e}");
                 }
             }
+            access::sync(&mut c, rows, None)?;
             if let Some(project) = old["enroll"]["project"].as_str() {
                 for row in rows
                     .iter()
@@ -826,6 +827,7 @@ impl Manager {
                 | "release_hold"
                 | "reidentify"
                 | "enroll"
+                | "access"
         ) {
             if self
                 .db
@@ -861,6 +863,9 @@ impl Manager {
             auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
             "无权操作"
         );
+        if let Some(n) = v["test"].as_str() {
+            return diagnostics::request(old, id, n, v["last"] == true);
+        }
         if v["target"] == "" {
             return Ok(guest::reply(&old, id, &self.reports));
         }
@@ -889,7 +894,7 @@ impl Manager {
         );
         if t != "direct" {
             ensure!(
-                exits.get(t).is_some_and(|e| e["dedicated"] != true
+                exits.get(t).is_some_and(|e| access::public(e)
                     && health::state(e, self.reports.get(t)) != "故障"
                     && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e))).exists()),
                 "出口不可用"
@@ -1070,21 +1075,40 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
                 guard::release(&mut c, &v)?;
                 apply(&c)?;
             }
+            "access" => {
+                let rows = list()?;
+                let report = access::sync(&mut c, rows.as_array().unwrap(), Some(&v))?;
+                if report["conflicts"] == 0 {
+                    ops::validate(&old, &c)?;
+                    rules(&c)?;
+                }
+                if v["preview"] == true {
+                    return Ok(report);
+                }
+                ensure!(
+                    v["confirm"] == report && report["conflicts"] == 0,
+                    "同步范围已变化或当前出口不在授权内，请重新预览"
+                );
+                ops::refresh(&mut c);
+                ops::validate(&old, &c)?;
+                apply(&c)?;
+            }
             "enroll" => {
+                ensure!(c["access"].is_null(), "请使用同步与授权管理");
                 if v["enabled"] == true {
                     let project = field(&v, "project")?;
                     let target = field(&v, "target")?;
@@ -1106,8 +1130,29 @@ impl Manager {
                 let inventory = list()?;
                 for id in ids {
                     let id = id.as_str().context("身份错误")?;
-                    let b = &old["bindings"][id];
                     ensure!(!c["holds"][id].is_object(), "实例网络隔离中");
+                    if !old["bindings"][id].is_object() && !allowed.is_empty() {
+                        let row = inventory
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|r| r["id"] == id)
+                            .context("找不到实例")?;
+                        ensure!(
+                            guard::ready(row) && guard::risk(row, &old["roster"][id]).is_none(),
+                            "实例未就绪或网络异常"
+                        );
+                        let mut new = row.clone();
+                        new["target"] = json!("direct");
+                        new["native"] = json!(true);
+                        new["rules"] = json!([]);
+                        c["bindings"][id] = new;
+                    }
+                    let b = c["bindings"][id].clone();
+                    if let Some(b) = c["bindings"][id].as_object_mut() {
+                        b.remove("inherit");
+                        b.remove("paused");
+                    }
                     c["excluded"][id] = json!(allowed.is_empty());
                     if allowed.is_empty() {
                         if let Some(clients) = c["clients"].as_object_mut() {
@@ -1123,17 +1168,21 @@ impl Manager {
                         inventory.as_array().unwrap().iter().any(|i| i["id"] == id
                             && i["status"] == "Running"
                             && guard::ready(i)
-                            && guard::risk(i, b).is_none()
+                            && guard::risk(i, &b).is_none()
                             && i["ip"] == b["ip"]
                             && i["mac"] == b["mac"]
                             && i["name"] == b["name"]),
                         "实例网络已变化，请同步"
                     );
-                    guest::address(field(b, "bridge")?)?;
+                    guest::address(field(&b, "bridge")?)?;
                     c["clients"][id] = json!({"key":hex::encode(rand::random::<[u8;32]>()),"allowed":allowed,"explicit":allowed,"subscriptions":v["subscriptions"]});
                 }
                 ops::inherit(&mut c)?;
-                rules(&c)?;
+                if c["bindings"] != old["bindings"] {
+                    apply(&c)?
+                } else {
+                    rules(&c)?;
+                }
             }
             "guest" | "batch" => {
                 let single = [v.clone()];
@@ -1156,7 +1205,17 @@ impl Manager {
                     if op == "guest" && result.is_err() {
                         return result;
                     }
-                    answers.push(result.unwrap_or(json!({"ok":false})));
+                    answers.push(result.unwrap_or_else(|e| {
+                        let reason = match e.to_string().as_str() {
+                            "切换频率超限" => "切换过于频繁，请等待冷却或联系管理员检查配额",
+                            "出口名额已满" => "出口已满，请选择其他线路",
+                            "出口实际检测未通过" => "实际出网检测失败，保留原出口",
+                            "出口暂停分配" | "禁止自选" => "该线路已暂停分配",
+                            "实例已变化" => "实例网络发生变化，请联系管理员",
+                            _ => "操作未完成，请刷新列表或联系管理员",
+                        };
+                        json!({"ok":false,"reason":reason})
+                    }));
                 }
                 if c != old {
                     ops::refresh(&mut c);
@@ -1252,7 +1311,7 @@ impl Manager {
                 guest::sync(&self.read()?, true);
                 return Ok(json!({"ok":true}));
             }
-            "create" | "replace" => {
+            "create" | "replace" | "trial" => {
                 ensure!(
                     valid(name) && !matches!(name, "block" | "direct"),
                     "无效的出口名称"
@@ -1277,7 +1336,7 @@ impl Manager {
 
                     remove = Some((slot(previous), field(previous, "kind")?));
                 } else {
-                    ensure!(!exits.contains_key(name), "出口名称重复");
+                    ensure!(op == "trial" || !exits.contains_key(name), "出口名称重复");
                 }
                 let n = (1..=512)
                     .find(|n| !exits.values().any(|e| slot(e) == *n))
@@ -1304,7 +1363,37 @@ impl Manager {
                     e["check6"] != true || engine::supports6(&e),
                     "双栈检测需要配置隧道 IPv6"
                 );
+                if op != "trial" {
+                    ensure!(!(e["dedicated"] == true && e["admin"] == true), "用途冲突");
+                    ensure!(
+                        e["dedicated"] != true
+                            || !old["bindings"]
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|b| b["target"] == name || b["backup"] == name),
+                        "分流专用出口不能作为实例主备，请先迁移"
+                    );
+                    let mut check = c.clone();
+                    check["exits"][name] = e.clone();
+                    access::refresh(&mut check)?;
+                    for (id, b) in check["bindings"].as_object().unwrap() {
+                        ensure!(
+                            b["inherit"] != true
+                                || !old["clients"][id].is_object()
+                                || check["clients"][id].is_object(),
+                            "仍有用户选择该出口，请先迁移"
+                        );
+                    }
+                    rules(&check)?;
+                    c = check;
+                }
                 engine::start(n, &e)?;
+                if op == "trial" {
+                    let report = health::suite(n, &e, false);
+                    engine::stop(n, field(&e, "kind")?);
+                    return Ok(json!({"ok":health::passes(&e,&report),"checks":report}));
+                }
                 if (e["monitor"] == true
                     || e["ddns"] == true
                     || e["check6"] == true
@@ -1328,6 +1417,14 @@ impl Manager {
             }
             "delete" => {
                 ensure!(
+                    !old["bindings"].as_object().unwrap().values().any(|b| [
+                        "target", "backup", "home", "standby"
+                    ]
+                    .iter()
+                    .any(|k| b[*k] == name)),
+                    "仍有实例引用，请先迁移默认和备用出口"
+                );
+                ensure!(
                     ops::mode(&old, name) == "normal"
                         && !old["limits"]
                             .as_object()
@@ -1341,6 +1438,7 @@ impl Manager {
                 }
                 let e = exits.get(name).context("未知出口")?;
                 c["exits"].as_object_mut().unwrap().remove(name);
+                access::refresh(&mut c)?;
                 ops::inherit(&mut c)?;
                 rules(&c)?;
                 remove = Some((slot(e), field(e, "kind")?));
@@ -1419,6 +1517,8 @@ impl Manager {
                     | "bind"
                     | "policy"
                     | "replace"
+                    | "access"
+                    | "clients"
                     | "guest"
                     | "govern"
                     | "release_hold"
@@ -1445,7 +1545,15 @@ impl Manager {
         }
         if matches!(
             op,
-            "limits" | "allocate" | "govern" | "bind" | "dns" | "default" | "guest" | "replace"
+            "limits"
+                | "allocate"
+                | "govern"
+                | "bind"
+                | "dns"
+                | "default"
+                | "guest"
+                | "replace"
+                | "access"
         ) {
             guest::refresh_resolvers(&old, &c);
         }
@@ -1457,6 +1565,10 @@ impl Manager {
                 | "clients"
                 | "bind"
                 | "enroll"
+                | "access"
+                | "create"
+                | "replace"
+                | "delete"
                 | "release_hold"
                 | "reidentify"
                 | "default"
