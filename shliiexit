@@ -111,7 +111,7 @@ def overview():
     for section,entries in [
         ('Web 面板',['开启管理面板','查看面板状态','关闭面板','解除 IP 封禁']),
         ('实例与出口',['查看实例概况','查看落地出口','同步实例与路由','检查并修复 out']),
-        ('系统维护',['环境诊断','服务管理','配置备份','查看运行日志','检查与更新','卸载程序'])]:
+        ('系统维护',['环境诊断','服务管理','配置备份','查看运行日志','检查与更新','彻底卸载'])]:
         print(ink('\n  '+section))
         start={'Web 面板':1,'实例与出口':5,'系统维护':9}[section]
         for offset,item in enumerate(entries):
@@ -324,7 +324,7 @@ def check_update():
         return
     def update():
         impact()
-        confirm('更新会备份配置并重启控制器，继续？')
+        confirm('更新会重启控制器，成功后清理升级备份，继续？')
         run(cli,'update',tag)
         os.execl(cli,cli)
     return {'1':('更新到 '+tag,update)}
@@ -381,7 +381,32 @@ uninstall)
  flock -n 8 || { echo '安装或卸载正在进行'; exit 1; }
  [[ -f $dir/VERSION && -f /var/lib/shlii-exit/state.db && ! -L $dir ]] || { echo '安装不完整，请先检查'; exit 1; }
  python3 -I - "$mode" <<'PY'
-import concurrent.futures, json, os, pathlib, sqlite3, subprocess, sys
+import concurrent.futures, grp, json, os, pathlib, pwd, shutil, sqlite3, subprocess, sys
+root=pathlib.Path('/var/lib/shlii-exit')
+def checked_root():
+    info=root.lstat()
+    if root.resolve()!=root or not root.is_dir() or info.st_uid!=0 or info.st_mode & 0o022:
+        sys.exit("数据目录路径、所有者或权限异常，停止卸载")
+    if (root/'state.db').is_symlink() or not (root/'state.db').is_file():
+        sys.exit("配置数据库路径异常，停止卸载")
+    for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():
+        mount=line.split()[4]
+        if mount==str(root) or mount.startswith(str(root)+'/'):
+            sys.exit("数据目录内存在挂载点，停止卸载")
+    return info.st_dev,info.st_ino
+identity=checked_root()
+def panel_owner():
+    marker=pathlib.Path('/usr/local/lib/shlii-exit/panel-owner')
+    if not marker.is_file() or marker.is_symlink():return False
+    try:
+        user=pwd.getpwnam('shlii-panel')
+        group=grp.getgrnam('shlii-panel')
+    except KeyError:return False
+    return (user.pw_uid>0 and user.pw_gid==group.gr_gid and group.gr_gid>0
+        and marker.read_text().strip()==f'{user.pw_uid}:{user.pw_gid}'
+        and user.pw_shell=='/usr/sbin/nologin' and not group.gr_mem
+        and not any(u.pw_gid==group.gr_gid and u.pw_name!=user.pw_name for u in pwd.getpwall()))
+
 def call(*args,check=True):
     return subprocess.run(args,check=check,capture_output=True,text=True,timeout=90)
 def state():
@@ -391,12 +416,13 @@ cfg=state()
 rows=json.loads(call("incus","list","--all-projects","-f","json").stdout)
 print("Shlii Exit · 实例 %d，出口 %d，绑定 %d，隔离 %d" % (len(rows),len(cfg["exits"]),len(cfg["bindings"]),len(cfg.get("holds") or {})))
 print("卸载会停止服务、移除专用规则和可核验的在线实例 out。受管流量可能恢复宿主机直连，隔离和分流将失效。")
-print("保留 /var/lib/shlii-exit 数据及备份，重装会重新读取。不会删除 Incus 实例或端口映射。",flush=True)
+print("确认后将永久删除 /var/lib/shlii-exit 下的配置、凭据、统计和全部备份，包括手动备份。重装从空配置开始。")
+print("将移除可核验的专用面板账户。不会删除 Incus 实例或端口映射，不会启动停机实例。",flush=True)
 if sys.argv[1]=="--dry-run": sys.exit(0)
 with open("/dev/tty") as tty:
     print("输入 UNINSTALL 确认卸载，其他输入取消：",end="",flush=True)
     if tty.readline().strip()!="UNINSTALL": sys.exit("已取消")
-subprocess.run(["/usr/local/bin/shliiexit","backup"],check=True)
+if checked_root()!=identity:sys.exit("数据目录已变化，请重新预览")
 call("systemctl","stop","shlii-panel","shlii-catalog.timer","shlii-catalog","shlii-exit","shlii-boot")
 if state()!=cfg:
     call("systemctl","start","shlii-exit","shlii-catalog.timer")
@@ -449,25 +475,37 @@ def clean(r):
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     skipped=list(filter(None,pool.map(clean,rows)))
 if skipped:print("以下实例已停机、无法访问或文件不匹配，未确认清理，请复查：",", ".join(skipped))
+if checked_root()!=identity:sys.exit("数据目录发生变化，未删除数据")
+if panel_owner():
+    call("userdel","shlii-panel")
+    try:group=grp.getgrnam("shlii-panel")
+    except KeyError:pass
+    else:
+        if not group.gr_mem:call("groupdel","shlii-panel")
+else:
+    print("未确认面板账户为程序专用，跳过账户删除。")
+shutil.rmtree(root)
 PY
  [[ $mode == confirm ]] || exit 0
  rm -f /etc/systemd/system/{shlii-exit,shlii-boot,shlii-panel,shlii-proxy@,shlii-catalog}.service /etc/systemd/system/shlii-catalog.timer
  systemctl daemon-reload
  if [[ $(readlink /usr/local/bin/shlii || :) == shliiexit ]];then rm -f /usr/local/bin/shlii;fi
- rm -f "$dir"/{VERSION,SHA256SUMS,out,sing-box,install.sh,catalog.py,apps.json,V2FLY-LICENSE.txt} /usr/local/bin/{shliiexit,shlii-exit}
+ rm -f "$dir"/{panel-owner,VERSION,SHA256SUMS,out,sing-box,install.sh,catalog.py,apps.json,V2FLY-LICENSE.txt} /usr/local/bin/{shliiexit,shlii-exit}
  rmdir "$dir" 2>/dev/null || :
- echo 'Shlii Exit 已卸载。保留配置、统计、备份和 shlii-panel 系统账户。'
+ echo 'Shlii Exit 已卸载，宿主机配置、统计和程序内备份已清除。'
  exit;;
 backup)
+ [[ ! -L /var/lib/shlii-exit && ! -L /var/lib/shlii-exit/backups && ! -L /var/lib/shlii-exit/state.db ]] || exit 1
  install -d -m700 /var/lib/shlii-exit/backups
- python3 - <<'PY'
-import sqlite3,datetime,os
+ python3 -I - "${2:-}" <<'PY'
+import sqlite3,datetime,os,sys
 root='/var/lib/shlii-exit/'
-dest=root+'backups/'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ.db')
+prefix='upgrade-' if sys.argv[1]=='--upgrade' else 'manual-'
+dest=root+'backups/'+prefix+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ.db')
 with sqlite3.connect('file:'+root+'state.db?mode=ro',uri=True) as src, sqlite3.connect(dest) as db:
  src.backup(db)
  assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
-print('含敏感凭据，请妥善保管',dest)
+print('升级临时备份，成功后自动清理' if prefix=='upgrade-' else '含敏感凭据，请妥善保管',dest)
 PY
  exit;;
 sync) echo '{"op":"sync"}' | shlii-exit rpc; exit;;

@@ -19,9 +19,10 @@ fi
 dir=/usr/local/lib/shlii-exit
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+[[ ! -L $dir && ! -L /var/lib/shlii-exit && ! -L /var/lib/shlii-exit/backups && ! -L /var/lib/shlii-exit/state.db ]] || { echo '安装目录或数据库不应为符号链接';exit 1; }
 install -d -m755 "$dir"
 if [[ -f /var/lib/shlii-exit/state.db ]]; then
- bash shliiexit backup
+ bash shliiexit backup --upgrade
 fi
 version=1.14.9
 name=sing-box-$version-linux-amd64
@@ -33,11 +34,31 @@ if [[ ! -x $dir/sing-box ]] || ! "$dir/sing-box" version | grep '^sing-box versi
  install -Dm755 "$tmp/$name/sing-box" "$dir/sing-box.new"
  mv "$dir/sing-box.new" "$dir/sing-box"
 fi
-id shlii-panel &>/dev/null || useradd -r -U -M -s /usr/sbin/nologin shlii-panel
+record_panel_owner() {
+ printf '%s:%s\n' "$(id -u shlii-panel)" "$(id -g shlii-panel)" >"$tmp/panel-owner"
+ install -m600 "$tmp/panel-owner" "$dir/panel-owner"
+}
+if ! id shlii-panel &>/dev/null; then
+ useradd -r -U -M -s /usr/sbin/nologin shlii-panel
+ record_panel_owner
+elif [[ ! -e $dir/panel-owner && -f $dir/VERSION && -f /etc/systemd/system/shlii-panel.service ]] &&
+ grep -qx 'User=shlii-panel' /etc/systemd/system/shlii-panel.service &&
+ grep -qx 'Group=shlii-panel' /etc/systemd/system/shlii-panel.service &&
+ grep -Eq '^shlii-panel:x:[1-9][0-9]{0,2}:[1-9][0-9]{0,2}::/home/shlii-panel:/usr/sbin/nologin$' /etc/passwd; then
+ # Legacy installers did not record the system account they created.
+ record_panel_owner
+elif [[ ! -e $dir/panel-owner ]]; then
+ # Never claim an existing third-party account on the next upgrade.
+ printf 'external\n' >"$tmp/panel-owner"
+ install -m600 "$tmp/panel-owner" "$dir/panel-owner"
+fi
 install -d -m700 /var/lib/shlii-exit
 files=(/usr/local/bin/{shlii-exit,shliiexit,shlii} "$dir"/{install.sh,VERSION,SHA256SUMS,out,catalog.py,apps.json,V2FLY-LICENSE.txt} /etc/systemd/system/{shlii-exit,shlii-panel,shlii-proxy@,shlii-catalog,shlii-boot}.service /etc/systemd/system/shlii-catalog.timer)
 for path in "${files[@]}"; do
- if [[ -e $path || -L $path ]]; then cp -a --parents "$path" "$tmp"; fi
+ if [[ -e $path || -L $path ]]; then
+   mkdir -p "$tmp${path%/*}"
+   cp -aT "$path" "$tmp$path"
+ fi
 done
 rollback() {
  trap - ERR
@@ -158,11 +179,23 @@ EOF
 systemctl daemon-reload
 systemctl enable shlii-exit shlii-boot
 systemctl restart shlii-exit
+deadline=$((SECONDS+60))
 for i in {1..60}; do
- if [[ -S /run/shlii-exit/control ]] && systemctl is-active --quiet shlii-exit; then
+ (( SECONDS < deadline )) || break
+ if [[ -S /run/shlii-exit/control ]] && systemctl is-active --quiet shlii-exit &&
+    printf '{"op":"status"}\n' | timeout 35 /usr/local/bin/shlii-exit rpc 2>/dev/null | python3 -c 'import json,sys;sys.exit("v"+str(json.load(sys.stdin).get("version"))!=sys.argv[1])' "$tag" 2>/dev/null; then
    install -m644 VERSION SHA256SUMS "$dir/"
    systemctl enable --now shlii-catalog.timer
    trap - ERR
+   python3 -I - <<'PY'
+from pathlib import Path
+import re
+root=Path('/var/lib/shlii-exit/backups')
+if root.is_dir() and not root.is_symlink():
+    for f in root.iterdir():
+        if re.fullmatch(r'upgrade-[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.db',f.name) and not f.is_symlink() and f.is_file():
+            f.unlink()
+PY
    echo "已安装 Shlii Exit $tag，执行 shliiexit 进入管理菜单"
    exit 0
  fi

@@ -17,6 +17,10 @@ with tempfile.TemporaryDirectory() as tmp:
         for prefix in ['/usr/local/', '/etc/systemd/', '/var/lib/shlii-exit', '/run/shlii-', '/etc/shlii-out.key']:
             data=data.replace(prefix,tmp+prefix)
         path.write_text(data.replace('/dev/tty',tmp+'/confirmation'))
+    # The test socket models service readiness. Return the packaged version on status.
+    script(pkg/'shlii-exit-linux-amd64', """read -r request
+test "$1" = rpc
+echo "{\\"version\\":\\"${QA_VERSION:-$(sed 's/^v//' "$QA/release/VERSION")}\\"}" """)
     manifest=pkg/'SHA256SUMS'
     manifest.write_text(''.join(hashlib.sha256((pkg/n).read_bytes()).hexdigest()+'  '+n+'\n'
                                 for n in [row.split()[1] for row in manifest.read_text().splitlines()]))
@@ -25,6 +29,8 @@ with tempfile.TemporaryDirectory() as tmp:
     script(r/'mock/curl','url=${@: -3:1}; cp "$QA/release/${url##*/}" "${@: -1}"')
     script(r/'mock/systemctl','echo "$*" >> "$QA/units"; if [[ $1 == show ]]; then echo ActiveState=inactive; fi')
     script(r/'mock/id','exit 0')
+    for tool in ['userdel','groupdel','useradd']:
+        script(r/'mock'/tool,'exit 99')
     script(r/'mock/ip','exit 1')
     script(r/'mock/nft','if [[ $1 == list ]];then echo "table inet shlii_exit";echo "table inet incus";else cat > "$QA/rules";fi')
     script(r/'mock/incus',"""if [[ $1 == list ]];then echo '[{"name":"qa","status":"Running"}]';else bash -c "${@: -1}";fi""")
@@ -65,10 +71,40 @@ with tempfile.TemporaryDirectory() as tmp:
         web(str(occupied.getsockname()[1]),'--minutes','10',ok=False)
     print('PASS panel automatic range, boundaries, exhaustion, custom port and occupied port')
     db=r/'var/lib/shlii-exit/state.db'
-    with sqlite3.connect(db) as c:
-        c.execute('create table state(id primary key,data text)')
-        c.execute('insert into state values(1,?)',('{"exits":{},"bindings":{}}',))
-    run(cli,'update',(pkg/'VERSION').read_text().strip())
+    def seed():
+        with sqlite3.connect(db) as c:
+            c.execute('create table state(id primary key,data text)')
+            c.execute('insert into state values(1,?)',('{"exits":{},"bindings":{}}',))
+        (db.parent/'metrics.db').write_text('metrics')
+        (db.parent/'leases.db').write_text('leases')
+        (db.parent/'1.json').write_text('{}')
+    seed()
+    saved=db.read_bytes()
+    run(cli,'backup')
+    backups=db.parent/'backups'
+    manual,=backups.glob('manual-*.db')
+    legacy=backups/'20261216T105715.016211Z.db'
+    shutil.copyfile(manual,legacy)
+    assert (lib/'panel-owner').read_text().strip()=='external'
+    unrelated=backups/'notes.txt'
+    unrelated.write_text('keep')
+    tag=(pkg/'VERSION').read_text().strip()
+    # Force a real update instead of the no-change shortcut.
+    (lib/'SHA256SUMS').write_text('prior release')
+    os.environ['QA_VERSION']='0.0.0'
+    script(r/'mock/sleep','exit 0')
+    run(cli,'update',tag,ok=False)
+    del os.environ['QA_VERSION']
+    assert list(backups.glob('upgrade-*.db')) and db.read_bytes()==saved and legacy.exists()
+    assert (lib/'SHA256SUMS').read_text()=='prior release'
+    run(cli,'update',tag)
+    assert db.read_bytes()==saved and (db.parent/'metrics.db').read_text()=='metrics'
+    assert not list(backups.glob('upgrade-*.db')) and manual.exists() and unrelated.exists()
+    assert legacy.exists()
+    print('PASS failed update keeps recovery copy, successful update cleans temporary backups')
+    external=r/'external'
+    external.write_text('unrelated')
+    (db.parent/'link').symlink_to(external)
     def snapshot():
         return {str(path.relative_to(r)):hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in r.rglob('*') if path.is_file() and path.name!='confirmation'}
@@ -86,12 +122,14 @@ with tempfile.TemporaryDirectory() as tmp:
         (r/'confirmation').write_text('UNINSTALL\n')
         run(cli,'uninstall')
         assert out.exists()!=managed and key.exists()!=managed
-        assert db.exists() and not cli.exists() and not (r/'usr/local/bin/shlii').is_symlink()
+        assert not db.parent.exists() and not cli.exists() and not (r/'usr/local/bin/shlii').is_symlink()
         assert (r/'rules').read_text().strip()=='delete table inet shlii_exit'
-        assert list(db.parent.glob('backups/*.db'))
+        assert external.read_text()=='unrelated'
         if not managed:
             lib.mkdir(exist_ok=True)
             script(lib/'sing-box','echo "sing-box version 1.14.9"')
             run('bash',pkg/'install.sh')
+            assert not db.exists() and not backups.exists()
+            seed()
     listener.close()
-    print('PASS install, update, preview, cancellation, ownership checks, backup and uninstall')
+    print('PASS install, update, preview, cancellation, ownership, backup cleanup, purge and fresh reinstall')
