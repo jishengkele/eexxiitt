@@ -172,6 +172,34 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
     }
     c["roster"] = Value::Object(roster);
 }
+fn reset_route(c: &mut Value, id: &str) {
+    if let Some(b) = c["bindings"].get_mut(id).and_then(Value::as_object_mut) {
+        for key in ["held", "redirect", "backup", "failed_over"] {
+            b.remove(key);
+        }
+        b.insert("target".into(), json!("direct"));
+        b.insert("native".into(), json!(true));
+    }
+    c["excluded"][id] = json!(true);
+    if let Some(clients) = c["clients"].as_object_mut() {
+        clients.remove(id);
+    }
+}
+
+#[test]
+fn release_never_resumes_previous_exit() {
+    let mut c = json!({"bindings":{"x":{"held":true,"target":"a","backup":"b","redirect":"c","failed_over":true,"ip":"10.0.0.2"}},"clients":{"x":{"allowed":["a"]}}});
+    reset_route(&mut c, "x");
+    assert_eq!(
+        c["bindings"]["x"],
+        json!({"target":"direct","native":true,"ip":"10.0.0.2"})
+    );
+    assert_eq!(c["excluded"]["x"], true);
+    assert!(c["clients"]["x"].is_null());
+    reset_route(&mut c, "unbound");
+    assert!(c["bindings"].get("unbound").is_none());
+}
+
 pub fn release(c: &mut Value, v: &Value) -> Result<()> {
     let inv = list()?;
     let ids = v["ids"].as_array().context("请选择实例")?;
@@ -190,9 +218,7 @@ pub fn release(c: &mut Value, v: &Value) -> Result<()> {
             "主网卡或额外地址仍异常，请先修复网络"
         );
         c["holds"].as_object_mut().unwrap().remove(id);
-        if let Some(b) = c["bindings"][id].as_object_mut() {
-            b.remove("held");
-        }
+        reset_route(c, id);
         c["roster"][id] = row.clone();
     }
     Ok(())
@@ -278,10 +304,27 @@ pub fn intervene(c: &mut Value, v: &Value) -> Result<()> {
 
 // Independent of app maps, DNS state, and the target exit being operational.
 pub fn emergency(c: &Value) -> Result<()> {
+    address_watch::protect(c)
+}
+pub fn install_gate(c: &Value) -> Result<()> {
     let mut entries = std::collections::BTreeSet::new();
+    let mut replies = String::new();
     for (id, b) in c["bindings"].as_object().into_iter().flatten() {
         if b["held"] != true {
             continue;
+        }
+        // At forward, reverse NAT has restored the guest address. Stop in-flight
+        // replies from the egress TUN too, without blocking incoming SSH.
+        if let (Some(bridge), Some(ip)) = (
+            b["bridge"].as_str(),
+            b["ip"]
+                .as_str()
+                .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()),
+        ) {
+            if crate::network::valid(bridge) {
+                replies +=
+                    &format!("iifname \"sle*\" oifname \"{bridge}\" ip daddr {ip} counter drop\n");
+            }
         }
         for row in [b, &c["roster"][id]] {
             let Some(mac) = row["mac"].as_str() else {
@@ -297,13 +340,16 @@ pub fn emergency(c: &Value) -> Result<()> {
             }
         }
     }
-    gate("shlii_emergency", entries)
+    gate("shlii_emergency", entries, &replies)
 }
-fn gate(table: &str, macs: std::collections::BTreeSet<String>) -> Result<()> {
+fn gate(table: &str, macs: std::collections::BTreeSet<String>, replies: &str) -> Result<()> {
     let mut text = format!("add table inet {table}\ndelete table inet {table}\n");
     if !macs.is_empty() {
         let keys = macs.into_iter().collect::<Vec<_>>().join(", ");
         text+=&format!("table inet {table} {{\nchain stop {{ type filter hook prerouting priority -149; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\nether saddr {{ {keys} }} counter drop\n}}\n}}\n");
+    }
+    if !replies.is_empty() {
+        text+=&format!("add chain inet {table} returning {{ type filter hook forward priority -149; policy accept; }}\ntable inet {table} {{ chain returning {{\n{replies}}}\n}}\n");
     }
     run("nft", &["-f", "-"], &text)?;
     Ok(())
@@ -329,10 +375,10 @@ pub fn boot() -> Result<()> {
         );
         macs.insert(mac.to_owned());
     }
-    gate("shlii_boot", macs)
+    gate("shlii_boot", macs, "")
 }
 pub fn boot_done() -> Result<()> {
-    gate("shlii_boot", Default::default())
+    gate("shlii_boot", Default::default(), "")
 }
 
 #[test]

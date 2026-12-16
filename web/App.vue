@@ -70,7 +70,7 @@ function reidentify(id:string){
    submit('reidentify',{ids:[id],confirm:{[id]:{ip:row.ip,ip6:row.ip6??null,bridge:row.bridge,mac:row.mac}}})
  }
 }
-function release(id:string){if(confirm('确认已复核网络？恢复原有绑定并重新安装只读 out。'))submit('release_hold',{ids:[id]})}
+function release(id:string){if(confirm('确认已复核网络？恢复入口机直连并重新安装只读 out。自助切换需重新授权。'))submit('release_hold',{ids:[id]})}
 function clients(clear=false){
  if(confirm((clear?'撤销权限并保留只读菜单':'保存单独权限并更新 out，未管理的实例将纳入管理，应用策略也会生效')+' · '+selected.value.length+' 台？'))submit('clients',{ids:selected.value,allowed:clear?[]:allowed.value,subscriptions:clear?[]:subscriptions.value})
 }

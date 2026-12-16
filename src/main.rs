@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 mod access;
+mod address_watch;
 mod diagnostics;
 mod doh;
 mod engine;
@@ -41,6 +42,7 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
 fn list() -> Result<Value> {
     let raw = run("incus", &["list", "--format=json", "--all-projects"], "")?;
     let rows: Vec<Value> = serde_json::from_str(&raw)?;
+    address_watch::inventory(&rows);
     let mut all = vec![];
     for i in rows {
         let cfg = &i["config"];
@@ -120,6 +122,7 @@ fn serve() -> Result<()> {
     fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
     let mut probe = std::time::Instant::now() + Duration::from_secs(15);
     let mut last = std::time::Instant::now();
+    address_watch::start();
     loop {
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {
@@ -130,11 +133,12 @@ fn serve() -> Result<()> {
         // Poll a single borrowed listener. No descriptor ownership is transferred.
         let wait = probe
             .saturating_duration_since(std::time::Instant::now())
-            .min(Duration::from_secs(10).saturating_sub(last.elapsed()))
+            .min(Duration::from_millis(100))
             .as_millis()
             .max(1);
         let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
-        if last.elapsed() >= Duration::from_secs(10) {
+        let changed = last.elapsed() >= Duration::from_millis(250) && address_watch::changed();
+        if changed || last.elapsed() >= Duration::from_secs(10) {
             if let Err(e) = manager.reconcile() {
                 eprintln!("同步异常 {e}")
             }

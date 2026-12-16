@@ -1,10 +1,10 @@
-Shlii Exit v0.7.4 · Linux amd64 · out v0.4.1
+Shlii Exit v0.7.5 · Linux amd64 · out v0.4.1
 
-**升级或卸载前，请先把需要长期保留的备份复制到 /var/lib/shlii-exit 目录之外。**
+- 已接管的 LXC 实例新增异常地址时，控制器通过宿主机网络状态变化触发单实例复核。确认异常后提前下发隔离规则并清理 out，保留周期性全量巡检。虚拟机继续使用全量巡检。
+- 隔离时同时丢弃落地隧道返回该实例的 IPv4 流量。已有连接可能显示超时或断开，客户端收到错误的时间取决于应用。
+- 管理员复核解除后，默认出口改回入口机直连，清除旧的主备和维护重定向选择，只读 out 需重新授权才能切换。管理员配置的分流策略仍适用。
+- 修复无出口绑定的隔离实例解除时可能出现的 IP 字段错误。
 
-- 执行 `shliiexit update` 会保留当前配置。升级验证通过后，自动清理升级备份和旧版纯时间戳备份，包含旧版手动创建的同名格式备份。升级失败时保留已生成的恢复副本。
-- 新版手动备份带有 `manual-` 前缀，升级时保留。
-- 确认执行 `shliiexit uninstall` 将永久删除程序数据、配置、统计和目录内全部备份，并清理可确认归属的专用面板账号。重新安装将从空配置开始。
-- 卸载保留 Incus 实例和端口映射。离线、不可访问或文件不匹配的实例可能残留 out，请查看卸载提示。
+已有版本执行 `shliiexit update`。升级成功会清理旧版纯时间戳及升级临时备份，请提前将需要保留的历史备份移出程序数据目录。
 
-[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.4/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.4/docs/operations.md)
+[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.5/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.5/docs/operations.md)

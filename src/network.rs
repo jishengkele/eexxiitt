@@ -50,7 +50,7 @@ fn verify_pin(n: u64, e: &Value, pin: &Value) -> Result<()> {
 fn slot(v: &Value) -> u64 {
     v["slot"].as_u64().unwrap_or_default()
 }
-fn valid(s: &str) -> bool {
+pub(crate) fn valid(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 48
         && s.bytes()
@@ -311,6 +311,7 @@ impl Manager {
         {
             let inventory = list()?;
             let rows = inventory.as_array().unwrap();
+            address_watch::merge(&mut c);
             guard::scan(&mut c, rows);
             metrics::sample(&c, rows);
             for (id, h) in c["holds"].as_object().into_iter().flatten() {
@@ -347,6 +348,7 @@ impl Manager {
                 c["pending_rules"] = json!(true);
                 self.db
                     .execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
+                address_watch::committed(&c);
                 guest::sync(&c, false);
                 if let Err(e) = result {
                     eprintln!("紧急隔离失败 {e}");

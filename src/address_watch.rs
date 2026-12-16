@@ -1,0 +1,179 @@
+//! LXC only. Kernel snapshots are wake-up hints, never authorization evidence.
+//! Incus is still authoritative, including for VMs and unavailable procfs.
+use crate::{guard, guest, run, DATA};
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static PENDING: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Default::default);
+static TARGETS: LazyLock<Mutex<HashMap<u32, Value>>> = LazyLock::new(Default::default);
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hasher},
+    io::Read,
+    sync::{LazyLock, Mutex},
+};
+
+static WATCH: LazyLock<Mutex<HashMap<u32, Option<u64>>>> = LazyLock::new(Default::default);
+
+fn snapshot(pid: u32) -> Option<u64> {
+    let mut h = DefaultHasher::new();
+    let mut buf = [0u8; 4096];
+    let mut found = false;
+    for file in ["fib_trie", "if_inet6"] {
+        let Ok(f) = std::fs::File::open(format!("/proc/{pid}/net/{file}")) else {
+            continue;
+        };
+        let mut f = f.take(65536);
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            h.write(&buf[..n]);
+        }
+        found = true;
+    }
+    found.then(|| h.finish())
+}
+
+pub fn inventory(rows: &[Value]) {
+    let mut watch = WATCH.lock().unwrap();
+    let mut next = HashMap::new();
+    let mut targets = HashMap::new();
+    for row in rows {
+        if row["type"] != "container" || row["status"] != "Running" {
+            continue;
+        }
+        if let Some(pid) = row["state"]["pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 1)
+        {
+            targets.insert(pid,json!({"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
+            next.insert(pid, watch.remove(&pid).unwrap_or_else(|| snapshot(pid)));
+        }
+    }
+    *watch = next;
+    *TARGETS.lock().unwrap() = targets;
+}
+
+pub fn changed() -> bool {
+    DIRTY.swap(false, Ordering::AcqRel)
+}
+
+// The main controller is the sole writer. Keep the early gate until its
+// durable hold is committed, even when a full inventory is already in flight.
+fn include(c: &mut Value, pending: &HashMap<String, Value>) {
+    for (id, h) in pending {
+        if c["bindings"][id].is_object() {
+            c["bindings"][id]["held"] = json!(true);
+            if !c["holds"][id].is_object() {
+                c["holds"][id] = h.clone();
+            }
+        }
+    }
+}
+#[test]
+fn pending_hold_survives_stale_inventory_without_creating_a_binding() {
+    let mut c = json!({"bindings":{"x":{"target":"a"}},"holds":{}});
+    let h = json!({"reason":"extra interface"});
+    let pending = HashMap::from([("x".to_owned(), h.clone()), ("gone".to_owned(), h.clone())]);
+    include(&mut c, &pending);
+    assert_eq!(c["holds"]["x"], h);
+    assert_eq!(c["bindings"]["x"]["held"], true);
+    assert!(c["bindings"].get("gone").is_none());
+    assert!(c["holds"].get("gone").is_none());
+}
+
+pub fn protect(c: &Value) -> Result<()> {
+    let p = PENDING.lock().unwrap();
+    let mut tmp = c.clone();
+    include(&mut tmp, &p);
+    guard::install_gate(&tmp)
+}
+pub fn merge(c: &mut Value) {
+    include(c, &PENDING.lock().unwrap())
+}
+pub fn committed(c: &Value) {
+    PENDING
+        .lock()
+        .unwrap()
+        .retain(|id, _| !c["holds"][id].is_object() && c["bindings"][id].is_object());
+}
+fn verify(pid: u32, t: &Value) -> Result<()> {
+    let (Some(id), Some(name), Some(project)) =
+        (t["id"].as_str(), t["name"].as_str(), t["project"].as_str())
+    else {
+        return Ok(());
+    };
+    if !crate::network::valid(name) || !crate::network::valid(project) {
+        return Ok(());
+    }
+    let uri = format!("/1.0/instances/{name}/state?project={project}");
+    let state: Value = serde_json::from_str(&run("incus", &["query", &uri], "")?)?;
+    if state["pid"] != pid {
+        return Ok(());
+    }
+    let mut pending = PENDING.lock().unwrap();
+    if pending.contains_key(id) {
+        return Ok(());
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        format!("{DATA}/state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let raw: String = db.query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
+    let mut c: Value = serde_json::from_str(&raw)?;
+    let b = &c["bindings"][id];
+    if !b.is_object() || b["held"] == true || b["name"] != name || b["project"] != project {
+        return Ok(());
+    }
+    let mut row = json!({"id":id,"name":name,"project":project,"mac":b["mac"],"bridge":b["bridge"],"port":b["port"],"status":"Running"});
+    guard::observe(
+        &mut row,
+        &state["network"],
+        &json!({"ipv4.address":b["ip"]}),
+    );
+    let Some(reason) = row["risk"].as_str() else {
+        return Ok(());
+    };
+    let previous = json!({"ip":b["ip"],"mac":b["mac"],"bridge":b["bridge"],"target":b["target"]});
+    pending.insert(
+        id.into(),
+        json!({"reason":reason,"previous":previous,"observed":row,"at":crate::health::stamp()}),
+    );
+    include(&mut c, &pending);
+    guard::install_gate(&c)?;
+    drop(pending);
+    DIRTY.store(true, Ordering::Release);
+    guest::remove(&row)?;
+    Ok(())
+}
+pub fn start() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut jobs = Vec::new();
+        {
+            let mut watch = WATCH.lock().unwrap();
+            let targets = TARGETS.lock().unwrap();
+            for (&pid, prev) in watch.iter_mut() {
+                let now = snapshot(pid);
+                if *prev != now {
+                    *prev = now;
+                    if let Some(t) = targets.get(&pid) {
+                        jobs.push((pid, t.clone()));
+                    }
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            for (pid, t) in jobs {
+                if let Err(e) = verify(pid, &t) {
+                    eprintln!("地址快速复核失败 {e}");
+                }
+            }
+            DIRTY.store(true, Ordering::Release);
+        }
+    });
+}
