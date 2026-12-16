@@ -19,10 +19,10 @@
 curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/latest/download/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh
 ```
 
-本次灰度如需固定到 v0.7.1，使用以下命令。
+本次灰度如需固定到 v0.7.2，使用以下命令。
 
 ```bash
-curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/download/v0.7.1/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh v0.7.1
+curl -fsSL --retry 3 https://github.com/jishengkele/eexxiitt/releases/download/v0.7.2/install.sh -o /root/shliiexit-install.sh && bash /root/shliiexit-install.sh v0.7.2
 ```
 
 ## 三步开放用户自助出口
@@ -80,7 +80,7 @@ shliiexit doctor
 shliiexit
 ```
 
-### 宿主机交互菜单 · v0.7.1
+### 宿主机交互菜单 · v0.7.2
 
 通过 SSH 输入 `shliiexit` 或 `shlii`。首页显示版本、主机架构、服务状态、实例与出口统计。选择 `2` 查看面板状态，按回车即可返回继续操作。带参数的命令仍执行一次后退出。
 
@@ -125,7 +125,7 @@ SHLII_IP=127.0.0.1 shliiexit web 36589 --minutes 30
 shliiexit update
 ```
 
-更新到指定版本可执行 `shliiexit update v0.7.1`。老版本安装器如不支持新版文件清单，请直接重新运行上方固定版本安装命令。部署会自动备份已有核心数据库并重启控制器，建议在维护窗口操作。跨版本回退需要匹配的程序和数据库备份，请勿直接降级。
+更新到指定版本可执行 `shliiexit update v0.7.2`。老版本安装器如不支持新版文件清单，请直接重新运行上方固定版本安装命令。部署会自动备份已有核心数据库并重启控制器，建议在维护窗口操作。跨版本回退需要匹配的程序和数据库备份，请勿直接降级。
 
 ## 一键卸载
 
