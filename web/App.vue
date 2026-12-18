@@ -4,7 +4,7 @@ import {watch} from 'vue'
 import Capabilities from './Capabilities.vue'
 import Access from './Access.vue'
 import Import from './Import.vue'
-import {methods,validName,nameHelp} from './links'
+import {methods,validName,nameHelp,describeTrial} from './links'
 const focus=ref(''),advanced=ref(false),page=ref(1),filter=ref('全部'),exitQuery=ref(''),kindFilter=ref('全部用途'),stateFilter=ref('全部状态'),detail=ref<any>(),trial=ref(''),hideGuide=ref(false)
 const sections:any={'日常管理':['运行总览','落地出口','同步与授权','实例管理','分流管理'],'运行监控':['健康中心','网络异常','流量统计'],'高级管理':['资源池','维护管理'],'系统':['操作记录','使用帮助']}
 const help:Record<string,string>={
@@ -25,7 +25,7 @@ function add(){go('落地出口');replacing.value=false;name.value='';form.value
 function fill(r:any){
  if(!replacing.value)name.value=r.name
  const prev=form.value||{}
- form.value={...r.exit,...(replacing.value?{admin:prev.admin,dedicated:prev.dedicated,protected:prev.protected,mbps:prev.mbps,down_mbps:prev.down_mbps,monitor:prev.monitor,ddns:prev.ddns,aaaa:prev.aaaa,check6:prev.check6,doh:r.exit.kind==='socks5'&&prev.doh,check_udp:!['http','https'].includes(r.exit.kind)&&prev.check_udp}: {})}
+ form.value={...r.exit,...(replacing.value?{admin:prev.admin,dedicated:prev.dedicated,protected:prev.protected,mbps:prev.mbps,down_mbps:prev.down_mbps,monitor:prev.monitor,ddns:prev.ddns,aaaa:prev.aaaa,check6:prev.check6,doh:r.exit.kind==='socks5'&&(prev.kind!=='socks5'||prev.doh===true),check_udp:!['http','https'].includes(r.exit.kind)&&prev.check_udp}: {})}
 }
 const usage=(e:any)=>e.dedicated?'分流专用':e.admin?'管理员专用':'普通出口'
 const filteredExits=computed(()=>status.value.exits.filter((e:any)=>[e.name,e.server,e.kind].join(' ').toLowerCase().includes(exitQuery.value.toLowerCase())&&(kindFilter.value==='全部用途'||usage(e)===kindFilter.value)&&(stateFilter.value==='全部状态'||e.state===stateFilter.value)))
@@ -36,7 +36,7 @@ function visible(r:any){const s=status.value;return filter.value==='全部'||(fi
 async function tryNode(){
  if(name.value&&!validName(name.value)){msg.value=nameHelp;return}
  busy.value=true;trial.value='正在创建临时线路并验证实际 HTTPS 出网…'
- try{const r=await api('trial',{name:name.value||'trial',exit:form.value});trial.value=r.ok?'✓ 测试通过 · '+r.checks.tcp4.ip+' · '+r.checks.tcp4.ms+' ms':r.checks?.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'}
+ try{const r=await api('trial',{name:name.value||'trial',exit:form.value});trial.value=describeTrial(form.value,r)}
  catch(e:any){trial.value=e.message}finally{busy.value=false}
 }
 async function inherit(){
@@ -244,13 +244,14 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button v-if="!form" @click="add">＋ 添加落地（手动填写）</button>
 <form v-else @submit.prevent="save" autocomplete="off"><p v-if="replacing" class="wide">只改名称时点击「仅保存名称」，无需重填凭据。替换线路请保留原名并重新填写凭据。</p>
 <label>名称<input v-model.trim="name" placeholder="例如 🇭🇰 香港家宽" :title="nameHelp" required><button v-if="replacing&&name!==original" type="button" :disabled="busy||!name" @click="renameExit">仅保存名称</button></label>
-<label>协议<select v-model="form.kind" @change="form={kind:form.kind,method:'aes-256-gcm',path:'/',mbps:form.mbps||0,down_mbps:form.down_mbps,admin:form.admin,dedicated:form.dedicated,protected:form.protected,monitor:true}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
+<label>协议<select v-model="form.kind" @change="form={kind:form.kind,doh:form.kind==='socks5',method:'aes-256-gcm',path:'/',mbps:form.mbps||0,down_mbps:form.down_mbps,admin:form.admin,dedicated:form.dedicated,protected:form.protected,monitor:true}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
 <label>出口用途<select :value="usage(form)" @change="form.dedicated=$event.target.value==='分流专用';form.admin=$event.target.value==='管理员专用'"><option>普通出口</option><option>分流专用</option><option>管理员专用</option></select></label><label><input type="checkbox" v-model="form.protected"> 受保护家宽（匹配同类分流策略）</label>
 <label>服务器<input v-model.trim="form.server" required></label><label>端口<input type="number" min="1" max="65535" v-model.number="form.port" required></label>
 <p v-if="form.kind==='ss'&&form.method==='none'" class="warn">none 不加密，请确认线路用途。</p><label v-if="form.kind==='ss'">SS 加密方式<select v-model="form.method"><option v-for="m in methods">{{m}}</option></select></label>
 <template v-if="form.kind==='https'"><label>TLS 域名（可选）<input v-model.trim="form.sni" placeholder="默认使用服务器地址"></label><label class="warn"><input type="checkbox" v-model="form.insecure"> 跳过证书校验（存在冒充风险）</label></template>
 <p v-if="['http','https'].includes(form.kind)">HTTP CONNECT 仅支持 TCP。HTTP 到代理端的凭据为明文，建议使用 HTTPS。</p>
-<label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.doh">通过 SOCKS5 使用加密 DNS（适合 UDP 不通的线路）</label>
+<label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.doh">通过 SOCKS5 使用加密 DNS（新增默认开启，可关闭）</label>
+<p class="warn" v-if="form.kind==='socks5'&&!form.doh">已关闭加密 DNS。如果线路不支持 UDP，可能出现 IP 能访问但域名无法解析的情况。</p>
 <p v-if="['http','https'].includes(form.kind)||form.kind==='socks5'&&form.doh">普通 DNS 请求通过当前落地加密解析。默认使用 Cloudflare，失败时尝试 Google。不会回退到入口直连。<span v-if="form.kind!=='socks5'">仅支持 TCP，不支持游戏等普通 UDP 流量。</span></p>
 <label v-if="form.kind==='socks5'"><input type="checkbox" v-model="form.udp_peer">UDP 使用 SOCKS5 服务器地址（仅用于中继与服务器同 IP 的节点）</label>
 <label v-if="['socks5','http','https'].includes(form.kind)">用户名（可选）<input v-model="form.username"></label>

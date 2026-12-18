@@ -1,10 +1,9 @@
-Shlii Exit v0.7.7 · Linux amd64 · out v0.4.2
+Shlii Exit v0.7.8 · Linux amd64 · out v0.4.2
 
-- 手动创建、导入、编辑和重命名支持简繁中文、英文、数字、普通空格、点、短横线、下划线、中英文圆括号、方括号、【】和地区旗帜。最多 48 个 Unicode 码点，每面旗帜占两个码点。
-- 链接备注在本地解码。单条及批量导入会避开已有和同批重名，自动添加 -2、-3 等后缀。超长备注会截短，请在保存前核对。
-- 在「编辑 / 替换」选择「仅保存名称」可保留线路、凭据、用户授权和分流引用。原有历史记录仍使用原名称。
-- out 支持中文名称显示、搜索、切换和测试，窄屏截断保留完整旗帜。含空格的名称在命令行中请加引号，例如 `out use '🇭🇰 香港家宽（独享）'`。
+- 手动新建、单条及批量导入 SOCKS5 默认开启加密 DNS（DoH），可逐条关闭。
+- 升级保留已有节点的 DNS 设置。编辑已有 SOCKS5 时，解析替换链接也会保留原选择。
+- 测试连接分别显示 TCP、UDP DNS 和加密 DNS 的结果。TCP 可用但 UDP DNS 失败时，可尝试开启加密 DNS。此设置不提供其他 UDP 转发能力。
 
-执行 `shliiexit update` 更新。控制器会巡检在线实例并更新受管客户端。升级成功后清理旧版纯时间戳及升级临时备份，重要历史备份请提前移出程序数据目录。
+执行 `shliiexit update` 更新。升级成功后清理旧版纯时间戳及升级临时备份，重要历史备份请提前移出程序数据目录。
 
-[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.7/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.7/docs/operations.md)
+[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.8/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.8/docs/operations.md)

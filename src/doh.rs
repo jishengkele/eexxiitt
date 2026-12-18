@@ -8,6 +8,44 @@ use std::{
     time::Instant,
 };
 
+// Only default newly submitted SOCKS5 exits. Persisted legacy entries
+// without a doh flag keep their original DNS behavior, including on DDNS refresh.
+pub fn prepare(e: &mut Value, previous: Option<&Value>) -> Result<()> {
+    if e["kind"] == "socks5" {
+        if let Some(flag) = e.get("doh") {
+            ensure!(flag.is_boolean(), "加密 DNS 开关必须是布尔值");
+        } else if previous.is_none_or(|old| old["kind"] != "socks5") {
+            e["doh"] = json!(true);
+        } else if let Some(flag) = previous.and_then(|old| old.get("doh")) {
+            e["doh"] = flag.clone();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn default_only_for_new_socks() {
+    let legacy = json!({"kind":"socks5"});
+    assert!(!needed(&legacy));
+    let mut new = legacy.clone();
+    prepare(&mut new,None).unwrap();
+    assert!(needed(&new));
+    for old in [legacy.clone(),new.clone(),json!({"kind":"socks5","doh":false})] {
+        let mut replacement = legacy.clone();
+        prepare(&mut replacement,Some(&old)).unwrap();
+        assert_eq!(replacement,old);
+    }
+    let mut disabled=json!({"kind":"socks5","doh":false});
+    prepare(&mut disabled,None).unwrap();
+    assert!(!needed(&disabled));
+    prepare(&mut disabled,Some(&new)).unwrap();
+    assert!(!needed(&disabled));
+    assert!(prepare(&mut json!({"kind":"socks5","doh":"false"}),None).is_err());
+    let mut ss=json!({"kind":"ss"});
+    prepare(&mut ss,None).unwrap();
+    assert!(!needed(&ss));
+}
+
 pub fn needed(e: &Value) -> bool {
     matches!(e["kind"].as_str(), Some("http" | "https"))
         || (e["kind"] == "socks5" && e["doh"] == true)

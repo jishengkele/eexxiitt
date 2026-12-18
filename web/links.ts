@@ -38,6 +38,14 @@ export function uniqueName(base:string,taken:Set<string>){
  taken.add(name)
  return name
 }
+export function describeTrial(exit:any,result:any){
+ const c=result.checks||{}
+ const line=result.ok?'✓ 测试通过 · '+c.tcp4.ip+' · '+c.tcp4.ms+' ms':c.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'
+ if(exit.kind!=='socks5')return line
+ const state=(v:any)=>v?v.ms+' ms':v===false?'未通过':'未检测'
+ const tip=c.tcp4&&c.udp4===false&&!exit.doh?' · 建议开启加密 DNS':''
+ return line+' · TCP '+state(c.tcp4)+' · UDP DNS '+state(c.udp4)+' · 加密 DNS '+(exit.doh?state(c.doh):'已关闭')+tip
+}
 export function parseLink(input:string,index=1,taken=new Set<string>()){
  const [raw,fragment]=split(input.trim(),'#')
  const [scheme,data]=split(raw,'://')
@@ -60,6 +68,7 @@ export function parseLink(input:string,index=1,taken=new Set<string>()){
  const port=Number(address![2]||(kind==='https'?443:kind==='http'?80:0))
  requireValue(port>0&&port<=65535,'请提供有效端口')
  const e:any={server,port,kind,monitor:true,mbps:0}
+ if(kind==='socks5')e.doh=true
  if(kind==='ss'||kind==='socks5'||kind==='http'||kind==='https'){
   if(user){
    const plain=user.includes(':')?user:decode(user)

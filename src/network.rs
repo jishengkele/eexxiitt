@@ -1417,6 +1417,7 @@ impl Manager {
                     .context("出口数量超限")?;
                 let mut e = v["exit"].clone();
                 ensure!(e.is_object(), "出口参数错误");
+                doh::prepare(&mut e, if op == "replace" { exits.get(name) } else { None })?;
                 if e["kind"] == "wg" {
                     if let Some(p) = engine::wg_port(&e)? {
                         ensure!(!exits.values().any(|x| x["kind"] == "wg" && x["listen_port"] == p as u64),
@@ -1464,7 +1465,7 @@ impl Manager {
                 }
                 engine::start(n, &e)?;
                 if op == "trial" {
-                    let report = health::suite(n, &e, false);
+                    let report = health::suite(n, &e, e["kind"] == "socks5");
                     engine::stop(n, field(&e, "kind")?);
                     return Ok(json!({"ok":health::passes(&e,&report),"checks":report}));
                 }

@@ -1,4 +1,4 @@
-import {parseLink,methods,validName} from '../web/links.ts'
+import {parseLink,methods,validName,describeTrial} from '../web/links.ts'
 import assert from 'node:assert/strict'
 const parse=x=>parseLink(x).exit
 const b=x=>Buffer.from(x).toString('base64url')
@@ -33,5 +33,10 @@ assert.equal(parseLink('http://host#'+'港'.repeat(47)+'🇭🇰').name,'港'.re
 assert.equal(parseLink('http://host#'+'日'.repeat(48),1,new Set(['日'.repeat(48)])).name,'日'.repeat(46)+'-2')
 for(const n of ['🇭','香港/1','禁止出网','a\u202eb','a\nb','日'.repeat(49)])assert(!validName(n))
 assert(validName('𠮷'.repeat(48)))
+for(const scheme of ['socks','socks5','sk5'])assert.equal(parse(scheme+'://host:99').doh,true)
+assert.equal(parse('http://host').doh,undefined)
+const checks={tcp4:{ms:10,ip:'192.0.2.1'},udp4:false}
+assert.match(describeTrial({kind:'socks5',doh:false},{ok:true,checks}),/建议开启加密 DNS/)
+assert.doesNotMatch(describeTrial({kind:'socks5',doh:true},{ok:true,checks:{...checks,doh:{ms:9}}}),/建议开启/)
 assert.equal(methods.length,18)
 console.log('PASS link import and invalid parameters')

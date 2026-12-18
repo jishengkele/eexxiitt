@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {ref} from 'vue'
-import {parseLink,validName,nameHelp} from './links'
+import {parseLink,validName,nameHelp,describeTrial} from './links'
 const p=defineProps<{api:Function,submit:Function,status:any,replacing:boolean}>()
 const emit=defineEmits(['fill','sync'])
 const raw=ref(''),rows=ref<any[]>([]),busy=ref(false),usage=ref('normal'),error=ref('')
@@ -27,7 +27,7 @@ async function batch(test:boolean){
    r.state='处理中…'
    try{
     const result=await p.api(test?'trial':'create',payload(r))
-    r.saved=!test;r.state=test?(result.ok?'测试通过':'出网失败'):'已保存'
+    r.saved=!test;r.state=test?describeTrial(r.exit,result):'已保存'
     if(!test)delete r.exit
    }catch(e:any){r.state=e.message}
  }
@@ -42,7 +42,7 @@ async function batch(test:boolean){
 <section><button @click="parse" :disabled="busy||!raw.trim()">解析链接</button><button class="soft" @click="raw='';rows=[];error=''" :disabled="busy">清空</button>
 <select v-if="!replacing" v-model="usage" :disabled="busy"><option value="normal">普通出口</option><option value="app">分流专用</option><option value="admin">管理员专用</option></select></section>
 <p class="warn">{{error}}</p>
-<table v-if="rows.length"><tbody><tr v-for="(r,i) in rows"><td>{{i+1}}</td><td v-if="r.error">{{r.error}}</td><template v-else><td><input v-model.trim="r.name" :disabled="busy||r.saved"></td><td>{{r.exit?.kind}} {{r.exit?.server}} <b class="warn" v-if="r.exit?.insecure">不校验证书</b></td><td>{{r.state}}</td></template><td><button class="soft" :disabled="busy" @click="rows.splice(i,1)">移除</button></td></tr></tbody></table>
+<table v-if="rows.length"><tbody><tr v-for="(r,i) in rows"><td>{{i+1}}</td><td v-if="r.error">{{r.error}}</td><template v-else><td><input v-model.trim="r.name" :disabled="busy||r.saved"></td><td>{{r.exit?.kind}} {{r.exit?.server}}<label v-if="r.exit?.kind==='socks5'"><input type="checkbox" v-model="r.exit.doh" :disabled="busy" @change="r.state=''">加密 DNS</label> <b class="warn" v-if="r.exit?.insecure">不校验证书</b></td><td>{{r.state}}</td></template><td><button class="soft" :disabled="busy" @click="rows.splice(i,1)">移除</button></td></tr></tbody></table>
 <section v-if="rows.length&&!replacing"><button class="soft" :disabled="busy" @click="batch(true)">批量测试</button><button :disabled="busy||rows.some(r=>r.error)" @click="batch(false)">批量保存</button><button v-if="rows.some(r=>r.saved)" @click="emit('sync')">同步给实例</button></section>
 <p v-if="rows.length&&replacing">替换时请仅粘贴一条链接。</p>
 </article>
