@@ -4,7 +4,7 @@ import {watch} from 'vue'
 import Capabilities from './Capabilities.vue'
 import Access from './Access.vue'
 import Import from './Import.vue'
-import {methods} from './links'
+import {methods,validName,nameHelp} from './links'
 const focus=ref(''),advanced=ref(false),page=ref(1),filter=ref('全部'),exitQuery=ref(''),kindFilter=ref('全部用途'),stateFilter=ref('全部状态'),detail=ref<any>(),trial=ref(''),hideGuide=ref(false)
 const sections:any={'日常管理':['运行总览','落地出口','同步与授权','实例管理','分流管理'],'运行监控':['健康中心','网络异常','流量统计'],'高级管理':['资源池','维护管理'],'系统':['操作记录','使用帮助']}
 const help:Record<string,string>={
@@ -34,6 +34,7 @@ function visible(r:any){const s=status.value;return filter.value==='全部'||(fi
 
 
 async function tryNode(){
+ if(name.value&&!validName(name.value)){msg.value=nameHelp;return}
  busy.value=true;trial.value='正在创建临时线路并验证实际 HTTPS 出网…'
  try{const r=await api('trial',{name:name.value||'trial',exit:form.value});trial.value=r.ok?'✓ 测试通过 · '+r.checks.tcp4.ip+' · '+r.checks.tcp4.ms+' ms':r.checks?.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'}
  catch(e:any){trial.value=e.message}finally{busy.value=false}
@@ -82,7 +83,7 @@ const replacing=ref(false)
 const original=ref(''),originalDevice=ref('')
 async function renameExit(){
  const next=name.value.trim()
- if(!/^[a-zA-Z0-9_.-]{1,48}$/.test(next)||['direct','block'].includes(next)){msg.value='名称限 1–48 个英文字母、数字、点、下划线或短横线，不能使用保留名称';return}
+ if(!validName(next)){msg.value=nameHelp;return}
  if(status.value.exits.some((e:any)=>e.name===next)){msg.value='该名称已被使用';return}
  if(!confirm('仅将「'+original.value+'」改为「'+next+'」并更新引用？线路和凭据保持不变，其他未保存的参数将放弃。'))return
  await submit('rename',{name:original.value,new_name:next,device:originalDevice.value})
@@ -133,6 +134,7 @@ function replaceExit(e:any){
  form.value={kind:e.kind,admin:e.admin,insecure:e.insecure,sni:e.sni,host:e.host,dedicated:e.dedicated,protected:e.protected,doh:e.kind==='socks5'&&e.doh,udp_peer:e.udp_peer,listen_port:e.listen_port,port:e.port,server:e.server,method:e.method||'aes-256-gcm',path:e.path||'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
 }
 function save(){
+ if(!validName(name.value)){msg.value=nameHelp;return}
  if(replacing.value&&name.value!==original.value)return renameExit()
  if(form.value.insecure&&!confirm('跳过 TLS 校验后无法验证代理身份，仍要继续？'))return
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
@@ -241,7 +243,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <section v-if="!form"><button @click="go('同步与授权')">同步给实例</button><button :disabled="busy" class="soft" @click="probes">测试全部出口</button></section>
 <button v-if="!form" @click="add">＋ 添加落地（手动填写）</button>
 <form v-else @submit.prevent="save" autocomplete="off"><p v-if="replacing" class="wide">只改名称时点击「仅保存名称」，无需重填凭据。替换线路请保留原名并重新填写凭据。</p>
-<label>名称<input v-model.trim="name" pattern="[a-zA-Z0-9_.\-]{1,48}" required><button v-if="replacing&&name!==original" type="button" :disabled="busy||!name" @click="renameExit">仅保存名称</button></label>
+<label>名称<input v-model.trim="name" placeholder="例如 🇭🇰 香港家宽" :title="nameHelp" required><button v-if="replacing&&name!==original" type="button" :disabled="busy||!name" @click="renameExit">仅保存名称</button></label>
 <label>协议<select v-model="form.kind" @change="form={kind:form.kind,method:'aes-256-gcm',path:'/',mbps:form.mbps||0,down_mbps:form.down_mbps,admin:form.admin,dedicated:form.dedicated,protected:form.protected,monitor:true}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
 <label>出口用途<select :value="usage(form)" @change="form.dedicated=$event.target.value==='分流专用';form.admin=$event.target.value==='管理员专用'"><option>普通出口</option><option>分流专用</option><option>管理员专用</option></select></label><label><input type="checkbox" v-model="form.protected"> 受保护家宽（匹配同类分流策略）</label>
 <label>服务器<input v-model.trim="form.server" required></label><label>端口<input type="number" min="1" max="65535" v-model.number="form.port" required></label>

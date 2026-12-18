@@ -29,7 +29,7 @@ fn query(target: &str) -> Result<Value> {
     let tag = hmac::sign(&key, &[&nonce[..], msg.as_bytes()].concat());
     writeln!(s, "{} {}", hex::encode(tag.as_ref()), msg)?;
     let mut resp = String::new();
-    BufReader::new(s).take(131072).read_line(&mut resp)?;
+    BufReader::new(s).take(524288).read_line(&mut resp)?;
     let (mac, body) = resp
         .trim_end()
         .split_once(' ')
@@ -118,9 +118,10 @@ fn main() -> Result<()> {
         for (i, r) in rows.iter().enumerate() {
             let name = r["name"].as_str().unwrap_or("");
             println!(
-                " {:>3}   {:<24} {}",
+                " {:>3}   {}{} {}",
                 i + 1,
                 label(name),
+                " ".repeat(24usize.saturating_sub(ui::cells(label(name)))),
                 if r["up"] != true {
                     "不可用"
                 } else if r["tcp_only"] == true {

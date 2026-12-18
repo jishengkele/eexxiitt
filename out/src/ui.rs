@@ -16,8 +16,20 @@ fn clean(s: &str) -> String {
         })
         .collect()
 }
-fn cells(s: &str) -> usize {
-    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+// A flag is a pair of regional indicators occupying two terminal cells.
+fn units(s: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut it = s.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, c) = it.next()?;
+        if matches!(c, '🇦'..='🇿') && matches!(it.peek(), Some((_, '🇦'..='🇿'))) {
+            it.next();
+        }
+        let end = it.peek().map_or(s.len(), |(i,_)| *i);
+        Some((&s[start..end], if c.is_ascii() || c == '·' {1} else {2}))
+    })
+}
+pub(super) fn cells(s: &str) -> usize {
+    units(s).map(|(_,w)| w).sum()
 }
 fn fit(s: &str, width: usize) -> String {
     let s = clean(s);
@@ -26,12 +38,12 @@ fn fit(s: &str, width: usize) -> String {
     }
     let mut used = 0;
     let mut out = String::new();
-    for c in s.chars() {
-        used += if c.is_ascii() { 1 } else { 2 };
+    for (part, w) in units(&s) {
+        used += w;
         if used >= width {
             break;
         }
-        out.push(c);
+        out.push_str(part);
     }
     out.push('~');
     out
@@ -590,6 +602,9 @@ mod tests {
     use super::*;
     #[test]
     fn widths_and_controls() {
+        assert_eq!(cells("🇭🇰 香港A"), 8);
+        assert_eq!(fit("🇭🇰香港",3),"🇭🇰~");
+        assert_eq!(fit("🇭🇰香港",2),"~");
         for cols in [22, 30, 38, 40, 48, 62, 64] {
             let s = Screen {
                 width: cols,

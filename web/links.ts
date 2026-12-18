@@ -12,7 +12,33 @@ function split(x:string,sep:string){
  const i=x.indexOf(sep)
  return i<0?[x,'']:[x.slice(0,i),x.slice(i+sep.length)]
 }
-export function parseLink(input:string,index=1){
+export const nameHelp='名称限 1–48 个字符，可用中文、英文、数字、空格、点、下划线、短横线、括号、方括号和地区旗帜，不能使用保留名称'
+const reserved=new Set(['direct','block','入口机直连','禁止出网','维护中'])
+const allowed=/^[a-zA-Z0-9 ._()（）\[\]【】〇\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{30000}-\u{323af}-]$/u
+const parts=(s:string)=>s.match(/[🇦-🇿]{2}|[\s\S]/gu)||[]
+const legal=(s:string)=>allowed.test(s)||/^[🇦-🇿]{2}$/u.test(s)
+export function validName(s:string){
+ return !!s&&s.trim()===s&&Array.from(s).length<=48&&!reserved.has(s)&&parts(s).every(legal)
+}
+function shorten(s:string,limit:number){
+ let text=''
+ for(const part of parts(s)){
+  limit-=Array.from(part).length
+  if(limit<0)break
+  text+=part
+ }
+ return text.trimEnd()
+}
+export function uniqueName(base:string,taken:Set<string>){
+ let name=shorten(base,48)
+ for(let i=2;taken.has(name)||reserved.has(name);i++){
+  const suffix='-'+i
+  name=shorten(base,48-suffix.length)+suffix
+ }
+ taken.add(name)
+ return name
+}
+export function parseLink(input:string,index=1,taken=new Set<string>()){
  const [raw,fragment]=split(input.trim(),'#')
  const [scheme,data]=split(raw,'://')
  const kind=scheme.toLowerCase().replace(/^(socks|sk5)$/,'socks5').replace(/^wireguard$/,'wg')
@@ -73,6 +99,8 @@ export function parseLink(input:string,index=1){
  }
  requireValue(!Object.values(e).some(x=>typeof x==='string'&&/[\x00-\x1f\x7f]/.test(x)),'字段包含控制字符')
  const alias=decode(fragment)
- const name=alias.replace(/[^a-z0-9_.-]+/gi,'-').replace(/^-+|-+$/g,'').slice(0,48)||kind+'-'+index
+ const cleaned=parts(alias.trim()).map(p=>legal(p)?p:'').join('').trim()
+ requireValue(!alias.trim()||!!cleaned,'备注没有可用名称，请修改链接备注')
+ const name=uniqueName(cleaned||kind+'-'+index,taken)
  return {name,exit:e}
 }

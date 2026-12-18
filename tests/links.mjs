@@ -1,4 +1,4 @@
-import {parseLink,methods} from '../web/links.ts'
+import {parseLink,methods,validName} from '../web/links.ts'
 import assert from 'node:assert/strict'
 const parse=x=>parseLink(x).exit
 const b=x=>Buffer.from(x).toString('base64url')
@@ -20,5 +20,18 @@ assert.equal(parse('wg://key@host:99?address=10.0.0.2%2F32&publickey=peer').addr
 for(const raw of ['http://host:0','https://host:99999','https://host?insecure=2','http://host?insecure=1','https://host?insecure=1&insecure=0','ss://bad','ss://unknown:p@a:99','ss://2022-blake3-aes-128-gcm:abc@a:99','socks://user:%0a@host:1','vless://'+id+'@host:80?security=reality']){
  assert.throws(()=>parse(raw))
 }
+const label='🇭🇰 香港家寬（獨享）[01]'
+const used=new Set([label])
+for(const link of ['http://host','https://host','socks5://host:1080','ss://'+b(ss)+'@host:99','vless://'+id+'@host:80','wg://key@host:99?address=10.0.0.2%2F32&publickey=peer']){
+ assert.equal(parseLink(link+'#'+encodeURIComponent(label)).name,label)
+}
+assert.equal(parseLink('http://host#  越南动态家宽  ').name,'越南动态家宽')
+assert.equal(parseLink('http://host#'+label,1,used).name,label+'-2')
+assert.equal(parseLink('http://host#'+label,2,used).name,label+'-3')
+assert.equal(parseLink('http://host#direct').name,'direct-2')
+assert.equal(parseLink('http://host#'+'港'.repeat(47)+'🇭🇰').name,'港'.repeat(47))
+assert.equal(parseLink('http://host#'+'日'.repeat(48),1,new Set(['日'.repeat(48)])).name,'日'.repeat(46)+'-2')
+for(const n of ['🇭','香港/1','禁止出网','a\u202eb','a\nb','日'.repeat(49)])assert(!validName(n))
+assert(validName('𠮷'.repeat(48)))
 assert.equal(methods.length,18)
 console.log('PASS link import and invalid parameters')

@@ -56,6 +56,36 @@ pub(crate) fn valid(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
+// Exit labels never relax Linux bridge, project or interface validation.
+pub(crate) fn exit_name(s: &str) -> bool {
+    if s.is_empty() || s.trim() != s || s.chars().count() > 48
+        || matches!(s, "direct" | "block" | "入口机直连" | "禁止出网" | "维护中") {
+        return false;
+    }
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ('🇦'..='🇿').contains(&ch) {
+            if !matches!(chars.next(), Some('🇦'..='🇿')) { return false; }
+        } else if !ch.is_ascii_alphanumeric() && !" ._-()（）[]【】".contains(ch)
+            && !matches!(ch, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ee5f}' | '\u{30000}'..='\u{323af}') {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn unicode_exits_only() {
+    for n in ["越南动态家宽","🇭🇰 香港家寬（專線）[01]","日本 1G【A】","𠮷野"] {
+        assert!(exit_name(n));
+        assert!(!valid(n));
+    }
+    assert!(exit_name(&"線".repeat(48)));
+    assert!(!exit_name(&"線".repeat(49)));
+    for n in ["", " a", "a ", "a/b", "a\nb","a\u{202e}b","🇭","block","direct","入口机直连"] {
+        assert!(!exit_name(n));
+    }
+}
 fn rules(cfg: &Value) -> Result<String> {
     let (plans, _) = policy::compile(cfg)?;
     for g in cfg["clients"]
@@ -793,7 +823,7 @@ impl Manager {
     }
     fn dispatch_with_address(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let op = v["op"].as_str().unwrap_or("").to_owned();
-        let subject = if op == "rename" && valid(v["new_name"].as_str().unwrap_or("")) && valid(v["name"].as_str().unwrap_or("")) {
+        let subject = if op == "rename" && exit_name(v["new_name"].as_str().unwrap_or("")) && exit_name(v["name"].as_str().unwrap_or("")) {
             format!("{} → {}", v["name"].as_str().unwrap(), v["new_name"].as_str().unwrap())
         } else if op == "guest" {
             v["id"].as_str().unwrap_or("").chars().take(48).collect()
@@ -802,7 +832,7 @@ impl Manager {
         } else {
             v["name"]
                 .as_str()
-                .filter(|s| valid(s))
+                .filter(|s| exit_name(s))
                 .unwrap_or("")
                 .to_owned()
         };
@@ -1357,7 +1387,7 @@ impl Manager {
             }
             "create" | "replace" | "trial" => {
                 ensure!(
-                    valid(name) && !matches!(name, "block" | "direct"),
+                    exit_name(name),
                     "无效的出口名称"
                 );
                 if op == "replace" {

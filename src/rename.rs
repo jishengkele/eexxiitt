@@ -33,7 +33,7 @@ fn refs(v: &mut Value, old: &str, new: &str) {
 }
 
 pub fn exit(c: &mut Value, old: &str, new: &str) -> Result<()> {
-    ensure!(crate::network::valid(new) && !matches!(new, "direct" | "block"), "出口名称无效或为保留名称");
+    ensure!(crate::network::exit_name(new), "出口名称无效或为保留名称");
     ensure!(c["exits"][old].is_object(), "原出口不存在，请刷新");
     ensure!(old != new && c["exits"].get(new).is_none(), "名称未改变或已被使用");
     for key in ["exits", "limits", "bad"] {
@@ -94,4 +94,6 @@ fn preserves_slot_and_unrelated_strings() {
     assert_eq!(c["govern"]["rules"][0]["members"][0],"renamed");
     assert_eq!(c["govern"]["rules"][1]["members"][0],"a");
     assert_eq!(c["undo"]["govern"]["pools"]["a"]["backup"],"renamed");
+    exit(&mut c,"renamed","🇯🇵 日本家宽").unwrap();
+    assert_eq!(c["clients"]["i"]["allowed"][1],"🇯🇵 日本家宽");
 }

@@ -39,8 +39,11 @@ try{
  await page.reload()
  await page.getByText('2 台实例').waitFor()
  await page.getByRole('button',{name:'落地出口'}).click()
- await page.getByPlaceholder('https://192.0.2.1:443?insecure=1#HK-01').fill('https://192.0.2.1:443?insecure=1#hk')
+ const cn='🇭🇰 香港家寬（獨享）'
+ const input=page.getByPlaceholder('https://192.0.2.1:443?insecure=1#HK-01')
+ await input.fill('https://192.0.2.1:443?insecure=1#'+encodeURIComponent(cn))
  await page.getByText('解析链接',{exact:true}).click()
+ assert.equal(await page.getByPlaceholder('例如 🇭🇰 香港家宽').inputValue(),cn)
  assert.equal(await page.getByLabel('跳过证书校验',{exact:false}).isChecked(),true)
  await page.getByRole('button',{name:'取消',exact:true}).click()
  await page.getByText('＋ 添加落地').click()
