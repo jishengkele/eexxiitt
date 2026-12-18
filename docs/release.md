@@ -1,9 +1,11 @@
-Shlii Exit v0.7.8 · Linux amd64 · out v0.4.2
+Shlii Exit v0.7.9 · Linux amd64 · out v0.4.2
 
-- 手动新建、单条及批量导入 SOCKS5 默认开启加密 DNS（DoH），可逐条关闭。
-- 升级保留已有节点的 DNS 设置。编辑已有 SOCKS5 时，解析替换链接也会保留原选择。
-- 测试连接分别显示 TCP、UDP DNS 和加密 DNS 的结果。TCP 可用但 UDP DNS 失败时，可尝试开启加密 DNS。此设置不提供其他 UDP 转发能力。
+**升级前请检查已有隔离名单。** 因额外网卡隔离的受管实例，通过身份核验后将允许入口 IPv4 直连。这会使用入口机公网 IP，用户自建隧道也可能经入口出网。需要继续禁止直连时请预先设置独立限制。
 
-执行 `shliiexit update` 更新。升级成功后清理旧版纯时间戳及升级临时备份，重要历史备份请提前移出程序数据目录。
+- 落地隔离保留入口直连，阻断受管落地及应用分流，撤销自助权限并移除受管 out。主网卡身份异常及管理员完全隔离仍阻断主动出网。
+- 启动和重装后重新核验 Incus 网络身份。动态地址变化需核实租约，无法验证时保持阻断。重装不会自动恢复落地权限。
+- 面板支持完全隔离、仅恢复入口直连、重新登记身份和复核解除，显示启动核验与风险升级记录。
 
-[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.8/README.md) · [管理说明](https://github.com/jishengkele/eexxiitt/blob/v0.7.8/docs/operations.md)
+执行 `shliiexit update` 更新。升级成功后会清理旧版纯时间戳和临时升级备份，请先将重要历史备份移出程序数据目录。
+
+[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.9/README.md) · [隔离处置](https://github.com/jishengkele/eexxiitt/blob/v0.7.9/docs/operations.md)

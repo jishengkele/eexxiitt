@@ -144,7 +144,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             {
                 layer2+=&format!("iifname \"{port}\" ether saddr != {mac} counter drop\niifname \"{port}\" ip saddr != {{ 0.0.0.0, {ip} }} counter drop\niifname \"{port}\" arp saddr ip != {{ 0.0.0.0, {ip} }} counter drop\n");
             }
-            if b["held"] == true {
+            if b["held"] == true && b["direct_only"] != true {
                 let bridge = engine::field(b, "bridge")?;
                 deny += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
             }

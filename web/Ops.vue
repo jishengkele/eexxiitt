@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Capabilities from './Capabilities.vue'
 import {computed,ref,watch,onUnmounted} from 'vue'
-const p=defineProps<{focus?:string,tab:string,status:any,api:any,submit:any,selected:string[],release:any,reidentify:any}>()
+const p=defineProps<{focus?:string,tab:string,status:any,api:any,submit:any,selected:string[],release:any,reidentify:any,isolate:any}>()
 const history=ref<any>({bytes:[],events:[],hits:[]}),name=ref(''),hours=ref(24),search=ref(p.focus||''),error=ref(''),working=ref(false)
 const edit=ref<any>(),pool=ref(''),weighted=ref(false),rate=ref({seconds:60,hour:10,day:0,...p.status.rate})
 const exits=computed(()=>p.status.exits.filter((e:any)=>[e.name,e.kind,e.state,p.status.limits?.[e.name]?.pool].join(' ').toLowerCase().includes(search.value.toLowerCase())))
@@ -49,9 +49,13 @@ function exportLog(){
 <article><b>异常档案 · 按 UUID 归档</b><table><thead><tr><th>实例</th><th>风险</th><th>7 天 / 90 天</th><th>最近异常</th><th>处置</th></tr></thead><tbody><tr v-for="(r,id) in history.risk"><td>{{guest(id)}}<small>{{id}}</small></td><td>{{r.week>=3?'高 · 重复发生':status.holds?.[id]?'待复核':'已离开隔离列表'}}</td><td>{{r.week}} / {{r.total}}</td><td>{{when(r.last)}}</td><td><button class="soft" @click="caseId=String(id);name=caseId">打开档案</button></td></tr></tbody></table>
 <form v-if="caseId" @submit.prevent="annotate"><label>{{guest(caseId)}}<input v-model.trim="note" required maxlength="160" placeholder="复核结论或处置备注"></label><button>追加记录</button><button type="button" class="soft" @click="name='';caseId=''">全部档案</button></form></article>
 <article v-if="!Object.keys(status.holds||{}).length">当前没有隔离实例</article>
-<article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?'受管隔离':'仅撤销客户端'}} · out {{status.clients[id]||'等待确认'}}</p>
+<article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?(status.bindings[id].direct_only?'仅入口 IPv4 直连':'完全隔离'):'仅撤销客户端'}} · {{h.phase}} · out {{status.clients[id]||'等待确认'}}</p>
+<p v-if="h.rechecked_at">启动 / 重装后核验 {{when(h.rechecked_at)}} <span v-if="h.lease_verified_at"> · 已核对 Incus 租约 {{when(h.lease_verified_at)}}</span></p><p v-if="h.rebuilt_at">检测到实例代次或镜像变化 {{when(h.rebuilt_at)}}，不自动恢复授权。</p>
+<p v-if="h.escalation">风险升级记录 · {{h.escalation}}</p>
 <p>登记 {{h.previous?.ip}} / {{h.previous?.mac}} · 原出口 {{h.previous?.target}}</p>
 <p>发现 {{h.observed?.actual4}} {{h.observed?.actual6}} / {{h.observed?.mac}}</p>
+<p>仅入口直连可用于软件源和系统初始化，仍禁止落地和应用分流。完全隔离会阻断主动出网。复核解除后需重新授权。</p>
+<button v-if="status.bindings[id]" class="soft" @click="isolate(String(id),status.bindings[id].direct_only?'full':'direct')">{{status.bindings[id].direct_only?'完全隔离':'恢复入口直连'}}</button>
 <button class="soft" @click="submit('sync')">重新检查</button> <button v-if="status.bindings[id]" class="soft" @click="reidentify(String(id))">重新登记</button> <button @click="release(String(id))">复核解除</button></article>
 </template>
 <template v-else-if="tab==='流量统计'">

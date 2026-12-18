@@ -49,6 +49,8 @@ fn list() -> Result<Value> {
         let cfg = &i["config"];
         let id = cfg["volatile.uuid"].as_str().unwrap_or("");
         let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
+        row["boot"] = i["last_used_at"].clone();
+        row["generation"] = json!([cfg["volatile.uuid.generation"],cfg["volatile.base_image"],cfg["volatile.cloud-init.instance-id"]]).to_string().into();
         let Some(devices) = i["expanded_devices"].as_object().filter(|m| !m.is_empty()) else {
             // Incus can briefly return a placeholder while cloning or rebuilding.
             row["pending"] = json!(true);

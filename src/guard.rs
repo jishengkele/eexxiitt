@@ -120,6 +120,197 @@ pub fn ready(row: &Value) -> bool {
         && row["observed"] == true
         && row["bridge"].as_str().is_some_and(|s| !s.is_empty())
 }
+// A hold always revokes the client. Direct IPv4 is a separate, narrowly
+// scoped exception, recomputed from Incus inventory, never from a guest file.
+fn eligible(row: &Value, b: &Value, rows: &[Value]) -> bool {
+    ready(row)
+        && b.is_object()
+        && b["target"] != "block"
+        && row["port"].as_str().is_some_and(|p| !p.is_empty())
+        && ["ip", "mac", "bridge"]
+            .iter()
+            .all(|k| row[*k] == b[*k] && row[*k].as_str().is_some_and(|s| !s.is_empty()))
+        && row["actual4"] == json!([b["ip"]])
+        && (b["dual"] != true
+            || row["actual6"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|v| v == &b["ip6"])))
+        && rows.iter().all(|r| {
+            r["id"] == row["id"]
+                || r["bridge"] != row["bridge"]
+                || (r["mac"] != row["mac"]
+                    && r["ip"] != row["ip"]
+                    && !r["actual4"]
+                        .as_array()
+                        .is_some_and(|a| a.contains(&row["ip"])))
+        })
+}
+
+fn leased(row: &Value) -> bool {
+    let Some(br) = row["bridge"]
+        .as_str()
+        .filter(|b| crate::network::valid(b) && !b.starts_with('-'))
+    else {
+        return false;
+    };
+    let Ok(raw) = run("incus", &["network", "list-leases", br, "-f", "json"], "") else {
+        return false;
+    };
+    let Ok(leases) = serde_json::from_str::<Vec<Value>>(&raw) else {
+        return false;
+    };
+    leases
+        .iter()
+        .any(|l| l["type"] == "dynamic" && l["hwaddr"] == row["mac"] && l["address"] == row["ip"])
+}
+
+fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
+    let b = &c["bindings"][id];
+    let h = &c["holds"][id];
+    let extra = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("额外网卡 "));
+    let restarted = row["boot"].is_string() && h["boot"].is_string() && row["boot"] != h["boot"];
+    let candidate = restarted
+        && ready(row)
+        && h["locked"] != true
+        && (extra(&h["reason"]) || h["manual_direct"] == true)
+        && row["risk"].is_null()
+        && b.is_object()
+        && row["ip"] != b["ip"]
+        && row["mac"] == b["mac"]
+        && row["bridge"] == b["bridge"]
+        && !c["bindings"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(j, v)| j != id && v["bridge"] == row["bridge"] && v["ip"] == row["ip"]);
+    // Incus may publish the guest address just before the DHCP lease.
+    // Keep the full gate in place until the lease can be independently verified.
+    let renew = candidate && leased(row);
+    let waiting = candidate
+        && !renew
+        && h["lease_pending"]
+            .as_u64()
+            .is_none_or(|t| health::stamp().saturating_sub(t) < 45);
+    if renew {
+        for key in ["ip", "actual4", "port"] {
+            c["bindings"][id][key] = row[key].clone();
+        }
+        c["holds"][id]["lease_verified_at"] = json!(health::stamp());
+    }
+    let b = &c["bindings"][id];
+    let h = &c["holds"][id];
+    let safe = eligible(row, b, rows);
+    let clear = row["risk"].is_null();
+    let changed = ["ip", "mac", "bridge"]
+        .iter()
+        .any(|k| row[*k].as_str().is_some_and(|s| !s.is_empty()) && row[*k] != b[*k]);
+    let severe = b.is_object()
+        && ((changed && ready(row)) || (!clear && !extra(&row["risk"])) || (ready(row) && !safe));
+    let direct = !severe
+        && safe
+        && (clear || extra(&row["risk"]))
+        && h["locked"] != true
+        && (extra(&h["reason"]) || h["manual_direct"] == true);
+    let mode = if !b.is_object() {
+        "unbound"
+    } else if direct {
+        "direct"
+    } else {
+        "full"
+    };
+    let phase = if waiting || (!ready(row) && !severe) {
+        "启动 / 重装初始化"
+    } else if direct && clear {
+        "待管理员复核"
+    } else if direct {
+        "落地隔离"
+    } else {
+        "完全隔离"
+    };
+    let h = &mut c["holds"][id];
+    if waiting {
+        if !h["lease_pending"].is_number() {
+            h["lease_pending"] = json!(health::stamp());
+        }
+    } else {
+        h.as_object_mut().unwrap().remove("lease_pending");
+    }
+    if severe && !waiting {
+        h["locked"] = json!(true);
+        h["escalation"] = row["risk"]
+            .as_str()
+            .map_or(json!("身份变化或地址冲突"), |s| json!(s));
+    }
+    if !waiting && ready(row) && row["boot"].is_string() {
+        if restarted {
+            h["rechecked_at"] = json!(health::stamp());
+        }
+        h["boot"] = row["boot"].clone();
+    }
+    if row["generation"].is_string() {
+        if h["generation"].is_string() && h["generation"] != row["generation"] {
+            h["rebuilt_at"] = json!(health::stamp());
+        }
+        h["generation"] = row["generation"].clone();
+    }
+    h["mode"] = json!(mode);
+    h["phase"] = json!(phase);
+    if c["bindings"][id].is_object() {
+        c["bindings"][id]["held"] = json!(true);
+        c["bindings"][id]["direct_only"] = json!(direct);
+    }
+}
+
+pub fn set_mode(c: &mut Value, v: &Value) -> Result<()> {
+    let inv = list()?;
+    let rows = inv.as_array().context("实例清单不可用")?;
+    let ids = v["ids"].as_array().context("请选择实例")?;
+    ensure!(ids.len() == 1, "请逐台复核");
+    let id = ids[0].as_str().context("UUID 无效")?;
+    let r = rows.iter().find(|r| r["id"] == id).context("实例不存在")?;
+    let b = &c["bindings"][id];
+    ensure!(
+        b.is_object() && v["confirm"] == key(r),
+        "身份已变化或未接管，请刷新"
+    );
+    ensure!(r["status"] == "Running", "请先启动实例再调整隔离级别");
+    let full = v["mode"] == "full";
+    ensure!(
+        full || (v["mode"] == "direct"
+            && c["holds"][id].is_object()
+            && eligible(r, b, rows)
+            && r["risk"]
+                .as_str()
+                .is_none_or(|x| x.starts_with("额外网卡 "))),
+        "主网卡异常或地址冲突"
+    );
+    if !c["holds"][id].is_object() {
+        c["holds"][id] = json!({"at":health::stamp(),"reason":"管理员完全隔离","previous":{"mac":b["mac"],"ip":b["ip"],"bridge":b["bridge"],"target":b["target"]},"observed":r});
+    }
+    c["holds"][id]["locked"] = json!(full);
+    c["holds"][id]["manual_direct"] = json!(!full);
+    c["holds"][id]["reviewed"] = json!(health::stamp());
+    let mut observed = c.clone();
+    // Administrative action is scoped to this UUID. A complete inventory is
+    // still required for uniqueness checks.
+    observed["excluded"][id] = json!(true);
+    if let Some(clients) = observed["clients"].as_object_mut() {
+        clients.remove(id);
+    }
+    update_hold(&mut observed, r, rows, id);
+    for field in ["bindings", "clients", "holds", "excluded", "roster"] {
+        if let Some(value) = observed[field].get(id) {
+            c[field][id] = value.clone();
+        } else if let Some(map) = c[field].as_object_mut() {
+            map.remove(id);
+        }
+    }
+    ensure!(
+        full || c["bindings"][id]["direct_only"] == true,
+        "主网卡尚未通过核验"
+    );
+    Ok(())
+}
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
     if let Some(m) = c["misses"].as_object_mut() {
@@ -162,9 +353,7 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
                 auth.remove(id);
             }
             c["excluded"][id] = json!(true);
-            if c["bindings"][id].is_object() {
-                c["bindings"][id]["held"] = json!(true);
-            }
+            update_hold(c, row, rows, id);
         }
         if ready(row) || c["holds"][id].is_object() {
             roster.insert(id.into(),json!({"name":row["name"],"project":row["project"],"ip":row["ip"],"mac":row["mac"],"bridge":row["bridge"]}));
@@ -174,7 +363,7 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
 }
 fn reset_route(c: &mut Value, id: &str) {
     if let Some(b) = c["bindings"].get_mut(id).and_then(Value::as_object_mut) {
-        for key in ["held", "redirect", "backup", "failed_over"] {
+        for key in ["held", "direct_only", "redirect", "backup", "failed_over"] {
             b.remove(key);
         }
         b.insert("target".into(), json!("direct"));
@@ -214,7 +403,10 @@ pub fn release(c: &mut Value, v: &Value) -> Result<()> {
             .find(|r| r["id"] == id)
             .context("实例不存在")?;
         ensure!(
-            ready(row) && risk(row, &c["bindings"][id]).is_none(),
+            ready(row)
+                && risk(row, &c["bindings"][id]).is_none()
+                && (!c["bindings"][id].is_object()
+                    || eligible(row, &c["bindings"][id], inv.as_array().unwrap())),
             "主网卡或额外地址仍异常，请先修复网络"
         );
         c["holds"].as_object_mut().unwrap().remove(id);
@@ -326,6 +518,9 @@ pub fn install_gate(c: &Value) -> Result<()> {
                     &format!("iifname \"sle*\" oifname \"{bridge}\" ip daddr {ip} counter drop\n");
             }
         }
+        if b["direct_only"] == true {
+            continue;
+        }
         for row in [b, &c["roster"][id]] {
             let Some(mac) = row["mac"].as_str() else {
                 continue;
@@ -344,6 +539,9 @@ pub fn install_gate(c: &Value) -> Result<()> {
 }
 fn gate(table: &str, macs: std::collections::BTreeSet<String>, replies: &str) -> Result<()> {
     let mut text = format!("add table inet {table}\ndelete table inet {table}\n");
+    if macs.is_empty() && !replies.is_empty() {
+        text += &format!("add table inet {table}\n");
+    }
     if !macs.is_empty() {
         let keys = macs.into_iter().collect::<Vec<_>>().join(", ");
         text+=&format!("table inet {table} {{\nchain stop {{ type filter hook prerouting priority -149; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\nether saddr {{ {keys} }} counter drop\n}}\n}}\n");
@@ -381,6 +579,30 @@ pub fn boot_done() -> Result<()> {
     gate("shlii_boot", Default::default(), "")
 }
 
+#[test]
+fn extra_interface_allows_only_verified_direct_after_rebuild() {
+    let mut c = json!({"bindings":{"a":{"target":"proxy","mac":"a","ip":"10.0.0.1","bridge":"br0"}},"clients":{"a":{"key":"test"}}});
+    let mut row = json!({"id":"a","status":"Running","observed":true,"risk":"额外网卡 mmwx-link-8=198.19.0.8","mac":"a","ip":"10.0.0.1","actual4":["10.0.0.1"],"bridge":"br0","port":"veth0","generation":"old"});
+    scan(&mut c, &[row.clone()]);
+    assert_eq!(c["bindings"]["a"]["direct_only"], true);
+    assert!(c["clients"]["a"].is_null());
+    row["generation"] = json!("new");
+    row["risk"] = Value::Null;
+    scan(&mut c, &[row.clone()]);
+    assert!(c["holds"]["a"]["rebuilt_at"].is_number());
+    assert_eq!(c["holds"]["a"]["phase"], "待管理员复核");
+    assert_eq!(c["excluded"]["a"], true);
+    let mut other = row.clone();
+    other["id"] = json!("b");
+    assert!(!eligible(&row, &c["bindings"]["a"], &[row.clone(), other]));
+    row["mac"] = json!("changed");
+    row["risk"] = json!("额外网卡 wg0=10.1.1.1");
+    scan(&mut c, &[row.clone()]);
+    assert_eq!(c["holds"]["a"]["mode"], "full");
+    row["mac"] = json!("a");
+    scan(&mut c, &[row]);
+    assert_eq!(c["bindings"]["a"]["direct_only"], false);
+}
 #[test]
 fn dhcp_grace_is_elapsed_time_not_poll_count() {
     let mut c = json!({"bindings":{"x":{"mac":"a","ip":"10.0.0.2"}}});

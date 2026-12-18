@@ -50,7 +50,7 @@ pub fn inventory(rows: &[Value]) {
             .and_then(|p| u32::try_from(p).ok())
             .filter(|p| *p > 1)
         {
-            targets.insert(pid,json!({"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
+            targets.insert(pid,json!({"boot":row["last_used_at"],"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
             next.insert(pid, watch.remove(&pid).unwrap_or_else(|| snapshot(pid)));
         }
     }
@@ -70,6 +70,10 @@ fn include(c: &mut Value, pending: &HashMap<String, Value>) {
             c["bindings"][id]["held"] = json!(true);
             if !c["holds"][id].is_object() {
                 c["holds"][id] = h.clone();
+            } else if c["bindings"][id]["direct_only"] == true {
+                c["bindings"][id]["direct_only"] = json!(false);
+                c["holds"][id]["locked"] = json!(true);
+                c["holds"][id]["escalation"] = h["reason"].clone();
             }
         }
     }
@@ -126,7 +130,15 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
     let raw: String = db.query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
     let mut c: Value = serde_json::from_str(&raw)?;
     let b = &c["bindings"][id];
-    if !b.is_object() || b["held"] == true || b["name"] != name || b["project"] != project {
+    if !b.is_object()
+        || (b["held"] == true && b["direct_only"] != true)
+        || b["name"] != name
+        || b["project"] != project
+    {
+        return Ok(());
+    }
+    // Never classify a newly assigned DHCP lease using a stale guest PID.
+    if b["held"] == true && c["holds"][id]["boot"] != t["boot"] {
         return Ok(());
     }
     let mut row = json!({"id":id,"name":name,"project":project,"mac":b["mac"],"bridge":b["bridge"],"port":b["port"],"status":"Running"});
@@ -138,6 +150,9 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
     let Some(reason) = row["risk"].as_str() else {
         return Ok(());
     };
+    if b["held"] == true && reason.starts_with("额外网卡 ") {
+        return Ok(());
+    }
     let previous = json!({"ip":b["ip"],"mac":b["mac"],"bridge":b["bridge"],"target":b["target"]});
     pending.insert(
         id.into(),
@@ -151,6 +166,22 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
     Ok(())
 }
 pub fn start() {
+    // A rebuild replaces the host veth before we know the new guest PID.
+    // Wake inventory on interface changes; only Incus may confirm identity.
+    std::thread::spawn(|| {
+        let mut last = Vec::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(dir) = std::fs::read_dir("/sys/class/net") {
+                let mut ports = dir.flatten().map(|x| x.file_name()).collect::<Vec<_>>();
+                ports.sort();
+                if ports != last {
+                    last = ports;
+                    DIRTY.store(true, Ordering::Release);
+                }
+            }
+        }
+    });
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_millis(120));
         let mut jobs = Vec::new();

@@ -127,6 +127,12 @@ fn rules(cfg: &Value) -> Result<String> {
             "网卡冲突或格式错误"
         );
         if b["held"] == true {
+            if b["direct_only"] == true && b["port"].as_str().is_some_and(|p| !p.is_empty()) {
+                let src=format!("iifname \"{bridge}\" ether saddr {mac}");
+                pre+=&format!("{src} ip saddr {ip} meta mark set 0 return\n");
+                forward+=&format!("{src} oifname \"sle*\" counter drop\n{src} ip saddr {ip} return\n{src} counter drop\n");
+                continue;
+            }
             // The earlier quarantine chain keeps DHCP and IPv6 neighbour discovery available.
             if b["port"].as_str().is_none_or(str::is_empty) {
                 pre += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
@@ -481,6 +487,7 @@ impl Manager {
         }
         if c["holds"] != old["holds"] {
             guard::emergency(&c)?;
+            guest::refresh_resolvers(&old,&c);
         }
         guest::sync(&c, false);
         if let Err(e) = self.advance() {
@@ -837,18 +844,19 @@ impl Manager {
                 .to_owned()
         };
         let subjects = v["ids"].as_array().cloned().unwrap_or_default();
+        let action=if op=="isolation" && v["mode"]=="full" {"完全隔离"} else if op=="isolation" {"恢复入口直连"} else {&op};
         let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
-        if matches!(op.as_str(), "release_hold" | "reidentify") {
+        if matches!(op.as_str(), "isolation" | "release_hold" | "reidentify") {
             for id in &subjects {
                 if let Some(id) = id.as_str() {
-                    metrics::record("处置", id, &json!({"action":op,"ok":result.is_ok()}));
+                    metrics::record("处置", id, &json!({"action":action,"ok":result.is_ok()}));
                 }
             }
         }
         if matches!(
             op.as_str(),
-            "limits" | "allocate" | "rate" | "release_hold" | "reidentify" | "guest"
+            "limits" | "allocate" | "rate" | "isolation" | "release_hold" | "reidentify" | "guest"
         ) && !lookup
         {
             metrics::record(&op, &subject, &json!({"ok":result.is_ok()}));
@@ -870,7 +878,7 @@ impl Manager {
                 | "clients"
                 | "guest"
                 | "govern"
-                | "release_hold"
+                | "isolation" | "release_hold"
                 | "reidentify"
                 | "enroll"
                 | "access"
@@ -1090,6 +1098,10 @@ impl Manager {
                         "替代或恢复出口检测失败"
                     );
                 }
+                apply(&c)?;
+            }
+            "isolation" => {
+                guard::set_mode(&mut c,&v)?;
                 apply(&c)?;
             }
             "reidentify" => {
@@ -1596,7 +1608,7 @@ impl Manager {
                     | "clients"
                     | "guest"
                     | "govern"
-                    | "release_hold"
+                    | "isolation" | "release_hold"
                     | "reidentify"
             ) {
                 apply(&old)?
@@ -1607,7 +1619,7 @@ impl Manager {
             }
             return Err(e.into());
         }
-        if matches!(op, "release_hold" | "reidentify") {
+        if matches!(op, "isolation" | "release_hold" | "reidentify") {
             guard::emergency(&c)?;
         }
         if op == "rename" {
@@ -1640,6 +1652,7 @@ impl Manager {
                 | "default"
                 | "guest"
                 | "replace"
+                | "isolation" | "release_hold"
                 | "access"
         ) {
             guest::refresh_resolvers(&old, &c);
@@ -1658,7 +1671,7 @@ impl Manager {
                 | "replace"
                 | "rename"
                 | "delete"
-                | "release_hold"
+                | "isolation" | "release_hold"
                 | "reidentify"
                 | "default"
         ) {
@@ -1705,6 +1718,18 @@ fn dns_follows_standby_before_cidr() {
         assert!(rules(&c).is_err());
     }
 }
+#[test]
+fn quarantine_bypasses_node_dns_and_app_plans_only_for_verified_ipv4() {
+    let mut c=json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"test","port":"veth1","held":true,"direct_only":true,"dns":"1.1.1.1","rules":[{"cidr":"8.8.8.8/32","target":"test"}]}},"exits":{"test":{"slot":1}},"govern":{"rules":[{"name":"app","apps":["okx"],"scope":"all","target":"test"}]}});
+    assert!(policy::compile(&c).unwrap().0.is_empty());
+    let r=rules(&c).unwrap();
+    assert!(r.contains("ip saddr 10.0.0.2 meta mark set 0 return"));
+    assert!(r.contains("oifname \"sle*\" counter drop"));
+    assert!(!r.contains("12001") && !r.contains("8.8.8.8") && !r.contains("1.1.1.1"));
+    c["bindings"]["x"]["direct_only"]=json!(false);
+    assert!(!rules(&c).unwrap().contains("meta mark set 0"));
+}
+
 #[test]
 fn test_policy() {
     let mut c = json!({"bindings":{"x":{"mac":"02:00:00:00:00:01","bridge":"br0","ip":"10.0.0.2","target":"test"}},"exits":{}});

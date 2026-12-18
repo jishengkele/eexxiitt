@@ -357,7 +357,7 @@ pub fn explain(c: &Value, v: &Value) -> Result<Value> {
     let (plans, _) = compile(c)?;
     let hit = plans.get(id).and_then(|p| p.lookup(&d));
     let target = hit.map_or(
-        if b["held"] == true || b["strict"] == true {
+        if b["held"] == true && b["direct_only"] == true { "direct" } else if b["held"] == true || b["strict"] == true {
             "block"
         } else {
             actual(b)
