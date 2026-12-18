@@ -22,6 +22,7 @@ mod ops;
 mod panel;
 mod policy;
 mod relay;
+mod rename;
 mod split;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";

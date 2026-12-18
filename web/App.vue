@@ -79,6 +79,14 @@ function enroll(enabled:boolean){
 }
 const status=ref<any>(), token=ref(''), msg=ref(''), query=ref(''), busy=ref(false), left=ref(0), tab=ref('运行总览')
 const replacing=ref(false)
+const original=ref(''),originalDevice=ref('')
+async function renameExit(){
+ const next=name.value.trim()
+ if(!/^[a-zA-Z0-9_.-]{1,48}$/.test(next)||['direct','block'].includes(next)){msg.value='名称限 1–48 个英文字母、数字、点、下划线或短横线，不能使用保留名称';return}
+ if(status.value.exits.some((e:any)=>e.name===next)){msg.value='该名称已被使用';return}
+ if(!confirm('仅将「'+original.value+'」改为「'+next+'」并更新引用？线路和凭据保持不变，其他未保存的参数将放弃。'))return
+ await submit('rename',{name:original.value,new_name:next,device:originalDevice.value})
+}
 const backup=ref(''),dns=ref('')
 const selected=ref<string[]>([]),target=ref('direct'),rules=ref<any[]>([]),form=ref<any>(), name=ref(''),ready=ref(false)
 watch([query,filter],()=>page.value=1)
@@ -109,7 +117,7 @@ async function submit(op:string,data:any={}){
  try{
  if(op!=='status')await api(op,data)
  if(op==='bind'){selected.value=[];rules.value=[];target.value='direct';backup.value='';dns.value=''}
- if(op==='create'||op==='replace'){form.value=null;name.value='';replacing.value=false}
+ if(op==='create'||op==='replace'||op==='rename'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
  if(!['status','login','probe'].includes(op))msg.value=op==='create'?'出口已添加。首次使用请前往「同步与授权」开放用户权限。':'配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
@@ -119,11 +127,13 @@ function bind(){
 }
 function replaceExit(e:any){
  windowTop()
+ original.value=e.name;originalDevice.value=e.device
  name.value=e.name
  replacing.value=true
  form.value={kind:e.kind,admin:e.admin,insecure:e.insecure,sni:e.sni,host:e.host,dedicated:e.dedicated,protected:e.protected,doh:e.kind==='socks5'&&e.doh,udp_peer:e.udp_peer,listen_port:e.listen_port,port:e.port,server:e.server,method:e.method||'aes-256-gcm',path:e.path||'/',mbps:e.mbps||0,down_mbps:e.down_mbps||0,monitor:e.monitor,ddns:e.ddns,aaaa:e.aaaa,check6:e.check6,check_udp:e.check_udp}
 }
 function save(){
+ if(replacing.value&&name.value!==original.value)return renameExit()
  if(form.value.insecure&&!confirm('跳过 TLS 校验后无法验证代理身份，仍要继续？'))return
  if(replacing.value&&!confirm('新设备创建并应用规则后会停用旧设备。配置校验无法保证远端可用，确定替换？'))return
  submit(replacing.value?'replace':'create',{name:name.value,exit:{...form.value,listen_port:form.value.listen_port===''?undefined:form.value.listen_port}})
@@ -219,7 +229,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 </template>
 <template v-else-if="tab==='操作记录'">
 <article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
-<tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({access:'下发自助权限',guest:'用户出口切换',isolate:'网络隔离',reidentify:'重新登记',release_hold:'解除隔离',govern:'应用策略',clients:'客户端权限',enroll:'自动接管',dns:'更新 DNS',default:'默认出口',bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]||row.op}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
+<tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({rename:'出口改名',access:'下发自助权限',guest:'用户出口切换',isolate:'网络隔离',reidentify:'重新登记',release_hold:'解除隔离',govern:'应用策略',clients:'客户端权限',enroll:'自动接管',dns:'更新 DNS',default:'默认出口',bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]||row.op}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
 </template>
 <template v-else>
 <article v-if="deleting"><h3>删除前检查 · {{deleting.n}}</h3>
@@ -230,8 +240,8 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <Import :api="api" :submit="submit" :status="status" :replacing="replacing" @fill="fill" @sync="go('同步与授权')"/>
 <section v-if="!form"><button @click="go('同步与授权')">同步给实例</button><button :disabled="busy" class="soft" @click="probes">测试全部出口</button></section>
 <button v-if="!form" @click="add">＋ 添加落地（手动填写）</button>
-<form v-else @submit.prevent="save" autocomplete="off"><p v-if="replacing" class="wide">替换保留出口名称和原有引用。请重新填写凭据，原密码和私钥不会回显。验证失败时继续使用旧线路。</p>
-<label>名称<input v-model.trim="name" :disabled="replacing" pattern="[a-zA-Z0-9_.\-]{1,48}" required></label>
+<form v-else @submit.prevent="save" autocomplete="off"><p v-if="replacing" class="wide">只改名称时点击「仅保存名称」，无需重填凭据。替换线路请保留原名并重新填写凭据。</p>
+<label>名称<input v-model.trim="name" pattern="[a-zA-Z0-9_.\-]{1,48}" required><button v-if="replacing&&name!==original" type="button" :disabled="busy||!name" @click="renameExit">仅保存名称</button></label>
 <label>协议<select v-model="form.kind" @change="form={kind:form.kind,method:'aes-256-gcm',path:'/',mbps:form.mbps||0,down_mbps:form.down_mbps,admin:form.admin,dedicated:form.dedicated,protected:form.protected,monitor:true}"><option v-for="(x,k) in protocols" :value="k">{{x}}</option></select></label>
 <label>出口用途<select :value="usage(form)" @change="form.dedicated=$event.target.value==='分流专用';form.admin=$event.target.value==='管理员专用'"><option>普通出口</option><option>分流专用</option><option>管理员专用</option></select></label><label><input type="checkbox" v-model="form.protected"> 受保护家宽（匹配同类分流策略）</label>
 <label>服务器<input v-model.trim="form.server" required></label><label>端口<input type="number" min="1" max="65535" v-model.number="form.port" required></label>
@@ -256,7 +266,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <p v-if="form.monitor||form.ddns">启用后会经该出口访问 Cloudflare Trace，候选出口探测失败时保留旧配置。</p>
 <label>共享接收上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.down_mbps"></label>
 <label>共享发送上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.mbps"></label>
-<section class="wide"><button class="soft" type="button" @click="tryNode" :disabled="busy">测试连接</button><span>{{trial}}</span><button :disabled="busy">{{replacing?'替换并切换':'保存并按开放设置同步'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
+<section class="wide"><button class="soft" type="button" @click="tryNode" :disabled="busy">测试连接</button><span>{{trial}}</span><button v-if="!replacing||name===original" :disabled="busy">{{replacing?'替换并切换':'保存并按开放设置同步'}}</button><button type="button" class="soft" @click="form=null;replacing=false;name=''">取消</button></section>
 </form>
 <section><input v-model="exitQuery" placeholder="搜索出口、服务器或协议"><select v-model="kindFilter"><option v-for="x in ['全部用途','普通出口','分流专用','管理员专用']">{{x}}</option></select><select v-model="stateFilter"><option v-for="x in new Set(['全部状态',...status.exits.map(e=>e.state)])">{{x}}</option></select></section><article><table><thead><tr><th>名称</th><th>协议</th><th>服务器</th><th>使用 / 容量</th><th>发送 / 接收 Mbps</th><th>设备状态</th><th>最近出网测试</th><th>操作</th></tr></thead>
 <tbody><tr v-for="e in filteredExits"><td>{{e.name}}<small v-if="e.admin">管理员专用</small><small v-if="e.insecure" class="warn">不校验证书</small><small v-if="e.dedicated">分流专用</small><small v-if="e.protected">受保护家宽</small></td><td>{{protocols[e.kind]}}<small v-if="e.udp_peer">UDP 同址</small></td><td>{{e.server}}:{{e.port}}<small v-if="e.ddns">当前 {{e.resolved}} · DNS {{e.health?.dns||'待查'}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||"不限"}}<small>{{e.device}}</small><small v-if="e.kind==='wg'">本机 UDP · {{e.listen_port||'自动'}}</small></td><td>{{e.mbps||'不限'}} / {{e.down_mbps||'不限'}}</td><td>{{e.state}}<small v-if="e.ddns">{{e.aaaa?'AAAA':'A'}}</small></td><td>{{e.health?.result?.ip||e.health?.error||'未检测'}} <span v-if="e.health?.result">{{e.health.result.ms}} ms</span><small v-if="e.health">{{new Date(e.health.checked*1000).toLocaleString()}} {{e.health.warning}}</small><Capabilities :exit="e"/></td><td><button class="soft" :disabled="busy" @click="submit('probe',{name:e.name})">检测</button> <button class="soft" @click="replaceExit(e)" :disabled="busy">编辑 / 替换</button> <button class="soft" @click="query=e.name;filter='全部';go('实例管理')">查看实例</button> <button class="soft" @click="go('资源池',e.name)">容量</button> <button class="soft" @click="go('维护管理',e.name)">暂停 / 迁移</button> <button class="soft" @click="remove(e.name)" :disabled="busy">删除</button></td></tr></tbody></table><p v-if="!status.exits.length">还没有落地出口。添加后可在实例管理中分配。</p></article>

@@ -793,7 +793,9 @@ impl Manager {
     }
     fn dispatch_with_address(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
         let op = v["op"].as_str().unwrap_or("").to_owned();
-        let subject = if op == "guest" {
+        let subject = if op == "rename" && valid(v["new_name"].as_str().unwrap_or("")) && valid(v["name"].as_str().unwrap_or("")) {
+            format!("{} → {}", v["name"].as_str().unwrap(), v["new_name"].as_str().unwrap())
+        } else if op == "guest" {
             v["id"].as_str().unwrap_or("").chars().take(48).collect()
         } else if let Some(ids) = v["ids"].as_array() {
             format!("{} 台实例", ids.len())
@@ -830,6 +832,7 @@ impl Manager {
                 | "default"
                 | "create"
                 | "replace"
+                | "rename"
                 | "bind"
                 | "policy"
                 | "delete"
@@ -1344,6 +1347,14 @@ impl Manager {
                 guest::sync(&self.read()?, true);
                 return Ok(json!({"ok":true}));
             }
+            "rename" => {
+                let new = field(&v, "new_name")?;
+                ensure!(v["device"] == format!("sle{}", slot(&old["exits"][name])), "出口已变化，请刷新");
+                rename::exit(&mut c, name, new)?;
+                // Slot numbers and routes are unchanged. Keep the live DNS plan
+                // and its matching slot map together until the next real apply.
+                rules(&c)?;
+            }
             "create" | "replace" | "trial" => {
                 ensure!(
                     valid(name) && !matches!(name, "block" | "direct"),
@@ -1568,6 +1579,18 @@ impl Manager {
         if matches!(op, "release_hold" | "reidentify") {
             guard::emergency(&c)?;
         }
+        if op == "rename" {
+            let new = field(&v, "new_name")?;
+            if let Some(report) = self.reports.remove(name) {
+                self.reports.insert(new.into(), report);
+            }
+            if let Some(retry) = self.retries.remove(name) {
+                self.retries.insert(new.into(), retry);
+            }
+            if let Some(probe) = self.probes.remove(name) {
+                self.probes.insert(new.into(), probe);
+            }
+        }
         if matches!(op, "delete" | "replace") {
             self.retries.remove(name);
             self.probes.remove(name);
@@ -1602,6 +1625,7 @@ impl Manager {
                 | "access"
                 | "create"
                 | "replace"
+                | "rename"
                 | "delete"
                 | "release_hold"
                 | "reidentify"
