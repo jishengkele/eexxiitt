@@ -58,7 +58,19 @@ pub fn inventory(rows: &[Value]) {
     *TARGETS.lock().unwrap() = targets;
 }
 
+static RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+pub fn retry_lease() {
+    RETRY
+        .lock()
+        .unwrap()
+        .get_or_insert_with(std::time::Instant::now);
+}
 pub fn changed() -> bool {
+    let mut next = RETRY.lock().unwrap();
+    if next.is_some_and(|t| t.elapsed().as_secs() >= 1) {
+        *next = None;
+        return true;
+    }
     DIRTY.swap(false, Ordering::AcqRel)
 }
 
@@ -72,6 +84,9 @@ fn include(c: &mut Value, pending: &HashMap<String, Value>) {
                 c["holds"][id] = h.clone();
             } else if c["bindings"][id]["direct_only"] == true {
                 c["bindings"][id]["direct_only"] = json!(false);
+                if h["dhcp_review"] == true {
+                    continue;
+                }
                 c["holds"][id]["locked"] = json!(true);
                 c["holds"][id]["escalation"] = h["reason"].clone();
             }
@@ -156,7 +171,7 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
     let previous = json!({"ip":b["ip"],"mac":b["mac"],"bridge":b["bridge"],"target":b["target"]});
     pending.insert(
         id.into(),
-        json!({"reason":reason,"previous":previous,"observed":row,"at":crate::health::stamp()}),
+        json!({"dhcp_review":reason.starts_with("主网卡 IPv4 异常") && row["observed"]==true,"reason":reason,"previous":previous,"observed":row,"at":crate::health::stamp()}),
     );
     include(&mut c, &pending);
     guard::install_gate(&c)?;
@@ -200,6 +215,11 @@ pub fn start() {
         }
         if !jobs.is_empty() {
             for (pid, t) in jobs {
+                // Exiting namespaces also remove /proc/PID/net. Wake the full
+                // inventory below but do not query an already retired process.
+                if !std::path::Path::new(&format!("/proc/{pid}/net")).exists() {
+                    continue;
+                }
                 if let Err(e) = verify(pid, &t) {
                     eprintln!("地址快速复核失败 {e}");
                 }

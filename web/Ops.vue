@@ -50,7 +50,7 @@ function exportLog(){
 <form v-if="caseId" @submit.prevent="annotate"><label>{{guest(caseId)}}<input v-model.trim="note" required maxlength="160" placeholder="复核结论或处置备注"></label><button>追加记录</button><button type="button" class="soft" @click="name='';caseId=''">全部档案</button></form></article>
 <article v-if="!Object.keys(status.holds||{}).length">当前没有隔离实例</article>
 <article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?(status.bindings[id].direct_only?'仅入口 IPv4 直连':'完全隔离'):'仅撤销客户端'}} · {{h.phase}} · out {{status.clients[id]||'等待确认'}}</p>
-<p v-if="h.rechecked_at">启动 / 重装后核验 {{when(h.rechecked_at)}} <span v-if="h.lease_verified_at"> · 已核对 Incus 租约 {{when(h.lease_verified_at)}}</span></p><p v-if="h.rebuilt_at">检测到实例代次或镜像变化 {{when(h.rebuilt_at)}}，不自动恢复授权。</p>
+<p v-if="h.lease_pending">新地址 {{h.candidate_ip}} · 核验期间暂停主动出网。超时后保持完全隔离，请核对 Incus 租约再重新登记。</p><p v-if="h.rechecked_at">启动 / 重装后核验 {{when(h.rechecked_at)}} <span v-if="h.lease_verified_at"> · 已核对 Incus 租约 {{when(h.lease_verified_at)}}</span></p><p v-if="h.rebuilt_at">检测到实例代次或镜像变化 {{when(h.rebuilt_at)}}，不自动恢复授权。</p>
 <p v-if="h.escalation">风险升级记录 · {{h.escalation}}</p>
 <p>登记 {{h.previous?.ip}} / {{h.previous?.mac}} · 原出口 {{h.previous?.target}}</p>
 <p>发现 {{h.observed?.actual4}} {{h.observed?.actual6}} / {{h.observed?.mac}}</p>

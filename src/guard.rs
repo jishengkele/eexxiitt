@@ -164,41 +164,125 @@ fn leased(row: &Value) -> bool {
         .any(|l| l["type"] == "dynamic" && l["hwaddr"] == row["mac"] && l["address"] == row["ip"])
 }
 
-fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
+// A changed address can precede the new boot time and host veth in Incus.
+// Keep the last approved identity separate from the live forwarding port.
+fn incarnation(row: &Value) -> Value {
+    json!({"boot":row["boot"],"port":row["port"],"generation":row["generation"]})
+}
+
+// Return true only while the independent emergency drop must stay installed.
+fn awaiting_lease(
+    c: &mut Value,
+    row: &Value,
+    rows: &[Value],
+    id: &str,
+    now: u64,
+    lease: impl FnOnce(&Value) -> bool,
+) -> bool {
     let b = &c["bindings"][id];
     let h = &c["holds"][id];
-    let extra = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("额外网卡 "));
-    let restarted = row["boot"].is_string() && h["boot"].is_string() && row["boot"] != h["boot"];
-    let candidate = restarted
-        && ready(row)
-        && h["locked"] != true
-        && (extra(&h["reason"]) || h["manual_direct"] == true)
-        && row["risk"].is_null()
-        && b.is_object()
-        && row["ip"] != b["ip"]
+    if !b.is_object() || h["locked"] == true || b["target"] == "block" {
+        return false;
+    }
+    let previous = &c["verified_boot"][id];
+    let old_boot = if previous["boot"].is_string() {
+        &previous["boot"]
+    } else {
+        &h["boot"]
+    };
+    let old_port = if previous["port"].is_string() {
+        &previous["port"]
+    } else {
+        &h["observed"]["port"]
+    };
+    let changed = row["ip"] != b["ip"] && ready(row);
+    let provisional = h["lease_pending"].as_u64();
+    if !changed && provisional.is_none() {
+        return false;
+    }
+    let collision = rows.iter().any(|v| {
+        v["id"] != id
+            && v["bridge"] == row["bridge"]
+            && (v["mac"] == row["mac"]
+                || v["ip"] == row["ip"]
+                || v["actual4"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&row["ip"])))
+    }) || c["bindings"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(j, v)| {
+            j != id
+                && v["bridge"] == row["bridge"]
+                && (v["mac"] == row["mac"] || v["ip"] == row["ip"])
+        });
+    let expired = provisional.is_some_and(|t| now < t || now - t >= 45);
+    let valid = row["risk"].is_null()
+        && row["static4"] != true
         && row["mac"] == b["mac"]
         && row["bridge"] == b["bridge"]
-        && !c["bindings"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(j, v)| j != id && v["bridge"] == row["bridge"] && v["ip"] == row["ip"]);
-    // Incus may publish the guest address just before the DHCP lease.
-    // Keep the full gate in place until the lease can be independently verified.
-    let renew = candidate && leased(row);
-    let waiting = candidate
-        && !renew
-        && h["lease_pending"]
-            .as_u64()
-            .is_none_or(|t| health::stamp().saturating_sub(t) < 45);
-    if renew {
-        for key in ["ip", "actual4", "port"] {
-            c["bindings"][id][key] = row[key].clone();
+        && row["actual4"] == json!([row["ip"]])
+        && row["ip"]
+            .as_str()
+            .is_some_and(|v| v.parse::<std::net::Ipv4Addr>().is_ok())
+        && (b["dual"] != true
+            || row["actual6"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|v| v == &b["ip6"])));
+    let may_review = h["reason"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("额外网卡 "))
+        || h["manual_direct"] == true
+        || h["dhcp_review"] == true
+        || h["lease_verified_at"].is_number();
+    let different_candidate = h["candidate_ip"].is_string() && h["candidate_ip"] != row["ip"];
+    if !changed || !valid || !may_review || collision || expired || different_candidate {
+        if provisional.is_some() {
+            if !ready(row)
+                && !expired
+                && row["risk"].is_null()
+                && row["mac"] == b["mac"]
+                && row["bridge"] == b["bridge"]
+            {
+                return true;
+            }
+            let h = &mut c["holds"][id];
+            h["locked"] = json!(true);
+            h["escalation"] = json!("新地址未通过启动及租约核验");
         }
-        c["holds"][id]["lease_verified_at"] = json!(health::stamp());
+        return false;
     }
-    let b = &c["bindings"][id];
+    let newer = old_boot
+        .as_str()
+        .zip(row["boot"].as_str())
+        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a != b);
+    let port_changed = old_port
+        .as_str()
+        .zip(row["port"].as_str())
+        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a != b);
+    let sample = incarnation(row);
+    let stable =
+        h["candidate_boot"] == sample && provisional.is_some() && h["candidate_ip"] == row["ip"];
+    if !newer || !port_changed || !stable || !lease(row) {
+        let h = &mut c["holds"][id];
+        h["candidate_ip"] = row["ip"].clone();
+        h["candidate_boot"] = sample;
+        return true;
+    }
+    for key in ["ip", "actual4", "port"] {
+        c["bindings"][id][key] = row[key].clone();
+    }
+    c["holds"][id]["lease_verified_at"] = json!(now);
+    false
+}
+
+fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
+    let extra = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("额外网卡 "));
+    let waiting = awaiting_lease(c, row, rows, id, health::stamp(), leased);
     let h = &c["holds"][id];
+    let restarted = row["boot"].is_string() && h["boot"].is_string() && row["boot"] != h["boot"];
+    let b = &c["bindings"][id];
     let safe = eligible(row, b, rows);
     let clear = row["risk"].is_null();
     let changed = ["ip", "mac", "bridge"]
@@ -206,11 +290,14 @@ fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
         .any(|k| row[*k].as_str().is_some_and(|s| !s.is_empty()) && row[*k] != b[*k]);
     let severe = b.is_object()
         && ((changed && ready(row)) || (!clear && !extra(&row["risk"])) || (ready(row) && !safe));
-    let direct = !severe
+    let direct = !waiting
+        && !severe
         && safe
         && (clear || extra(&row["risk"]))
         && h["locked"] != true
-        && (extra(&h["reason"]) || h["manual_direct"] == true);
+        && (extra(&h["reason"])
+            || h["manual_direct"] == true
+            || h["lease_verified_at"].is_number());
     let mode = if !b.is_object() {
         "unbound"
     } else if direct {
@@ -218,7 +305,9 @@ fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
     } else {
         "full"
     };
-    let phase = if waiting || (!ready(row) && !severe) {
+    let phase = if waiting {
+        "等待启动与 DHCP 核验"
+    } else if !ready(row) && !severe {
         "启动 / 重装初始化"
     } else if direct && clear {
         "待管理员复核"
@@ -233,15 +322,17 @@ fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
             h["lease_pending"] = json!(health::stamp());
         }
     } else {
-        h.as_object_mut().unwrap().remove("lease_pending");
+        for k in ["lease_pending", "candidate_ip", "candidate_boot"] {
+            h.as_object_mut().unwrap().remove(k);
+        }
     }
-    if severe && !waiting {
+    if severe && !waiting && h["locked"] != true {
         h["locked"] = json!(true);
         h["escalation"] = row["risk"]
             .as_str()
             .map_or(json!("身份变化或地址冲突"), |s| json!(s));
     }
-    if !waiting && ready(row) && row["boot"].is_string() {
+    if !waiting && !severe && ready(row) && row["boot"].is_string() {
         if restarted {
             h["rechecked_at"] = json!(health::stamp());
         }
@@ -255,6 +346,9 @@ fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
     }
     h["mode"] = json!(mode);
     h["phase"] = json!(phase);
+    if direct {
+        c["verified_boot"][id] = incarnation(row);
+    }
     if c["bindings"][id].is_object() {
         c["bindings"][id]["held"] = json!(true);
         c["bindings"][id]["direct_only"] = json!(direct);
@@ -298,7 +392,14 @@ pub fn set_mode(c: &mut Value, v: &Value) -> Result<()> {
         clients.remove(id);
     }
     update_hold(&mut observed, r, rows, id);
-    for field in ["bindings", "clients", "holds", "excluded", "roster"] {
+    for field in [
+        "bindings",
+        "clients",
+        "holds",
+        "excluded",
+        "roster",
+        "verified_boot",
+    ] {
         if let Some(value) = observed[field].get(id) {
             c[field][id] = value.clone();
         } else if let Some(map) = c[field].as_object_mut() {
@@ -313,6 +414,9 @@ pub fn set_mode(c: &mut Value, v: &Value) -> Result<()> {
 }
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
+    if let Some(m) = c["verified_boot"].as_object_mut() {
+        m.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
+    }
     if let Some(m) = c["misses"].as_object_mut() {
         m.retain(|id, _| {
             rows.iter()
@@ -343,9 +447,16 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
         } else if let Some(m) = c["misses"].as_object_mut() {
             m.remove(id);
         }
+        if reason.is_none()
+            && c["bindings"][id].is_object()
+            && ready(row)
+            && !c["holds"][id].is_object()
+        {
+            c["verified_boot"][id] = incarnation(row);
+        }
         if let Some(reason) = reason {
             if !c["holds"][id].is_object() {
-                c["holds"][id] = json!({"reason":reason,"observed":row,"previous":previous,"at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()});
+                c["holds"][id] = json!({"dhcp_review":reason=="已登记的 ip 发生变化","reason":reason,"observed":row,"previous":previous,"at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()});
             }
         }
         if c["holds"][id].is_object() {
@@ -487,6 +598,9 @@ pub fn intervene(c: &mut Value, v: &Value) -> Result<()> {
             ] {
                 c["bindings"][id][k] = row[k].clone();
             }
+            for k in ["lease_pending", "candidate_ip", "candidate_boot"] {
+                c["holds"][id].as_object_mut().unwrap().remove(k);
+            }
             c["holds"][id]["reviewed"] = json!(health::stamp());
         }
     }
@@ -614,4 +728,72 @@ fn dhcp_grace_is_elapsed_time_not_poll_count() {
     c["misses"]["x"]["since"] = json!(health::stamp() - 46);
     scan(&mut c, &[r]);
     assert_eq!(c["bindings"]["x"]["held"], true);
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+
+    fn fixture() -> (Value, Value) {
+        let row = json!({"status":"Running","observed":true,"id":"a","ip":"10.0.0.2","actual4":["10.0.0.2"],"bridge":"br0","mac":"mac","boot":"old","port":"veth1"});
+        let mut c =
+            json!({"bindings":{"a":row},"holds":{"a":{"reason":"额外网卡 wg0","boot":"old"}}});
+        c["verified_boot"]["a"] = incarnation(&row);
+        let mut next = row.clone();
+        next["ip"] = json!("10.0.0.3");
+        next["actual4"] = json!(["10.0.0.3"]);
+        (c, next)
+    }
+    #[test]
+    fn stale_boot_then_delayed_lease_then_restart() {
+        let (mut c, mut r) = fixture();
+        scan(&mut c, &[r.clone()]);
+        assert_eq!(c["holds"]["a"]["mode"], "full");
+        assert_ne!(c["holds"]["a"]["locked"], true);
+        let t = c["holds"]["a"]["lease_pending"].as_u64().unwrap();
+        r["boot"] = json!("new");
+        assert!(awaiting_lease(&mut c, &r, &[], "a", t + 1, |_| panic!(
+            "old veth"
+        )));
+        r["port"] = json!("veth2");
+        assert!(awaiting_lease(&mut c, &r, &[], "a", t + 2, |_| panic!(
+            "first sample"
+        )));
+        assert!(awaiting_lease(&mut c, &r, &[], "a", t + 3, |_| false));
+        let mut saved: Value = serde_json::from_str(&c.to_string()).unwrap();
+        assert!(!awaiting_lease(&mut saved, &r, &[], "a", t + 4, |_| true));
+        assert_eq!(saved["bindings"]["a"]["ip"], r["ip"]);
+        assert_eq!(saved["bindings"]["a"]["held"], true);
+        assert_eq!(saved["excluded"]["a"], true);
+    }
+    #[test]
+    fn same_boot_cannot_reuse_lease_or_reset_deadline() {
+        let (mut c, r) = fixture();
+        scan(&mut c, &[r.clone()]);
+        let t = c["holds"]["a"]["lease_pending"].as_u64().unwrap();
+        assert!(awaiting_lease(&mut c, &r, &[], "a", t + 44, |_| panic!(
+            "not restarted"
+        )));
+        assert!(!awaiting_lease(&mut c, &r, &[], "a", t + 45, |_| true));
+        assert_eq!(c["holds"]["a"]["locked"], true);
+        assert_ne!(c["bindings"]["a"]["ip"], r["ip"]);
+    }
+    #[test]
+    fn conflicting_or_static_identity_cannot_auto_renew() {
+        for key in ["static4", "mac", "bridge", "collision", "locked", "block"] {
+            let (mut c, mut r) = fixture();
+            r["boot"] = json!("new");
+            r["port"] = json!("veth2");
+            let mut others = vec![];
+            match key {
+                "static4" => r[key] = json!(true),
+                "collision" => others.push(json!({"id":"other","ip":r["ip"],"bridge":"br0"})),
+                "locked" => c["holds"]["a"]["locked"] = json!(true),
+                "block" => c["bindings"]["a"]["target"] = json!("block"),
+                _ => r[key] = json!("other"),
+            }
+            assert!(!awaiting_lease(&mut c, &r, &others, "a", 100, |_| true));
+            assert_ne!(c["bindings"]["a"]["ip"], r["ip"]);
+        }
+    }
 }

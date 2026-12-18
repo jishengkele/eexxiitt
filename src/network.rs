@@ -349,6 +349,9 @@ impl Manager {
             let rows = inventory.as_array().unwrap();
             address_watch::merge(&mut c);
             guard::scan(&mut c, rows);
+            if c["holds"].as_object().into_iter().flatten().any(|(_,h)|h["lease_pending"].is_number()){
+                address_watch::retry_lease();
+            }
             metrics::sample(&c, rows);
             for (id, h) in c["holds"].as_object().into_iter().flatten() {
                 if !old["holds"][id].is_object() {

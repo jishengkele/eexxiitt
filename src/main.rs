@@ -67,6 +67,7 @@ fn list() -> Result<Value> {
                 .or(cfg[format!("volatile.{key}.hwaddr")].as_str())
                 .unwrap_or("")
                 .to_lowercase();
+            row["static4"]=json!(d["ipv4.address"].as_str().is_some_and(|v|!v.is_empty()));
             let mut ip = d["ipv4.address"].as_str().unwrap_or("").to_owned();
             if ip.is_empty() {
                 if let Some(n) = i["state"]["network"].as_object() {

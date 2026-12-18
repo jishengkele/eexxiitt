@@ -1,11 +1,9 @@
-Shlii Exit v0.7.9 · Linux amd64 · out v0.4.2
+Shlii Exit v0.7.10 · Linux amd64 · out v0.4.2
 
-**升级前请检查已有隔离名单。** 因额外网卡隔离的受管实例，通过身份核验后将允许入口 IPv4 直连。这会使用入口机公网 IP，用户自建隧道也可能经入口出网。需要继续禁止直连时请预先设置独立限制。
+- 修复 Incus 动态 DHCP 重装时，新 IP 先于启动信息出现导致的误锁。新增「等待启动与 DHCP 核验」状态，核验期间仍阻断主动出网。
+- 核对启动时间、宿主侧网卡、连续观测、动态租约及地址唯一性。通过后仅恢复入口 IPv4 直连，不恢复落地、应用分流或用户授权。
+- 核验窗口为 45 秒，控制器重启不重置。未通过时保持阻断。已完全隔离的实例仍需人工复核。
 
-- 落地隔离保留入口直连，阻断受管落地及应用分流，撤销自助权限并移除受管 out。主网卡身份异常及管理员完全隔离仍阻断主动出网。
-- 启动和重装后重新核验 Incus 网络身份。动态地址变化需核实租约，无法验证时保持阻断。重装不会自动恢复落地权限。
-- 面板支持完全隔离、仅恢复入口直连、重新登记身份和复核解除，显示启动核验与风险升级记录。
+执行 `shliiexit update` 更新。升级前请核对隔离名单，入口直连会使用宿主机公网 IP。重要旧版纯时间戳备份请提前移出程序目录，升级成功后会清理旧版和临时升级备份。
 
-执行 `shliiexit update` 更新。升级成功后会清理旧版纯时间戳和临时升级备份，请先将重要历史备份移出程序数据目录。
-
-[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.9/README.md) · [隔离处置](https://github.com/jishengkele/eexxiitt/blob/v0.7.9/docs/operations.md)
+[安装命令](https://github.com/jishengkele/eexxiitt/blob/v0.7.10/README.md) · [核验与处置](https://github.com/jishengkele/eexxiitt/blob/v0.7.10/docs/operations.md)
