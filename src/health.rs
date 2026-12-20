@@ -228,32 +228,36 @@ fn classify_only_known_signals(){
  assert_eq!(diagnose(0,&json!({"kind":"ss","check_udp":true}),&checks)["stage"],"udp");
 }
 
-pub fn scheduled(n: u64, e: &Value, last: Option<&Value>) -> Value {
+pub fn scheduled(n: u64, e: &Value, last: Option<&Value>, strict: bool) -> Value {
     let previous = last.filter(|r| r["slot"] == n);
     let at = previous.and_then(|r| r["sampled"].as_u64()).unwrap_or(0);
     let full = stamp().saturating_sub(at) >= 300;
-    // Run the optional diagnostic alongside the existing suite. The controller
-    // must not wait indefinitely for an unsupported source query.
-    let (tx,rx)=std::sync::mpsc::channel();
-    if full {
-        let node=e.clone();
-        std::thread::spawn(move ||{let _=tx.send(split::source_check(n,&node));});
-    }
-    let mut checks = suite(n, e, full);
-    if full && checks["tcp4"].is_object() {
-        let observed=rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
-        checks["dns_source"]=json!({"ip":observed,"https":checks["tcp4"]["ip"],"at":stamp()});
-    }
+    let mut checks=sample(n,e,full,full||strict);
     if !full {
         if let Some(r) = previous {
-            for k in ["tcp6", "udp4", "udp6","dns_source"] {
-                if checks[k].is_null() && !r["checks"][k].is_null() {
+            for k in ["tcp6","udp4","udp6","dns_source"] {
+                if checks[k].is_null() && !r["checks"][k].is_null() && !(strict && k=="dns_source") {
                     checks[k] = r["checks"][k].clone();
                 }
             }
         }
     }
     json!({"diagnosis":diagnose(n,e,&checks),"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}})
+}
+pub fn sample(n:u64,e:&Value,full:bool,source:bool)->Value{
+    // Run the optional diagnostic alongside the existing suite. The controller
+    // must not wait indefinitely for an unsupported source query.
+    let (tx,rx)=std::sync::mpsc::channel();
+    if source {
+        let node=e.clone();
+        std::thread::spawn(move ||{let _=tx.send(split::source_check(n,&node));});
+    }
+    let mut checks = suite(n, e, full);
+    if source && checks["tcp4"].is_object() {
+        let observed=rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
+        checks["dns_source"]=json!({"ip":observed,"https":checks["tcp4"]["ip"],"at":stamp()});
+    }
+    checks
 }
 pub fn suite(n: u64, e: &Value, manual: bool) -> Value {
     let six = engine::supports6(e) && (manual || e["check6"] == true);

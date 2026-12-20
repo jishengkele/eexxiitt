@@ -436,21 +436,23 @@ pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, V
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|n|!failover::hidden(c,n.as_str().unwrap_or("")))
         .map(|name| {
             let k = name.as_str().unwrap_or("");
             let state = if k == "direct" {
                 "直连"
             } else {
-                health::state(&c["exits"][k], reports.get(k))
+                let dst=failover::active(c,k);
+                if dst=="block" {"故障"}else{health::state(&c["exits"][dst],reports.get(dst))}
             };
             let l=&c["limits"][k];
  let state=if ops::mode(c,k)!="normal"{"维护中"}else if l["manual"]==false{"暂停自选"}else if b["target"]!=k&&!ops::room(c,k,false){"已满"}else{state};
- json!({"name":name,"tcp_only":matches!(c["exits"][k]["kind"].as_str(),Some("http"|"https")),"ms":reports.get(k).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
+ json!({"name":name,"tcp_only":matches!(c["exits"][k]["kind"].as_str(),Some("http"|"https")),"ms":reports.get(failover::active(c,k)).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
         })
         .collect();
-    let active = policy::actual(b);
+    let active = failover::effective(c,b);
     let visible = items.iter().any(|r| r["name"] == active);
-    json!({"ok":true,"selected":b["target"],"current":if !visible&&b["redirect"].is_string(){"维护中"}else if !visible && b["failed_over"]==true{"备用线路"}else{active},"failover":b["failed_over"]==true,"items":items})
+    json!({"ok":true,"selected":b["target"],"current":if !visible&&b["redirect"].is_string(){"维护中"}else if !visible && b["failed_over"]==true{"备用线路"}else if failover::hidden(c,active){"备用线路"}else{active},"failover":active!="block" && active!=b["target"] && !b["redirect"].is_string(),"items":items})
 }
 
 // Event stream only requests reconciliation. All identities and privileges come

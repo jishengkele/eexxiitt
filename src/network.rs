@@ -240,6 +240,11 @@ fn rules(cfg: &Value) -> Result<String> {
     Ok(text)
 }
 fn apply(c: &Value) -> Result<()> {
+    let projected;
+    let c=if c["pairs"].as_object().is_some_and(|m|!m.is_empty()){
+        projected=failover::project(c)?;
+        &projected
+    }else{c};
     let r = rules(c)?;
     split::apply(c, r)
 }
@@ -565,7 +570,7 @@ impl Manager {
                         .into_iter()
                         .flatten()
                         .any(|(_, l)| l["mode"] == "maintenance" && l["to"] == name.as_str())
-                    || policy::uses(&state, name)
+                    || failover::member(&state,name) || policy::uses(&state, name)
                     || e["ddns"] == true
                     || state["bindings"].as_object().unwrap().values().any(|b| {
                         b["target"].as_str() == Some(name.as_str()) && b["backup"].is_string()
@@ -578,6 +583,7 @@ impl Manager {
             if e["ddns"] == true {
                 self.test_exit(name, e, false)?;
             } else if self.probes.len() < 8 && !self.probes.contains_key(name) {
+                let strict=failover::expected(&state,name).is_some();
                 let node = e.clone();
                 let last = self.reports.get(name).cloned();
                 self.probes.insert(
@@ -585,7 +591,7 @@ impl Manager {
                     (
                         e.clone(),
                         std::thread::spawn(move || {
-                            health::scheduled(slot(&node), &node, last.as_ref())
+                            health::scheduled(slot(&node), &node, last.as_ref(),strict)
                         }),
                     ),
                 );
@@ -651,7 +657,7 @@ impl Manager {
                             c["exits"][name]["resolved"] = json!(address);
                             let switch = (|| -> Result<()> {
                                 set(&address)?;
-                                verify_pin(n, e, &c["limits"][name]["pin"])?;
+                                if failover::member(&c,name){failover::verify_target(&c,name,e)?}else{verify_pin(n, e, &c["limits"][name]["pin"])?;}
                                 self.db.execute(
                                     "UPDATE state SET data=? WHERE id=1",
                                     [c.to_string()],
@@ -704,7 +710,7 @@ impl Manager {
             }
         }
         let mut sample =
-            health::scheduled(n, e, if manual { None } else { self.reports.get(name) });
+            health::scheduled(n, e, if manual { None } else { self.reports.get(name) },failover::expected(&live,name).is_some());
         report["slot"] = json!(n);
         report["diagnosis"]=sample["diagnosis"].take();
         report["sampled"] = sample["sampled"].take();
@@ -747,7 +753,9 @@ impl Manager {
         }
         let pin = state["limits"][name]["pin"].as_str();
         let mismatch = pin.is_some_and(|ip| checks["tcp4"]["ip"].as_str().is_some_and(|x| ip != x));
-        let ok = health::passes(e, &checks) && !mismatch;
+        let expected=failover::expected(&state,name);
+        let drift=expected.is_some_and(|ip|[&checks["tcp4"]["ip"],&checks["dns_source"]["ip"]].iter().any(|v|v.as_str().is_some_and(|s|s!=ip)));
+        let ok=failover::evidence(e,&checks,expected) && !mismatch;
         if mismatch && state["limits"][name]["locked"] != true {
             let mut locked = state.clone();
             locked["limits"][name]["locked"] = json!(true);
@@ -763,7 +771,7 @@ impl Manager {
             );
         }
         if !ok {
-            report["cause"] = json!(if mismatch {
+            report["cause"] = json!(if drift {"主备公网地址或 DNS 来源改变"} else if expected.is_some() && checks["tcp4"].is_object() && !checks["dns_source"]["ip"].is_string() {"无法确认 DNS 来源"} else if mismatch {
                 "实际出口 IP 不符"
             } else if !std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e))).exists() {
                 "隧道接口不存在"
@@ -803,7 +811,8 @@ impl Manager {
             .unwrap_or(0)
             + 1;
         report[count_key] = json!(count);
-        report["threshold"] = json!(state["limits"][name]["fail"].as_u64().unwrap_or(2));
+        let pair=&state["pairs"][failover::owner(&state,name).unwrap_or(name)];
+        report["threshold"] = json!(pair["fail"].as_u64().or(state["limits"][name]["fail"].as_u64()).unwrap_or(2));
         metrics::record("探测", name, &report);
         self.reports.insert(name.into(), report);
         let threshold = state["limits"][name][if ok { "recover" } else { "fail" }]
@@ -816,6 +825,18 @@ impl Manager {
             self.db
                 .execute("UPDATE state SET data=? WHERE id=1", [reset.to_string()])?;
         }
+        if failover::member(&state,name) {
+            let old=self.read()?;
+            let mut next=old.clone();
+            if let Some(event)=failover::advance(&mut next,name,ok,count,drift||mismatch){
+                apply(&next)?;
+                if let Err(err)=self.db.execute("UPDATE state SET data=? WHERE id=1",[next.to_string()]){
+                    apply(&old)?;return Err(err.into());
+                }
+                metrics::record("主备变化",name,&event);
+                guest::sync(&next,false);
+            }
+        }
         if count >= threshold {
             let old = self.read()?;
             let mut c = old.clone();
@@ -825,7 +846,7 @@ impl Manager {
             let mut extra = std::collections::BTreeMap::<String, u64>::new();
             let mut tested = std::collections::BTreeMap::new();
             for b in c["bindings"].as_object_mut().unwrap().values_mut() {
-                if b["redirect"].is_string()
+                if old["pairs"][name].is_object() || b["redirect"].is_string()
                     || b["target"] != name
                     || (b["failed_over"] == true) != ok
                 {
@@ -905,7 +926,7 @@ impl Manager {
         }
         if matches!(
             op.as_str(),
-            "limits" | "allocate" | "rate" | "isolation" | "release_hold" | "reidentify" | "guest"
+            "failover" | "limits" | "allocate" | "rate" | "isolation" | "release_hold" | "reidentify" | "guest"
         ) && !lookup
         {
             metrics::record(&op, &subject, &json!({"ok":result.is_ok()}));
@@ -915,7 +936,7 @@ impl Manager {
         }
         if matches!(
             op.as_str(),
-            "dns"
+            "failover" | "dns"
                 | "default"
                 | "create"
                 | "replace"
@@ -974,6 +995,8 @@ impl Manager {
             return Ok(guest::reply(&old, id, &self.reports));
         }
         let t = field(&v, "target")?;
+        ensure!(!failover::hidden(old,t),"未授权");
+        let actual=failover::active(old,t);
         if b["target"] != t {
             ops::admit(c, t)?;
             ensure!(old["limits"][t]["manual"] != false, "禁止自选");
@@ -998,8 +1021,8 @@ impl Manager {
         );
         if t != "direct" {
             ensure!(
-                exits.get(t).is_some_and(|e| access::public(e)
-                    && health::state(e, self.reports.get(t)) != "故障"
+                access::public(&old["exits"][t]) && exits.get(actual).is_some_and(|e| ops::mode(old,actual)=="normal"
+                    && health::state(e, self.reports.get(actual)) != "故障"
                     && std::path::Path::new(&format!("/sys/class/net/sle{}", slot(e))).exists()),
                 "出口不可用"
             );
@@ -1012,14 +1035,12 @@ impl Manager {
         let mut quota=json!({"rate":c["rate"],"switches":{(id):c["switches"][id]}});
         ops::throttle(&mut quota,id)?;
         if t != "direct" {
-            let e = &old["exits"][t];
+            let e=&old["exits"][actual];
             ensure!(
-                *tested.entry(t.to_string()).or_insert_with(|| verify_pin(
-                    slot(e),
-                    e,
-                    &old["limits"][t]["pin"]
-                )
-                .is_ok()),
+                *tested.entry(actual.to_string()).or_insert_with(|| {
+                    if failover::member(old,actual){failover::verify_target(old,actual,e).is_ok()}
+                    else{verify_pin(slot(e),e,&old["limits"][actual]["pin"]).is_ok()}
+                }),
                 "出口实际检测未通过"
             );
         }
@@ -1054,6 +1075,14 @@ impl Manager {
         }
         let mut remove = None;
         match op {
+            "failover"=>{
+                failover::configure(&mut c,&v)?;
+                apply(&c)?;
+                for n in [name,v["backup"].as_str().unwrap_or("")] {
+                    self.probes.remove(n);
+                    self.reports.remove(n);
+                }
+            }
             "history" => return metrics::query(&v),
             "activity" => return metrics::activity(),
             "case_note" => {
@@ -1164,7 +1193,7 @@ impl Manager {
                 apply(&c)?;
             }
             "library" => return Ok(policy::library(&c)),
-            "diagnose" => return policy::explain(&c, &v),
+            "diagnose" => return policy::explain(&failover::project(&c)?, &v),
             "stats" => return Ok(json!({"hits":split::stats()})),
             "refresh_catalog" => {
                 let script = std::env::var("SHLII_CATALOG")
@@ -1195,7 +1224,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -1469,6 +1498,9 @@ impl Manager {
                     "无效的出口名称"
                 );
                 if op == "replace" {
+                    if failover::member(&old,name){
+                        ensure!(v["exit"]["dedicated"]!=true && (v["exit"]["protected"]==true)==(old["exits"][name]["protected"]==true),"请先解除出口级主备再修改线路类别");
+                    }
                     ensure!(
                         ops::mode(&old, name) != "maintenance"
                             || old["limits"][name]["to"] == "block"
@@ -1549,7 +1581,7 @@ impl Manager {
                     return Ok(json!({"ok":health::passes(&e,&report),"checks":report,"diagnosis":diagnosis}));
                 }
                 if e["monitor"] == true || e["ddns"] == true || e["check6"] == true || e["check_udp"] == true || op == "replace" {
-                    if let Err(reason)=verify_pin(n,&e,&old["limits"][name]["pin"]){
+                    if let Err(reason)=if failover::member(&old,name){failover::verify_target(&old,name,&e)}else{verify_pin(n,&e,&old["limits"][name]["pin"])}{
                         engine::stop(n,field(&e,"kind")?);
                         bail!("候选出口未应用：{reason}")
                     }
@@ -1566,6 +1598,7 @@ impl Manager {
                 }
             }
             "delete" => {
+                ensure!(!failover::member(&old,name),"请先解除出口级故障转移");
                 ensure!(
                     !old["bindings"].as_object().unwrap().values().any(|b| [
                         "target", "backup", "home", "standby"
@@ -1660,7 +1693,7 @@ impl Manager {
         {
             if matches!(
                 op,
-                "dns"
+                "failover" | "dns"
                     | "allocate"
                     | "limits"
                     | "default"
@@ -1707,7 +1740,7 @@ impl Manager {
         }
         if matches!(
             op,
-            "limits"
+            "failover" | "limits"
                 | "allocate"
                 | "govern"
                 | "bind"
@@ -1722,7 +1755,7 @@ impl Manager {
         }
         if matches!(
             op,
-            "limits"
+            "failover" | "limits"
                 | "allocate"
                 | "guest"
                 | "clients"

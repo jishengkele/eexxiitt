@@ -13,6 +13,7 @@ mod diagnostics;
 mod doh;
 mod engine;
 mod guard;
+mod failover;
 mod guest;
 mod health;
 mod incidents;

@@ -52,16 +52,17 @@ fn sample(e: &Value) -> Value {
 }
 pub fn request(c: &Value, id: &str, n: &str, last: bool) -> Result<Value> {
     ensure!(
-        !c["holds"][id].is_object()
+        !failover::hidden(c,n) && !c["holds"][id].is_object()
             && c["bindings"][id]["target"] != "block"
             && c["clients"][id]["allowed"]
                 .as_array()
                 .is_some_and(|a| a.contains(&json!(n))),
         "未开放"
     );
+    let n=failover::active(c,n);
     let e = c["exits"][n].clone();
     ensure!(
-        n == "direct" || (access::public(&e) && ops::mode(c, n) == "normal"),
+        n == "direct" || ((access::public(&e)||failover::owner(c,n).is_some()) && ops::mode(c, n) == "normal"),
         "不可测试"
     );
     let key = hex::encode(Sha256::digest(json!([n, e]).to_string().as_bytes()));

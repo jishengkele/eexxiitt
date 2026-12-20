@@ -5,7 +5,7 @@ pub fn used(c: &Value, n: &str) -> u64 {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, b)| b["target"] == n || policy::actual(b) == n)
+        .filter(|(_, b)| b["target"] == n || failover::effective(c,b) == n)
         .count() as u64
 }
 pub fn mode<'a>(c: &'a Value, n: &str) -> &'a str {
@@ -101,6 +101,7 @@ pub fn configure(c: &mut Value, v: &Value) -> Result<()> {
         "容量、预留、权重或池名称无效"
     );
     let m = field(v, "mode")?;
+    ensure!(m=="normal" || !failover::member(c,n),"请先解除出口级主备再暂停或维护");
     ensure!(
         c["limits"][n]["locked"] != true || v["unlock"] == true,
         "出口已锁定"
@@ -230,7 +231,7 @@ pub fn allocate(
         let mut candidates = vec![];
         for (n, l) in c["limits"].as_object().into_iter().flatten() {
             let e = &c["exits"][n];
-            if l["pool"] != pool
+            if l["pool"] != pool || failover::hidden(c,n)
                 || l["auto"] == false
                 || e["dedicated"] == true
                 || e["admin"] == true
