@@ -228,7 +228,7 @@ pub fn compile(c: &Value) -> Result<(HashMap<String, Plan>, Value)> {
     ensure!(entries(&g["rules"]).count() <= 128, "策略上限 128 条");
     for (id, b) in c["bindings"].as_object().into_iter().flatten() {
         if b["held"] != true
-            && (b["strict"] == true || b["dual"] == true || doh::needed(&c["exits"][actual(b)]))
+            && (b["strict"] == true || b["dual"] == true || actual(b) != "direct")
         {
             plans.insert(id.clone(), Plan::default());
         }
@@ -367,6 +367,21 @@ pub fn explain(c: &Value, v: &Value) -> Result<Value> {
     Ok(
         json!({"target":target,"app":hit.map(|h|h.1),"default":actual(b),"rules":plans.get(id).map(|p|&p.rules),"domain":d}),
     )
+}
+#[test]
+fn dns_follows_effective_binding_without_editing_grants() {
+    for kind in ["ss", "socks5", "vless", "vless-ws", "http", "https", "wg"] {
+        let c=json!({"exits":{"a":{"kind":kind,"doh":false},"b":{}},
+            "bindings":{"native":{"target":"direct"},"x":{"target":"a"},
+            "y":{"target":"a","failed_over":true,"backup":"b"},
+            "z":{"target":"a","redirect":"block"},"held":{"target":"a","held":true},
+            "blocked":{"target":"block"}}});
+        let (plans,_)=compile(&c).unwrap();
+        assert_eq!(plans.len(),4);
+        for id in ["x","y","z","blocked"] {assert!(plans.contains_key(id));}
+        assert_eq!(actual(&c["bindings"]["y"]),"b");
+        assert_eq!(actual(&c["bindings"]["z"]),"block");
+    }
 }
 #[test]
 fn ordering() {

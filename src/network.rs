@@ -452,6 +452,14 @@ impl Manager {
                     .iter()
                     .find(|r| r["id"] == *id && r["status"] == "Running")
                 {
+                    // SLAAC can complete after the first IPv4 enrollment. Only learn
+                    // a single, verified DNS source, never change dual-stack identity.
+                    if b["dual"]!=true && b["held"]!=true && i["ip"]==b["ip"] && i["mac"]==b["mac"]
+                        && i["bridge"]==b["bridge"] && guard::risk(i,b).is_none()
+                        && i["ip6"].is_string() && i["actual6"].as_array().is_some_and(|a|a.len()==1 && a[0]==i["ip6"])
+                        && (policy::actual(b)!="direct" || b["strict"]==true) {
+                        b["ip6"]=i["ip6"].clone();
+                    }
                     for key in ["port", "name", "project"] {
                         if i[key].as_str().is_some_and(|s| !s.is_empty()) {
                             b[key] = i[key].clone();
@@ -1187,7 +1195,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"operations":incidents::snapshot(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {

@@ -232,10 +232,21 @@ pub fn scheduled(n: u64, e: &Value, last: Option<&Value>) -> Value {
     let previous = last.filter(|r| r["slot"] == n);
     let at = previous.and_then(|r| r["sampled"].as_u64()).unwrap_or(0);
     let full = stamp().saturating_sub(at) >= 300;
+    // Run the optional diagnostic alongside the existing suite. The controller
+    // must not wait indefinitely for an unsupported source query.
+    let (tx,rx)=std::sync::mpsc::channel();
+    if full {
+        let node=e.clone();
+        std::thread::spawn(move ||{let _=tx.send(split::source_check(n,&node));});
+    }
     let mut checks = suite(n, e, full);
+    if full && checks["tcp4"].is_object() {
+        let observed=rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
+        checks["dns_source"]=json!({"ip":observed,"https":checks["tcp4"]["ip"],"at":stamp()});
+    }
     if !full {
         if let Some(r) = previous {
-            for k in ["tcp6", "udp4", "udp6"] {
+            for k in ["tcp6", "udp4", "udp6","dns_source"] {
                 if checks[k].is_null() && !r["checks"][k].is_null() {
                     checks[k] = r["checks"][k].clone();
                 }

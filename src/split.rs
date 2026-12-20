@@ -40,6 +40,7 @@ struct State {
     clients: HashMap<(String, IpAddr), Guest>,
     slots: HashMap<String, u64>,
     connect: BTreeSet<u64>,
+    plain: BTreeSet<u64>,
     handles: HashMap<String, JoinHandle<()>>,
     db: Option<Connection>,
     hits: HashMap<(String, String), u64>,
@@ -56,7 +57,9 @@ fn slot(map: &HashMap<String, u64>, target: &str) -> Result<u64> {
     if target == "direct" {
         return Ok(0);
     }
-    Ok(*map.get(target).context("应用出口不存在")?)
+    let n=*map.get(target).context("应用出口不存在")?;
+    ensure!((1..=512).contains(&n), "落地槽位无效");
+    Ok(n)
 }
 fn verdict(map: &HashMap<String, u64>, target: &str) -> Result<String> {
     if target == "block" {
@@ -110,6 +113,15 @@ pub fn expired() -> bool {
         )
         .unwrap_or(false)
     })
+}
+pub fn dns_status() -> Value {
+    let st = STATE.lock().unwrap();
+    let mut out=json!({});
+    for ((_,ip),g) in &st.clients {
+        out[&g.id]["target"]=json!(g.default);
+        out[&g.id][if ip.is_ipv4() {"v4"}else{"v6"}]=json!(true);
+    }
+    out
 }
 pub fn stats() -> Value {
     let st = STATE.lock().unwrap();
@@ -252,9 +264,9 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         decl+=&format!("map apps_{idx} {{ type ipv4_addr : verdict; }}\nmap apps6_{idx} {{ type ipv6_addr : verdict; }}\n");
         // Incus can advertise a local IPv6 resolver even to IPv4-only customers.
         // Proxy DNS on that address without enabling general IPv6 forwarding.
-        if !dual {
-            input += &format!("{src} meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
-        }
+        // A stale conntrack entry or an unregistered source must never reach
+        // local dnsmasq. Accepted REDIRECTs have already changed port to PORT.
+        input += &format!("{src} meta l4proto {{ tcp, udp }} th dport 53 counter reject with icmpx type port-unreachable\n");
         for v6 in [false, true] {
             let (key, fam, pool, suffix) = if v6 {
                 if !dual && !b["ip6"].is_string() {
@@ -403,6 +415,9 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         .filter(|(_, e)| doh::needed(e))
         .map(|(name, _)| slots[name])
         .collect();
+    st.plain = c["exits"].as_object().unwrap().iter()
+        .filter(|(_, e)| e["kind"] == "socks5" && !doh::needed(e))
+        .map(|(name, _)| slots[name]).collect();
     st.slots = slots;
     st.db = Some(db);
     st.cache.clear();
@@ -637,6 +652,54 @@ fn exchange(req: &[u8], ip: Ipv4Addr, n: u64, tcp: bool) -> Result<Vec<u8>> {
         .await?
     })
 }
+// Slot zero is reserved for explicit direct routing. Never retry on the host.
+fn resolve_via(n:u64, encrypted:bool, plain:bool, custom:Option<Ipv4Addr>, q:&[u8], tcp:bool)->Result<Vec<u8>> {
+    let ip=custom.unwrap_or(Ipv4Addr::new(1,1,1,1));
+    if n==0 { return exchange(q,ip,0,tcp); }
+    if encrypted && matches!(ip.octets(),[1,1,1,1]|[8,8,8,8]) {
+        return doh::exchange(n,q,custom);
+    }
+    // A configured resolver is authoritative. Preserve UDP-only private DNS.
+    if custom.is_some() && !encrypted && !tcp {
+        return exchange(q,ip,n,false).or_else(|_|exchange(q,ip,n,true));
+    }
+    // TCP works on proxies without UDP. Automatic fallback stays on this slot.
+    exchange(q,ip,n,true).or_else(|err|{
+        if custom.is_some() {Err(err)}
+        else if plain {exchange(q,ip,n,false)}
+        else {doh::exchange(n,q,None)}
+    })
+}
+
+// The resolver's observed address is independent of the HTTPS probe.
+// A failed or unsupported CHAOS TXT lookup is never proof of a leak.
+fn observed_ip(q:&[u8],b:&[u8])->Result<Ipv4Addr>{
+    ensure!(b.len()>q.len() && b[..2]==q[..2] && b[2]&128!=0 && b[3]&15==0 &&
+        u16at(b,6)?==1 && question(q)?==question(b)?, "DNS probe");
+    let mut pos=q.len();
+    if u16at(b,pos)?==0xc00c {pos+=2;} else {
+        ensure!(b.get(pos..pos+q.len()-16)==Some(&q[12..q.len()-4]),"DNS owner");
+        pos+=q.len()-16;
+    }
+    ensure!(u16at(b,pos)?==16 && u16at(b,pos+2)?==3,"TXT CH");
+    let len=u16at(b,pos+8)? as usize;
+    let txt=b.get(pos+10..pos+10+len).context("DNS TXT")?;
+    ensure!(len>1 && txt[0] as usize==len-1,"DNS IP");
+    Ok(std::str::from_utf8(&txt[1..])?.parse()?)
+}
+pub fn source_check(n:u64,e:&Value)->Option<Ipv4Addr>{
+    if n==0{return None}
+    let encrypted=doh::needed(e);
+    let plain=e["kind"]=="socks5" && !encrypted;
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        // Drive the I/O reactor while the blocking resolver waits on its handle.
+        rt.block_on(async move { tokio::task::spawn_blocking(move || {
+        let mut q=b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x06whoami\x0acloudflare\0\0\x10\0\x03".to_vec();
+        q[..2].copy_from_slice(&rand::random::<[u8;2]>());
+        let b=resolve_via(n,encrypted,plain,None,&q,true).ok()?;
+        observed_ip(&q,&b).ok()
+    }).await.ok().flatten() })
+}
 async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -> Option<Vec<u8>> {
     let ip = peer.ip();
     let g = {
@@ -662,14 +725,14 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     }
     let matched = g.plan.lookup(&domain);
     let target = matched.map_or(g.default.as_str(), |v| v.0);
-    if target == "block"
+    if g.default == "block" || target == "block"
         || (g.strict
             && (matched.is_none() || !matches!(t, 1 | 28 | 64 | 65) || u16at(&q, end - 2)? != 1))
     {
         return Ok(response(&q, end, 5, &[]));
     }
     let cachekey = (g.id.clone(), format!("{t}/{domain}"));
-    let (n, connect) = {
+    let (n, connect, plain) = {
         let mut st = STATE.lock().unwrap();
         ensure!(st.generation == gen, "policy changed");
         if let Some((_, app)) = matched {
@@ -692,9 +755,9 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
             }
         }
         let n = slot(&st.slots, target)?;
-        (n, st.connect.contains(&n))
+        (n, st.connect.contains(&n), st.plain.contains(&n))
     };
-    if connect && !g.dual && t == 28 {
+    if n != 0 && !g.dual && t == 28 {
         return Ok(response(&q, end, 0, &[]));
     }
     // Strict mode never relays opaque additional records or client EDNS options.
@@ -706,13 +769,7 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
         q.clone()
     };
     req[..2].copy_from_slice(&rand::random::<[u8; 2]>());
-    let ip = g.dns.unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
-    let mut resp = if connect && matches!(ip.octets(), [1, 1, 1, 1] | [8, 8, 8, 8]) {
-        doh::exchange(n, &req, g.dns)?
-    } else {
-        // An explicitly configured third-party resolver must not be silently replaced.
-        exchange(&req, ip, n, tcp || connect)?
-    };
+    let mut resp = resolve_via(n, connect, plain, g.dns, &req, tcp)?;
     ensure!(
         resp.len() >= 12
             && resp[..2] == req[..2]
@@ -724,7 +781,7 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     let mut st = STATE.lock().unwrap();
     ensure!(st.generation == gen, "policy changed");
     if matched.is_none() || !matches!(t, 1 | 28) || u16at(&q, end - 2)? != 1 {
-        if connect && !tcp && resp.len() > 512 {
+        if !tcp && resp.len() > 512 {
             let mut short = response(&q, end, 0, &[]);
             short[2] |= 2;
             return Ok(short);
@@ -755,6 +812,29 @@ fn process(g: Guest, gen: u64, q: Vec<u8>, tcp: bool) -> Result<Vec<u8>> {
     }
     Ok(result)
 }
+#[test]
+fn resolver_address_requires_valid_txt_answer(){
+    let q=b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x06whoami\x0acloudflare\0\0\x10\0\x03";
+    let mut b=q.to_vec();
+    b[2]=0x81;b[7]=1;
+    b.extend_from_slice(b"\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x0a\x09192.0.2.1");
+    assert_eq!(observed_ip(q,&b).unwrap().to_string(),"192.0.2.1");
+    for i in 0..b.len(){assert!(observed_ip(q,&b[..i]).is_err())}
+    b[0]=3;assert!(observed_ip(q,&b).is_err());
+}
+#[test]
+fn diagnostic_finishes_when_interface_is_missing() {
+    let (tx,rx)=std::sync::mpsc::channel();
+    std::thread::spawn(move || {let _=tx.send(source_check(999999,&json!({"kind":"socks5","doh":false})));});
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),None);
+}
+#[test]
+fn missing_egress_is_not_direct() {
+    let slots=HashMap::from([("broken".to_string(),0)]);
+    assert_eq!(slot(&slots,"direct").unwrap(),0);
+    for bad in ["broken","deleted","block"] { assert!(slot(&slots,bad).is_err()); }
+}
+
 #[test]
 fn shared_address() {
     let q=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03okx\x03com\x00\x00\x01\x00\x01";
