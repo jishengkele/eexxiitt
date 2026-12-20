@@ -581,8 +581,9 @@ fn listing(switch: bool) -> Result<()> {
             continue;
         }
         match query(target) {
-            Ok(_) => {
-                println!("  ✓ 切换成功  {}", clean(label(target)));
+            Ok(reply) => {
+                let message = if reply["unchanged"] == true { "已选择该出口，未重复切换" } else { "切换成功" };
+                println!("  ✓ {message}  {}", clean(label(target)));
                 match input("  [1] 测试当前出口  [2] 继续切换  [0] 返回 › ")?.as_str()
                 {
                     "1" => {

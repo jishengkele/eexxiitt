@@ -12,13 +12,16 @@ async function annotate(){
  try{await p.api('case_note',{id:caseId.value,note:note.value});note.value='';name.value=caseId.value;await load()}catch(e:any){error.value=e.message}
 }
 const tags:any={normal:'正常',pause:'暂停新增',maintenance:'维护中'}
+const abnormal=computed(()=>p.status.instances.filter((i:any)=>i.issues?.length))
+const stopMinutes=(t:string)=>Math.max(0,Math.floor((Date.now()-Date.parse(t))/60000))
 const guest=(id:any)=>p.status.instances.find((i:any)=>i.id===id)?.name||id
 const when=(t:number)=>new Date(t*1000).toLocaleString()
 const fmt=(n:number)=>n>1048576?(n/1048576).toFixed(2)+' MiB':(n/1024).toFixed(1)+' KiB'
 const summary=computed(()=>[["运行实例",p.status.instances.filter((i:any)=>i.status==='Running').length],["只读 out",Object.values(p.status.clients||{}).filter(x=>x==='只读').length],["出口故障",p.status.exits.filter((e:any)=>e.state==='故障').length],["当前隔离",Object.keys(p.status.holds||{}).length],["维护中",Object.values(p.status.limits||{}).filter((l:any)=>l.mode==='maintenance').length]])
 const totals=computed(()=>{const m=new Map();for(const r of history.value.bytes)if(r.pool){let x=m.get(r.pool)||{kind:'资源池',id:r.pool,up:0,down:0};x.up+=r.up;x.down+=r.down;m.set(r.pool,x)}return [...m.values(),...history.value.bytes]})
+const eventType=ref('探测')
 async function load(){
- try{history.value=await p.api('history',{hours:hours.value,name:name.value,kind:p.tab==='健康中心'?'探测':p.tab==='网络异常'&&!name.value?'隔离':''});error.value=''}catch(e:any){error.value=e.message}
+ try{history.value=await p.api('history',{hours:hours.value,name:name.value,kind:p.tab==='健康中心'?eventType.value:p.tab==='网络异常'&&!name.value?'隔离':''});error.value=''}catch(e:any){error.value=e.message}
 }
 watch([()=>p.tab,hours,name],load,{immediate:true})
 const timer=setInterval(()=>{if(!document.hidden&&!working.value&&!edit.value){p.submit('status');load()}},30000)
@@ -45,16 +48,21 @@ function exportLog(){
 <div class="ops">
 <div class="cards"><article v-for="[title,n] in summary"><small>{{title}}</small><strong>{{n}}</strong></article></div>
 <section><select v-model="hours"><option v-for="h in tab==='流量统计'?[1,6,24,168,720,2160,8760]:[1,6,24,168,720,2160]" :value="h">{{h<24?h+' 小时':h/24+' 天'}}</option></select><button class="soft" @click="submit('status');load()">刷新</button><button class="soft" @click="exportLog">导出当前事件</button><span role="alert">{{error}}</span></section>
+<article v-if="['运行总览','网络异常'].includes(tab)&&(abnormal.length||status.operations?.stops?.length||status.operations?.unavailable)">
+<b>Incus 运行异常与停止任务</b><p>只读提示，不代表网络隔离。启动或关机期间可能短暂出现，请刷新复核。</p>
+<p v-if="status.operations?.unavailable">停止任务数据暂不可用</p>
+<p v-for="o in status.operations?.stops" :class="{warn:stopMinutes(o.since)>=5}">{{o.project}} / {{o.name}} · {{stopMinutes(o.since)>=5?'停止超过 5 分钟，建议检查宿主机进程和存储':'停止中'}} · {{stopMinutes(o.since)}} 分钟</p>
+<p class="warn" v-for="i in abnormal">{{i.project}} / {{i.name}} · {{i.issues.join(' · ')}}</p></article>
 <template v-if="tab==='网络异常'">
 <article><b>异常档案 · 按 UUID 归档</b><table><thead><tr><th>实例</th><th>风险</th><th>7 天 / 90 天</th><th>最近异常</th><th>处置</th></tr></thead><tbody><tr v-for="(r,id) in history.risk"><td>{{guest(id)}}<small>{{id}}</small></td><td>{{r.week>=3?'高 · 重复发生':status.holds?.[id]?'待复核':'已离开隔离列表'}}</td><td>{{r.week}} / {{r.total}}</td><td>{{when(r.last)}}</td><td><button class="soft" @click="caseId=String(id);name=caseId">打开档案</button></td></tr></tbody></table>
 <form v-if="caseId" @submit.prevent="annotate"><label>{{guest(caseId)}}<input v-model.trim="note" required maxlength="160" placeholder="复核结论或处置备注"></label><button>追加记录</button><button type="button" class="soft" @click="name='';caseId=''">全部档案</button></form></article>
 <article v-if="!Object.keys(status.holds||{}).length">当前没有隔离实例</article>
-<article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?(status.bindings[id].direct_only?'仅入口 IPv4 直连':'完全隔离'):'仅撤销客户端'}} · {{h.phase}} · out {{status.clients[id]||'等待确认'}}</p>
+<article v-for="(h,id) in status.holds"><b>{{guest(id)}} · {{h.reason}}</b><p>{{when(h.at)}} · {{status.bindings[id]?(status.bindings[id].direct_only?'仅入口 IPv4 直连':'完全隔离'):'未接管 · 禁止落地'}} <span v-if="status.bindings[id]">· {{h.phase}}</span> · out {{status.clients[id]||'等待确认'}}</p>
 <p v-if="h.lease_pending">新地址 {{h.candidate_ip}} · 核验期间暂停主动出网。超时后保持完全隔离，请核对 Incus 租约再重新登记。</p><p v-if="h.rechecked_at">启动 / 重装后核验 {{when(h.rechecked_at)}} <span v-if="h.lease_verified_at"> · 已核对 Incus 租约 {{when(h.lease_verified_at)}}</span></p><p v-if="h.rebuilt_at">检测到实例代次或镜像变化 {{when(h.rebuilt_at)}}，不自动恢复授权。</p>
 <p v-if="h.escalation">风险升级记录 · {{h.escalation}}</p>
 <p>登记 {{h.previous?.ip}} / {{h.previous?.mac}} · 原出口 {{h.previous?.target}}</p>
 <p>发现 {{h.observed?.actual4}} {{h.observed?.actual6}} / {{h.observed?.mac}}</p>
-<p>仅入口直连可用于软件源和系统初始化，仍禁止落地和应用分流。完全隔离会阻断主动出网。复核解除后需重新授权。</p>
+<p v-if="!status.bindings[id]">仅撤销受管客户端和落地授权，未封禁原生网络。</p><p v-else>仅入口直连可用于软件源和系统初始化，仍禁止落地和应用分流。完全隔离会阻断主动出网。复核解除后需重新授权。</p>
 <button v-if="status.bindings[id]" class="soft" @click="isolate(String(id),status.bindings[id].direct_only?'full':'direct')">{{status.bindings[id].direct_only?'完全隔离':'恢复入口直连'}}</button>
 <button class="soft" @click="submit('sync')">重新检查</button> <button v-if="status.bindings[id]" class="soft" @click="reidentify(String(id))">重新登记</button> <button @click="release(String(id))">复核解除</button></article>
 </template>
@@ -79,10 +87,13 @@ function exportLog(){
 <label v-if="edit.mode==='maintenance'">维护期间<select v-model="edit.to"><option value="@pool">同池自动接替</option><option value="block">阻断此出口</option><option v-for="e in status.exits.filter(x=>x.name!==edit.name)" :value="e.name">{{e.name}}</option></select></label>
 <button :disabled="working">预览并保存</button><button type="button" class="soft" @click="edit=null">取消</button></form>
 <article><p>必选项决定故障切换。可选的 IPv6 或 UDP 不通时，IPv4 TCP 仍可使用。开启定期探测后，完整能力约每 5 分钟复测一次，也可手动检测。HTTP/HTTPS 通过加密 DNS 解析域名，不具备普通 UDP 能力。</p><table><thead><tr><th>出口 / 资源池</th><th>健康 · 样本通过率</th><th>维护</th><th>占用 / 名额</th><th>实际地址</th><th>能力</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}<small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small></td><td>{{status.limits?.[e.name]?.locked?'地址锁定':tags[status.limits?.[e.name]?.mode||'normal']}}<small v-if="status.limits?.[e.name]?.waiting?.length">待迁 {{status.limits[e.name].waiting.length}}</small><small v-if="status.limits?.[e.name]?.until">观察至 {{when(status.limits[e.name].until)}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><Capabilities :exit="e"/></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
+<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}<small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small>
+<small v-if="e.health?.failures">连续 {{e.health.failures}} 次 · 自 {{when(e.health.since)}}</small>
+<small v-else-if="e.health?.recovered">恢复于 {{when(e.health.recovered)}}</small>
+<small v-if="e.health?.ddns">DDNS · {{e.health.ddns.state}} {{e.health.ddns.reason}} · 生效 {{e.health.ddns.active}}<span v-if="e.health.ddns.candidate"> → 候选 {{e.health.ddns.candidate}}</span><span v-if="e.health.ddns.retry_at"> · 第 {{e.health.ddns.failures}} 次失败，{{when(e.health.ddns.retry_at)}} 后重试</span></small></td><td>{{status.limits?.[e.name]?.locked?'地址锁定':tags[status.limits?.[e.name]?.mode||'normal']}}<small v-if="status.limits?.[e.name]?.waiting?.length">待迁 {{status.limits[e.name].waiting.length}}</small><small v-if="status.limits?.[e.name]?.until">观察至 {{when(status.limits[e.name].until)}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><Capabilities :exit="e"/></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
 </template>
-<article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
-<div v-if="tab==='健康中心'" class="trend"><span v-for="r in history.events.slice(0,100).reverse()" :style="{background:r.data.error?'#c65338':'#138a78',height:Math.min(90,8+(r.data.result?.ms||0)/5)+'px'}" :title="when(r.at)+' '+r.id+' '+(r.data.result?.ms??'失败')"></span></div>
-<details v-for="r in history.events"><summary>{{when(r.at)}} · {{r.kind}} · {{guest(r.id)}} · {{r.data.note||r.data.action||r.data.reason||r.data.cause||r.data.error||r.data.result?.ip||''}}</summary><pre>{{JSON.stringify(r.data,null,2)}}</pre></details></article>
+<article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="eventType" @change="load"><option>探测</option><option>DDNS</option><option>出口恢复</option><option>地址变化</option></select><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
+<div v-if="tab==='健康中心'&&eventType==='探测'" class="trend"><span v-for="r in history.events.slice(0,100).reverse()" :style="{background:r.data.error?'#c65338':'#138a78',height:Math.min(90,8+(r.data.result?.ms||0)/5)+'px'}" :title="when(r.at)+' '+r.id+' '+(r.data.result?.ms??'失败')"></span></div>
+<details v-for="r in history.events"><summary>{{when(r.at)}} · {{r.kind}} · {{guest(r.id)}} · {{r.data.note||r.data.action||r.data.reason||r.data.cause||r.data.state||r.data.error||r.data.result?.ip||''}}</summary><pre>{{JSON.stringify(r.data,null,2)}}</pre></details></article>
 </div>
 </template>

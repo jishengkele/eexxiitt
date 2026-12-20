@@ -6,6 +6,7 @@ pub struct Manager {
     db: Connection,
     reports: std::collections::BTreeMap<String, Value>,
     retries: std::collections::BTreeMap<String, Retry>,
+    inventory: Option<(std::time::Instant,Value)>,
     cursor: usize,
     probes: std::collections::BTreeMap<String, (Value, std::thread::JoinHandle<Value>)>,
 }
@@ -252,6 +253,7 @@ impl Manager {
             db,
             reports: Default::default(),
             retries: Default::default(),
+            inventory: None,
             cursor: 0,
             probes: Default::default(),
         };
@@ -342,10 +344,13 @@ impl Manager {
         Ok(())
     }
     pub fn reconcile(&mut self) -> Result<()> {
+        requests::flush();
+        self.inventory=None;
         let old = self.read()?;
         let mut c = old.clone();
         {
             let inventory = list()?;
+            self.inventory=Some((std::time::Instant::now(),inventory.clone()));
             let rows = inventory.as_array().unwrap();
             address_watch::merge(&mut c);
             guard::scan(&mut c, rows);
@@ -588,14 +593,21 @@ impl Manager {
         if e["ddns"] == true {
             let previous = field(e, "resolved")?;
             match health::resolve(field(e, "server")?, previous, e["aaaa"] == true) {
-                Err(_) => report["dns"] = json!("解析失败，保留原地址"),
+                Err(_) => {
+                report["dns"]=json!("解析失败，保留原地址");
+                report["ddns"]=json!({"state":"解析失败","active":previous});
+                },
                 Ok(address) if address != previous => {
                     report["dns"] = json!(address);
+                    report["ddns"]=json!({"state":"待验证","candidate":address,"active":previous});
                     let retry = self.retries.get(name).filter(|v| v.address == address);
                     let failures = retry.map_or(0, |v| v.failures);
                     if let Some(left) =
                         retry.and_then(|r| r.remaining(&address, manual, std::time::Instant::now()))
                     {
+                        report["ddns"]["state"]=json!("等待重试");
+                        report["ddns"]["failures"]=json!(failures);
+                        report["ddns"]["retry_at"]=json!(stamp+left.as_secs()+1);
                         report["warning"] = json!(format!(
                             "候选地址连续失败 {failures} 次，至少 {} 秒后重试",
                             left.as_secs() + 1
@@ -650,6 +662,11 @@ impl Manager {
                             .map(|_| ())
                         };
                         if let Err(err) = update {
+                            report["ddns"]["state"]=json!("候选验证失败");
+                            let message=err.to_string();
+                            report["ddns"]["reason"]=json!(message.strip_prefix("候选出口未应用：").unwrap_or("候选配置或验证失败，保留原地址"));
+                            report["ddns"]["failures"]=json!(failures+1);
+                            report["ddns"]["retry_at"]=json!(health::stamp()+(15u64<<failures.min(3)));
                             self.retries.insert(
                                 name.to_owned(),
                                 Retry::failed(address, failures.saturating_add(1)),
@@ -657,6 +674,7 @@ impl Manager {
                             eprintln!("DDNS {name} 更新未提交 {err}");
                             report["warning"] = json!("更新失败，保留原地址")
                         } else {
+                            report["ddns"]=json!({"state":"已切换","previous":previous,"active":address});
                             self.retries.remove(name);
                         }
                     }
@@ -664,13 +682,23 @@ impl Manager {
                 Ok(address) => {
                     self.retries.remove(name);
                     report["dns"] = json!(address);
+                    report["ddns"]=json!({"state":"地址一致","active":address});
                 }
             }
         }
-        let n = slot(&self.read()?["exits"][name]);
+        let live=self.read()?;
+        let e=&live["exits"][name];
+        let n = slot(e);
+        if let Some(ddns)=report.get("ddns") {
+            let old=&self.reports.get(name).map(|r|&r["ddns"]);
+            if old.is_none_or(|r|r["state"]!=ddns["state"] || r["candidate"]!=ddns["candidate"] || r["failures"]!=ddns["failures"]) {
+                metrics::record("DDNS",name,ddns);
+            }
+        }
         let mut sample =
             health::scheduled(n, e, if manual { None } else { self.reports.get(name) });
         report["slot"] = json!(n);
+        report["diagnosis"]=sample["diagnosis"].take();
         report["sampled"] = sample["sampled"].take();
         let checks = sample["checks"].take();
         if manual {
@@ -734,7 +762,7 @@ impl Manager {
             } else if e["kind"] == "wg" && report["handshake"][0] == 0 {
                 "无有效握手"
             } else if !checks["tcp4"].is_object() {
-                "IPv4 HTTPS 失败"
+                report["diagnosis"]["summary"].as_str().unwrap_or("IPv4 HTTPS 失败")
             } else if doh::needed(e) && !checks["doh"].is_object() {
                 "经落地出口的加密 DNS 失败"
             } else if e["check6"] == true && !checks["tcp6"].is_object() {
@@ -750,6 +778,15 @@ impl Manager {
             report["error"] = json!("必选探测失败");
         }
         report["checks"] = checks;
+        let previous=self.reports.get(name);
+        if !ok {
+            report["since"]=json!(previous.and_then(|v|v["since"].as_u64()).unwrap_or_else(health::stamp));
+        }else if let Some(since)=previous.and_then(|v|v["since"].as_u64()){
+            report["recovered"]=json!(health::stamp());
+            metrics::record("出口恢复",name,&json!({"since":since,"seconds":health::stamp().saturating_sub(since)}));
+        }else if let Some(prev)=previous{
+            report["recovered"]=prev["recovered"].clone();
+        }
         let count_key = if ok { "successes" } else { "failures" };
         let count = self
             .reports
@@ -850,6 +887,7 @@ impl Manager {
         let action=if op=="isolation" && v["mode"]=="full" {"完全隔离"} else if op=="isolation" {"恢复入口直连"} else {&op};
         let lookup = op == "guest" && v["target"] == "";
         let result = self.execute(v, candidate);
+        if op=="guest" && result.as_ref().is_ok_and(|v|v["unchanged"]==true){return result;}
         if matches!(op.as_str(), "isolation" | "release_hold" | "reidentify") {
             for id in &subjects {
                 if let Some(id) = id.as_str() {
@@ -920,6 +958,7 @@ impl Manager {
             auth["key"].is_string() && auth["key"] == v["key"] && b["ip"] == v["ip"],
             "无权操作"
         );
+        ensure!(b["held"]!=true && !old["holds"][id].is_object() && old["excluded"][id]!=true,"实例已隔离");
         if let Some(n) = v["test"].as_str() {
             return diagnostics::request(old, id, n, v["last"] == true);
         }
@@ -958,8 +997,12 @@ impl Manager {
             );
         }
         if b["target"] == t {
-            return Ok(guest::reply(&old, id, &self.reports));
+            return Ok(json!({"ok":true,"unchanged":true}));
         }
+        // Check cooldown before launching any expensive verification. Commit
+        // only the new timestamps after the check succeeds.
+        let mut quota=json!({"rate":c["rate"],"switches":{(id):c["switches"][id]}});
+        ops::throttle(&mut quota,id)?;
         if t != "direct" {
             let e = &old["exits"][t];
             ensure!(
@@ -972,7 +1015,7 @@ impl Manager {
                 "出口实际检测未通过"
             );
         }
-        ops::throttle(c, id)?;
+        c["switches"][id]=quota["switches"][id].take();
         let b = &mut c["bindings"][id];
         b.as_object_mut().unwrap().remove("redirect");
         if b["backup"].is_string() {
@@ -1004,6 +1047,7 @@ impl Manager {
         let mut remove = None;
         match op {
             "history" => return metrics::query(&v),
+            "activity" => return metrics::activity(),
             "case_note" => {
                 let id = field(&v, "id")?;
                 ensure!(id.len() <= 64, "实例标识错误");
@@ -1143,7 +1187,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"operations":incidents::snapshot(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -1256,8 +1300,11 @@ impl Manager {
                     &single
                 };
                 ensure!(requests.len() <= 160, "请求过多");
+                let repeats=requests.iter().all(|r|r["id"].as_str().is_some_and(|id|old["bindings"][id]["target"]==r["target"]));
                 let inv = if requests.iter().all(|r| r["target"] == "") {
                     json!([])
+                } else if let Some((_,rows))=self.inventory.as_ref().filter(|(when,_)|repeats && when.elapsed()<Duration::from_secs(12)){
+                    rows.clone()
                 } else {
                     list()?
                 };
@@ -1276,6 +1323,8 @@ impl Manager {
                             "出口实际检测未通过" => "实际出网检测失败，保留原出口",
                             "出口暂停分配" | "禁止自选" => "该线路已暂停分配",
                             "实例已变化" => "实例网络发生变化，请联系管理员",
+                            "无权操作"|"未授权"|"实例已隔离"=>"当前实例没有该出口权限",
+                            "出口不可用"=>"出口不可用，请刷新后选择健康线路",
                             _ => "操作未完成，请刷新列表或联系管理员",
                         };
                         json!({"ok":false,"reason":reason})
@@ -1295,23 +1344,29 @@ impl Manager {
                     guest::refresh_resolvers(&old, &c);
                     guest::sync(&c, false);
                 }
+                let mut wrote=false;
                 for (req, ans) in requests.iter().zip(answers.iter_mut()) {
                     if req["target"] != "" {
                         let id = req["id"].as_str().unwrap_or("");
-                        if op == "batch" {
+                        let unchanged=ans["unchanged"]==true;
+                        if unchanged {
+                            requests::repeat(id,req["target"].as_str().unwrap_or(""));
+                        } else if op=="batch" && (ans["ok"]==true || requests::failure(id,ans["reason"].as_str().unwrap_or("请求失败"))) {
+                            wrote=true;
                             let _=self.db.execute("INSERT INTO audit(at,op,subject,success) VALUES(unixepoch(),'guest',?,?)",rusqlite::params![id,ans["ok"]==true]);
                             metrics::record(
                                 "guest",
                                 id,
-                                &json!({"ok":ans["ok"],"target":if ans["ok"]==true{req["target"].clone()}else{Value::Null}}),
+                                &json!({"ok":ans["ok"],"reason":ans["reason"],"target":if old["clients"][id]["allowed"].as_array().is_some_and(|a|a.contains(&req["target"])){req["target"].clone()}else{Value::Null}}),
                             );
                         }
                         if ans["ok"] == true {
                             *ans = guest::reply(&c, id, &self.reports);
+                            if unchanged {ans["unchanged"]=json!(true);}
                         }
                     }
                 }
-                if op == "batch" {
+                if wrote {
                     let _ = self.db.execute(
                         "DELETE FROM audit WHERE id <= (SELECT max(id)-1000 FROM audit)",
                         [],
@@ -1481,18 +1536,15 @@ impl Manager {
                 engine::start(n, &e)?;
                 if op == "trial" {
                     let report = health::suite(n, &e, e["kind"] == "socks5");
+                    let diagnosis=health::diagnose(n,&e,&report);
                     engine::stop(n, field(&e, "kind")?);
-                    return Ok(json!({"ok":health::passes(&e,&report),"checks":report}));
+                    return Ok(json!({"ok":health::passes(&e,&report),"checks":report,"diagnosis":diagnosis}));
                 }
-                if (e["monitor"] == true
-                    || e["ddns"] == true
-                    || e["check6"] == true
-                    || e["check_udp"] == true
-                    || op == "replace")
-                    && verify_pin(n, &e, &old["limits"][name]["pin"]).is_err()
-                {
-                    engine::stop(n, field(&e, "kind")?);
-                    bail!("候选出口未通过实际出网探测，未应用")
+                if e["monitor"] == true || e["ddns"] == true || e["check6"] == true || e["check_udp"] == true || op == "replace" {
+                    if let Err(reason)=verify_pin(n,&e,&old["limits"][name]["pin"]){
+                        engine::stop(n,field(&e,"kind")?);
+                        bail!("候选出口未应用：{reason}")
+                    }
                 }
                 if let Some(bad) = c["bad"].as_object_mut() {
                     bad.remove(name);

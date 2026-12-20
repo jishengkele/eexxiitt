@@ -19,7 +19,7 @@ pub fn start() {
         for (kind, id, v) in rx {
             let res = (|| -> Result<()> {
                 let mut d = db()?;
-                d.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS events(at INTEGER,kind TEXT,subject TEXT,data TEXT);CREATE INDEX IF NOT EXISTS bytime ON events(at);CREATE TABLE IF NOT EXISTS bytes(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));")?;
+                d.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS events(at INTEGER,kind TEXT,subject TEXT,data TEXT);CREATE INDEX IF NOT EXISTS bytime ON events(at);CREATE INDEX IF NOT EXISTS bykindtime ON events(kind,at);CREATE TABLE IF NOT EXISTS bytes(at INTEGER,kind TEXT,subject TEXT,pool TEXT,up INTEGER,down INTEGER,PRIMARY KEY(at,kind,subject,pool));")?;
                 let now = health::stamp();
                 let counters = if kind == "sample" {
                     meter::read().unwrap_or_else(|_| {
@@ -202,4 +202,11 @@ pub fn query(v: &Value) -> Result<Value> {
     Ok(
         json!({"discrepancies":diff,"availability":availability,"risk":risk,"events":events,"bytes":bytes,"hits":split::stats(),"live":live,"trend":trend}),
     )
+}
+
+pub fn activity()->Result<Value>{
+    let d=db()?;
+    let mut q=d.prepare("SELECT at,kind,subject,data FROM events WHERE kind IN ('guest','请求汇总') AND at>=unixepoch()-86400 ORDER BY at DESC,rowid DESC LIMIT 500")?;
+    let rows=q.query_map([],|r|Ok(json!({"at":r.get::<_,u64>(0)?,"kind":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"recent":rows,"pending":requests::pending()}))
 }

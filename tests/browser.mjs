@@ -74,6 +74,8 @@ try{
  await protocol.selectOption('vless-ws')
  assert.equal(await page.getByPlaceholder('-----BEGIN CERTIFICATE-----').count(),1)
  await page.getByRole('button',{name:'操作记录'}).click()
+ await page.getByText('查看请求明细',{exact:false}).click()
+ await page.getByText('请求结果',{exact:true}).waitFor()
  await page.locator('thead').getByText('结果',{exact:true}).waitFor()
  await page.getByRole('button',{name:'分流管理'}).click()
  await page.getByText('＋ 新建策略').click()
@@ -91,7 +93,11 @@ try{
   await page.getByRole('button',{name:tab,exact:true}).click()
   await page.locator('.cards').waitFor()
   if(tab==='资源池') await page.getByText('最少用户',{exact:true}).waitFor({state:'attached'})
-  if(tab==='网络异常') await page.getByText('异常档案',{exact:false}).waitFor()
+  if(tab==='网络异常'){
+   await page.getByText('异常档案',{exact:false}).waitFor()
+   await page.getByText('缺少容器 PID',{exact:false}).waitFor()
+   await page.getByText('停止超过 5 分钟',{exact:false}).waitFor()
+  }
   if(tab==='流量统计') await page.getByText('365 天',{exact:true}).waitFor({state:'attached'})
   await page.getByText('历史记录 · 最近 500 条').waitFor()
  }

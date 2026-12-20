@@ -150,7 +150,10 @@ fn main() -> Result<()> {
     .context("出口不在授权列表")?;
     ensure!(row["up"] == true, "出口不可用");
     let name = row["name"].as_str().context("无效出口")?;
-    query(name)?;
-    println!("出口切换成功：{}", label(name));
+    if query(name)?["unchanged"] == true {
+        println!("已选择该出口，未重复切换：{}", label(name));
+    } else {
+        println!("出口切换成功：{}", label(name));
+    }
     Ok(())
 }

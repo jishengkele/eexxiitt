@@ -305,7 +305,7 @@ fn update_hold(c: &mut Value, row: &Value, rows: &[Value], id: &str) {
     } else {
         "full"
     };
-    let phase = if waiting {
+    let phase = if !b.is_object() { "未接管 · 禁止落地" } else if waiting {
         "等待启动与 DHCP 核验"
     } else if !ready(row) && !severe {
         "启动 / 重装初始化"

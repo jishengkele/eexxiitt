@@ -170,6 +170,64 @@ fn udp_at(n: u64, six: bool, other: bool) -> Result<Value> {
 }
 // Keep optional capabilities visible between samples. Only required checks
 // affect failover and admission. Never carry samples across a slot change.
+// Only classify the configured server. Keep logs and credentials on the host.
+fn handshake_hint(log:&str)->Option<&'static str>{
+    let text=log.to_ascii_lowercase();
+    if ["authentication failed","authentication rejected","authentication required","status code: 407","status code 407","username/password authentication","invalid credentials"].iter().any(|v|text.contains(v)){
+        Some("代理日志提示认证失败，请检查凭据")
+    }else if ["certificate verify failed","x509:","tls handshake","tls: failed"].iter().any(|v|text.contains(v)){
+        Some("代理日志提示 TLS 握手异常，请核对证书及 SNI")
+    }else if ["handshake failed","unsupported socks","bad handshake","socks version","no acceptable authentication"].iter().any(|v|text.contains(v)){
+        Some("代理日志提示协议握手失败")
+    }else{None}
+}
+pub fn diagnose(n:u64,e:&Value,checks:&Value)->Value{
+    use std::net::{SocketAddr,TcpStream};
+    use std::time::Instant;
+    if checks["tcp4"].is_object() {
+        if doh::needed(e) && !checks["doh"].is_object(){return json!({"stage":"doh","summary":"经落地出口的加密 DNS 失败"});}
+        if e["check6"]==true && !checks["tcp6"].is_object(){return json!({"stage":"ipv6","summary":"IPv6 HTTPS 失败"});}
+        if !passes(e,checks){return json!({"stage":"udp","summary":"必选 UDP DNS 失败"});}
+        return json!({"stage":"https_ok","summary":"IPv4 HTTPS 已通过"});
+    }
+    if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists(){
+        return json!({"stage":"device","summary":"隧道接口不存在"});
+    }
+    if e["kind"]=="wg" {return json!({"stage":"wg","summary":"WireGuard 出网失败，请检查握手与路由"});}
+    let server=e["resolved"].as_str().or(e["server"].as_str()).unwrap_or("");
+    let Ok(ip)=resolve(server,"",e["aaaa"]==true).and_then(|x|Ok(x.parse::<IpAddr>()?)) else{
+        return json!({"stage":"dns","summary":"宿主机无法解析落地域名"});
+    };
+    let addr=SocketAddr::new(ip,e["port"].as_u64().unwrap_or_default() as u16);
+    let t=Instant::now();
+    if let Err(err)=TcpStream::connect_timeout(&addr,Duration::from_millis(1200)){
+        let msg=match err.kind(){
+            std::io::ErrorKind::ConnectionRefused=>"落地 TCP 端口拒绝连接",
+            std::io::ErrorKind::TimedOut=>"落地 TCP 连接超时",
+            _=>"落地 TCP 不可达"
+        };
+        return json!({"stage":"tcp","summary":msg,"ms":t.elapsed().as_millis()});
+    }
+    let ms=t.elapsed().as_millis();
+    let unit=format!("shlii-proxy@{n}.service");
+      let invocation=run("systemctl",&["show","-p","InvocationID","--value",&unit],"").unwrap_or_default();
+      let logs=if invocation.trim().len()!=32 {String::new()}else{run("timeout",&["2","journalctl","--no-pager",&format!("_SYSTEMD_INVOCATION_ID={}",invocation.trim()),"--since","15 seconds ago","-n","32","-o","cat"],"").unwrap_or_default()};
+    if let Some(reason)=handshake_hint(&logs){
+        return json!({"stage":"handshake","summary":reason,"ms":ms});
+    }
+    json!({"stage":"https","summary":"落地 TCP 可达，代理握手或后续 HTTPS 出网未通过","ms":ms})
+}
+#[test]
+fn classify_only_known_signals(){
+ assert!(handshake_hint("outbound/http[exit]: authentication required").unwrap().contains("认证"));
+ assert!(handshake_hint("TLS: failed").unwrap().contains("TLS"));
+ assert_eq!(handshake_hint("i/o timeout"),None);
+ let checks=json!({"tcp4":{},"udp4":false,"doh":false});
+ assert_eq!(diagnose(0,&json!({"kind":"http"}),&checks)["stage"],"doh");
+ assert_eq!(diagnose(0,&json!({"kind":"ss"}),&checks)["stage"],"https_ok");
+ assert_eq!(diagnose(0,&json!({"kind":"ss","check_udp":true}),&checks)["stage"],"udp");
+}
+
 pub fn scheduled(n: u64, e: &Value, last: Option<&Value>) -> Value {
     let previous = last.filter(|r| r["slot"] == n);
     let at = previous.and_then(|r| r["sampled"].as_u64()).unwrap_or(0);
@@ -184,7 +242,7 @@ pub fn scheduled(n: u64, e: &Value, last: Option<&Value>) -> Value {
             }
         }
     }
-    json!({"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}})
+    json!({"diagnosis":diagnose(n,e,&checks),"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}})
 }
 pub fn suite(n: u64, e: &Value, manual: bool) -> Value {
     let six = engine::supports6(e) && (manual || e["check6"] == true);
@@ -213,7 +271,8 @@ pub fn passes(e: &Value, t: &Value) -> bool {
             || (t["udp4"].is_object() && (e["check6"] != true || t["udp6"].is_object())))
 }
 pub fn verify(n: u64, e: &Value) -> Result<()> {
-    ensure!(passes(e, &suite(n, e, false)), "必选出网能力未通过");
+    let checks=suite(n,e,false);
+    ensure!(passes(e, &checks), "{}",diagnose(n,e,&checks)["summary"].as_str().unwrap_or("必选出网能力未通过"));
     Ok(())
 }
 pub fn state(e: &Value, report: Option<&Value>) -> &'static str {

@@ -40,7 +40,7 @@ export function uniqueName(base:string,taken:Set<string>){
 }
 export function describeTrial(exit:any,result:any){
  const c=result.checks||{}
- const line=result.ok?'✓ 测试通过 · '+c.tcp4.ip+' · '+c.tcp4.ms+' ms':c.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'
+ const line=!result.ok&&!c.tcp4&&result.diagnosis?.summary?result.diagnosis.summary:result.ok?'✓ 测试通过 · '+c.tcp4.ip+' · '+c.tcp4.ms+' ms':c.doh===false?'加密 DNS 失败，请检查该节点能否连接解析服务':'未通过出网检测，请检查节点及必选能力'
  if(exit.kind!=='socks5')return line
  const state=(v:any)=>v?v.ms+' ms':v===false?'未通过':'未检测'
  const tip=c.tcp4&&c.udp4===false&&!exit.doh?' · 建议开启加密 DNS':''

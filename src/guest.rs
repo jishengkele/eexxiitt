@@ -92,9 +92,8 @@ async fn talk(
     let nonce = rand::random::<[u8; 32]>();
     stream.write_all(&nonce).await?;
     let mut line = String::new();
-    tokio::io::BufReader::new((&mut stream).take(512))
-        .read_line(&mut line)
-        .await?;
+    tokio::time::timeout(Duration::from_secs(3),tokio::io::BufReader::new((&mut stream).take(512))
+        .read_line(&mut line)).await??;
     let (mac, msg) = line.trim_end().split_once(' ').context("认证失败")?;
     let tag = hex::decode(mac)?;
     let auth = hmac::Key::new(hmac::HMAC_SHA256, &hex::decode(&key)?);
@@ -108,7 +107,11 @@ async fn talk(
         .strip_prefix("!test:")
         .or_else(|| target.strip_prefix("!last:"));
     let v = json!({"op":"guest","key":key,"id":id,"ip":ip,"target":if test.is_some(){""}else{&target},"test":test,"last":target.starts_with("!last:")});
-    let mut r = tokio::task::spawn_blocking(move || queue(v)).await??;
+    let mut r = if !requests::admit(&id,&v) {
+        json!({"ok":false,"reason":"请求过于频繁，请等 10 秒再试"})
+    }else{
+        tokio::task::spawn_blocking(move || queue(v)).await?.unwrap_or_else(|_|json!({"ok":false,"reason":"控制器繁忙，请稍后刷新确认"}))
+    };
     if r["ok"] != true && !r["reason"].is_string() {
         r = json!({"ok":false})
     }
@@ -126,6 +129,7 @@ fn serve(bridge: &str, addr: Ipv4Addr) -> Result<JoinHandle<()>> {
     let l = TcpListener::from_std(sock)?;
     let name = bridge.to_owned();
     Ok(tokio::spawn(async move {
+        let mut clients=std::collections::HashMap::<String,std::sync::Weak<tokio::sync::Semaphore>>::new();
         let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(160));
         loop {
             let Ok((s, peer)) = l.accept().await else {
@@ -141,11 +145,18 @@ fn serve(bridge: &str, addr: Ipv4Addr) -> Result<JoinHandle<()>> {
             else {
                 continue;
             };
+            clients.retain(|_,v|v.strong_count()>0);
+            let slots=clients.get(&id).and_then(|w|w.upgrade()).unwrap_or_else(||{
+                let s=std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+                clients.insert(id.clone(),std::sync::Arc::downgrade(&s));
+                s
+            });
+            let Ok(client)=slots.try_acquire_owned() else{continue};
             let Ok(permit) = capacity.clone().try_acquire_owned() else {
                 continue;
             };
             tokio::spawn(async move {
-                let _permit = permit;
+                let _permit = (permit,client);
                 let _ = tokio::time::timeout(Duration::from_secs(32), talk(s, id, key, ip)).await;
             });
         }

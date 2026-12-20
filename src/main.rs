@@ -15,6 +15,7 @@ mod engine;
 mod guard;
 mod guest;
 mod health;
+mod incidents;
 mod meter;
 mod metrics;
 mod network;
@@ -22,6 +23,7 @@ mod ops;
 mod panel;
 mod policy;
 mod relay;
+mod requests;
 mod rename;
 mod split;
 const SOCKET: &str = "/run/shlii-exit/control";
@@ -49,6 +51,8 @@ fn list() -> Result<Value> {
         let cfg = &i["config"];
         let id = cfg["volatile.uuid"].as_str().unwrap_or("");
         let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
+        let issues=incidents::issues(&i);
+        if !issues.is_empty(){row["issues"]=json!(issues);}
         row["boot"] = i["last_used_at"].clone();
         row["generation"] = json!([cfg["volatile.uuid.generation"],cfg["volatile.base_image"],cfg["volatile.cloud-init.instance-id"]]).to_string().into();
         let Some(devices) = i["expanded_devices"].as_object().filter(|m| !m.is_empty()) else {
@@ -126,6 +130,7 @@ fn serve() -> Result<()> {
     fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
     let mut probe = std::time::Instant::now() + Duration::from_secs(15);
     let mut last = std::time::Instant::now();
+    incidents::start();
     address_watch::start();
     loop {
         use std::os::fd::AsRawFd;

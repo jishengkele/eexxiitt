@@ -20,7 +20,11 @@ const help:Record<string,string>={
  '维护管理':'暂停新增会保留已有连接。迁移会影响正在使用的实例，先预览，核对备用线路可用性后再确认。',
  '操作记录':'查看管理员与用户的历史操作。失败记录请结合宿主机 shliiexit → 12 查看日志。',
  '使用帮助':'从下方选择任务。日常管理足够完成基础部署，需要独立 DNS、严格策略、备用线路等时再切换到高级管理。'}
-function go(t:string,n=''){focus.value=n;if(t==='资源池'||t==='维护管理')advanced.value=true;tab.value=t;msg.value='';detail.value=null;window.scrollTo(0,0)}
+const activity=ref<any>({recent:[],pending:[]})
+const activityRows=computed(()=>[...activity.value.pending.map((r:any)=>({id:r.id,at:r.at,data:r,kind:'当前汇总'})),...activity.value.recent])
+const guestName=(id:string)=>status.value?.instances?.find((x:any)=>x.id===id)?.name||id
+async function readActivity(){try{activity.value=await api('activity')}catch(e:any){msg.value=e.message}}
+function go(t:string,n=''){if(t==='操作记录')readActivity();focus.value=n;if(t==='资源池'||t==='维护管理')advanced.value=true;tab.value=t;msg.value='';detail.value=null;window.scrollTo(0,0)}
 function add(){go('落地出口');replacing.value=false;name.value='';form.value={kind:'ss',method:'aes-256-gcm',path:'/',mbps:0,monitor:true}}
 function fill(r:any){
  if(!replacing.value)name.value=r.name
@@ -29,8 +33,8 @@ function fill(r:any){
 }
 const usage=(e:any)=>e.dedicated?'分流专用':e.admin?'管理员专用':'普通出口'
 const filteredExits=computed(()=>status.value.exits.filter((e:any)=>[e.name,e.server,e.kind].join(' ').toLowerCase().includes(exitQuery.value.toLowerCase())&&(kindFilter.value==='全部用途'||usage(e)===kindFilter.value)&&(stateFilter.value==='全部状态'||e.state===stateFilter.value)))
-function origin(id:string){const s=status.value;return s.holds?.[id]?'隔离':s.excluded?.[id]?'禁止切换':s.bindings[id]?.inherit?'全局继承':s.allowed?.[id]?'单独授权':'只读'}
-function visible(r:any){const s=status.value;return filter.value==='全部'||(filter.value==='已开放'?s.allowed?.[r.id]:filter.value==='只读'?s.clients?.[r.id]==='只读':filter.value==='异常'?s.holds?.[r.id]:!['已安装','只读'].includes(s.clients?.[r.id]))}
+function origin(id:string){const s=status.value;return s.holds?.[id]?(!s.bindings[id]?'未接管 · 禁止落地':s.bindings[id].direct_only?'落地隔离':'完全隔离'):s.excluded?.[id]?'禁止切换':s.bindings[id]?.inherit?'全局继承':s.allowed?.[id]?'单独授权':'只读'}
+function visible(r:any){const s=status.value;return filter.value==='全部'||(filter.value==='已开放'?s.allowed?.[r.id]:filter.value==='只读'?s.clients?.[r.id]==='只读':filter.value==='异常'?(s.holds?.[r.id]||r.issues?.length||s.operations?.stops?.some((o:any)=>o.name===r.name&&o.project===r.project)):!['已安装','只读'].includes(s.clients?.[r.id]))}
 
 
 async function tryNode(){
@@ -132,6 +136,7 @@ async function submit(op:string,data:any={}){
  if(op==='bind'){selected.value=[];rules.value=[];target.value='direct';backup.value='';dns.value=''}
  if(op==='create'||op==='replace'||op==='rename'){form.value=null;name.value='';replacing.value=false}
  status.value=await api('status')
+ if(tab.value==='操作记录')await readActivity()
  if(!['status','login','probe'].includes(op))msg.value=op==='create'?'出口已添加。首次使用请前往「同步与授权」开放用户权限。':'配置已提交，列表已更新'
  }catch(e:any){msg.value=e.message}finally{token.value='';busy.value=false;ready.value=true}
 }
@@ -239,9 +244,13 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button class="soft" @click="rules.push({cidr:'',target:'direct'})">＋ 添加规则</button><button class="soft" :disabled="busy||!selected.length" @click="submit('policy',{ids:selected,rules})">仅更新已接管实例的规则</button><p>直连、未启用 out、未勾选仍受管且无规则时解除接管。批量应用会覆盖所选实例原有规则。</p></details>
 <section><button :disabled="page<=1" @click="page--">上一页</button>{{page}} / {{Math.max(1,Math.ceil(rows.length/25))}}<button :disabled="page*25>=rows.length" @click="page++">下一页</button></section>
 <article class="drawer" v-if="detail"><button class="soft" @click="detail=null">关闭详情</button><h3>{{detail.name}} · {{origin(detail.id)}}</h3><p>{{detail.kind}}　{{detail.ip}}　{{detail.status}}　{{detail.mac}}</p><p>当前出口 {{routeLabel(detail.id)}}　客户端 {{status.clients?.[detail.id]||'等待'}}　{{status.holds?.[detail.id]?.reason}}</p><p>允许切换 {{status.allowed?.[detail.id]?.map(label).join('、')||'无'}}</p><button v-if="status.bindings[detail.id]&&!status.holds?.[detail.id]" class="soft" @click="isolate(detail.id,'full')">完全隔离</button><button @click="selected=[detail.id];allowed=[...(status.allowed?.[detail.id]||['direct'])];target=status.bindings[detail.id]?.target||'direct';detail=null;windowTop()">选中并调整</button></article><article><table><thead><tr><th>选择</th><th>实例 / 项目</th><th>平台</th><th>系统</th><th>网桥</th><th>内网 IPv4</th><th>出口</th><th>状态</th></tr></thead>
-<tbody><tr v-for="i in rows.slice((page-1)*25,page*25)" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td><button class="soft" @click="detail=i">{{i.name}}</button><small>{{origin(i.id)}}</small><small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{routeLabel(i.id)}}<small v-if="status.bindings[i.id]?.dual">双栈 · {{i.ip6}}</small><small v-if="status.bindings[i.id]?.strict">严格白名单</small><small v-if="status.bindings[i.id]?.native">纯直连保留双栈</small><small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-if="status.bindings[i.id]?.dns">DNS · {{status.bindings[i.id].dns}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}<small v-if="!status.allowed?.[i.id]">out · {{status.clients?.[i.id]||"等待同步"}} {{status.holds?.[i.id]?.reason}}</small><small v-if="status.allowed?.[i.id]">out · {{status.clients?.[i.id]||'等待同步'}}<br>{{status.allowed[i.id].map(label).join('、')}}</small></td></tr></tbody></table></article>
+<tbody><tr v-for="i in rows.slice((page-1)*25,page*25)" :key="i.id"><td><input type="checkbox" v-model="selected" :value="i.id" :disabled="!i.id"></td><td><button class="soft" @click="detail=i">{{i.name}}</button><small>{{origin(i.id)}}</small><small class="warn" v-if="i.issues?.length">{{i.issues.join(' · ')}}</small><small>{{i.project}}</small></td><td>{{i.kind==='container'?'LXC':'KVM'}}</td><td>{{i.os}}</td><td>{{i.bridge}}</td><td>{{i.ip}}</td><td>{{routeLabel(i.id)}}<small v-if="status.bindings[i.id]?.dual">双栈 · {{i.ip6}}</small><small v-if="status.bindings[i.id]?.strict">严格白名单</small><small v-if="status.bindings[i.id]?.native">纯直连保留双栈</small><small v-if="status.bindings[i.id]?.backup">{{status.bindings[i.id].failed_over?'使用中':'备用'}} · {{status.bindings[i.id].backup}}</small><small v-if="status.bindings[i.id]?.dns">DNS · {{status.bindings[i.id].dns}}</small><small v-for="r in status.bindings[i.id]?.rules">{{r.cidr}} → {{label(r.target)}}</small></td><td>{{i.status}}<small v-if="!status.allowed?.[i.id]">out · {{status.clients?.[i.id]||"等待同步"}} {{status.holds?.[i.id]?.reason}}</small><small v-if="status.allowed?.[i.id]">out · {{status.clients?.[i.id]||'等待同步'}}<br>{{status.allowed[i.id].map(label).join('、')}}</small></td></tr></tbody></table></article>
 </template>
 <template v-else-if="tab==='操作记录'">
+<article><b>用户出口请求</b><p>最近 24 小时内的 500 条事件和未归档统计。重复选择与限频约每分钟汇总，失败首条和原因变化单独记录。汇总失败次数包含对应的失败明细。</p>
+<details><summary>查看请求明细（{{activityRows.length}}）</summary>
+<table><thead><tr><th>时间</th><th>实例</th><th>请求结果</th><th>目标 / 最近重复</th><th>原因</th></tr></thead>
+<tbody><tr v-for="r in activityRows"><td>{{new Date(r.at*1000).toLocaleString()}}</td><td>{{guestName(r.id)}}</td><td>{{r.kind==='guest'?(r.data.ok?'成功':'失败'):r.kind+' · 重复 '+r.data.duplicates+' / 限频 '+r.data.limited+' / 失败 '+r.data.failed}}</td><td>{{r.data.target?label(r.data.target):'—'}}</td><td>{{r.data.reason||'—'}}</td></tr></tbody></table></details></article>
 <article><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th scope="col">结果</th></tr></thead>
 <tbody><tr v-if="!status.audit.length"><td colspan="4">暂无操作记录</td></tr><tr v-for="row in status.audit"><td>{{new Date(row.at*1000).toLocaleString()}}</td><td>{{({rename:'出口改名',access:'下发自助权限',guest:'用户出口切换',isolate:'网络隔离',reidentify:'重新登记',isolation:'调整隔离级别',release_hold:'解除隔离',govern:'应用策略',clients:'客户端权限',enroll:'自动接管',dns:'更新 DNS',default:'默认出口',bind:'出口绑定',create:'新增出口',policy:'更新分流',replace:'替换出口',sync:'同步',delete:'删除出口'})[row.op]||row.op}}</td><td>{{row.subject}}</td><td>{{row.success?'成功':'失败'}}</td></tr></tbody></table></article>
 </template>
