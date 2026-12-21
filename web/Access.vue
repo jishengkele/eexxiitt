@@ -4,6 +4,8 @@ const p=defineProps<{status:any,api:Function,submit:Function}>()
 const emit=defineEmits(['go'])
 const s=ref<any>({mode:'all',auto:true,project:'default',target:'direct',direct:true,allowed:['direct'],...p.status.access})
 s.value.allowed=['direct',...(s.value.allowed||[]).filter((n:string)=>n!=='direct')]
+s.value.trusted6=s.value.trusted6||[]
+const uplinks=computed(()=>Array.from(new Set<string>([...s.value.trusted6,...p.status.instances.map((i:any)=>i.candidate6).filter((v:string)=>v&&(s.value.project==='*'||v.split(' ')[0]===s.value.project))])))
 s.value.target='direct'
 s.value.direct=true
 const modes=[
@@ -41,6 +43,10 @@ async function sync(save=false){
 <small v-for="e in status.exits.filter((e:any)=>e.admin||e.dedicated)">🔒 {{e.name}} · {{e.admin?'管理员专用':'分流专用'}}</small>
 
 <p>已接管实例保留当前出口。若不在新列表内，请先迁移或补充勾选。入口直连无 DNS 及分流策略时，新接管实例保留原生双栈；走落地时默认限制主动 IPv6。</p></article>
+<article v-if="uplinks.length"><b>信任宿主机分配的公网 IPv6 网卡</b>
+<p>仅勾选你管理的 Incus routed 上联。按项目、设备和上联匹配，逐台核对宿主机端口、MAC 和固定 IPv6。新增实例自动沿用选择。</p>
+<section><label v-for="v in uplinks" :key="v"><input type="checkbox" :value="v" v-model="s.trusted6">{{v.split(' ').join(' / ')}} · {{status.instances.filter((i:any)=>i.candidate6===v).length}} 台</label></section>
+<p>入口直连保留公网 IPv6。选择落地或启用应用策略时，限制第二张网卡主动出网，防止绕过出口。取消信任可能导致双网卡实例隔离。</p></article>
 <article><b>3　确认同步范围</b>
 <section v-if="s.mode!=='off'"><label><input type="checkbox" v-model="s.auto"> 新建及稍后就绪的实例自动继承</label>
 <label v-if="s.mode!=='split'"><input type="checkbox" v-model="includeReadonly" :disabled="adopt"> 同时开放当前线路在列表内的只读实例（禁用和隔离除外）</label>
@@ -48,6 +54,7 @@ async function sync(save=false){
 <p>自动巡检会安装或修复 out。同步不会主动切换现有用户，启用应用规则可能改变 DNS 和 IPv6 路径。新实例名额不足时将等待下次巡检。</p>
 <button @click="sync()" :disabled="busy">预览影响</button>
 <div v-if="report" class="preview"><h3>预计更新 {{report.changed}} 台 · 新接管 {{report.assigned}} 台</h3>
+<p v-if="report.restored6?.length">将解除 {{report.restored6.length}} 台仅因 Incus 网卡数量被拒绝且已通过核验的未接管实例。其他隔离保留。</p>
 <p v-if="report.allowed.length">用户可选　{{report.allowed.map(label).join("、")}} · 原只读开放 {{report.adopted}} 台</p>
 <p>符合条件 {{report.ready}}　等待就绪或名额 {{report.waiting}}　保留例外 {{report.except}}　隔离或阻断 {{report.blocked}}</p>
 <p v-if="report.conflicts" class="warn">有 {{report.conflicts}} 台的当前出口不在可选列表，请先处理。</p>

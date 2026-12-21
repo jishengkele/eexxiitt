@@ -1255,8 +1255,35 @@ impl Manager {
                 apply(&c)?;
             }
             "access" => {
-                let rows = list()?;
-                let report = access::sync(&mut c, rows.as_array().unwrap(), Some(&v))?;
+                let before=routed::settings(&old["access"]["trusted6"])?;
+                let selected=if !v["ids"].is_array() && v["settings"].get("trusted6").is_some(){
+                    routed::settings(&v["settings"]["trusted6"])?
+                }else{before.clone()};
+                let rows=list_for(&selected)?;
+                let rows=rows.as_array().unwrap();
+                let mut restored=Vec::new();
+                if selected!=before{
+                    for label in selected.lines().filter(|s|!before.lines().any(|x|x==*s)){
+                        ensure!(rows.iter().any(|r|r["candidate6"]==label && (v["settings"]["project"]=="*" || v["settings"]["project"]==r["project"])),"没有匹配的 Incus 上联");
+                    }
+                    for row in rows{
+                        let Some(id)=row["id"].as_str() else{continue};
+                        let h=&c["holds"][id];
+                        if row["routed6"].is_object() && guard::ready(row) && row["risk"].is_null()
+                            && !before.lines().any(|l|row["candidate6"]==l)
+                            && !c["bindings"][id].is_object() && h["mode"]=="unbound"
+                            && h["reason"]=="Incus 网卡数量异常" && h["locked"]!=true
+                            && h["observed"]["name"]==row["name"] && h["observed"]["project"]==row["project"]{
+                            restored.push(id.to_string());
+                            c["holds"].as_object_mut().unwrap().remove(id);
+                            c["excluded"][id]=json!(false);
+                            c["roster"][id]=row.clone();
+                        }
+                    }
+                    guard::scan(&mut c,rows);
+                }
+                let mut report = access::sync(&mut c, rows, Some(&v))?;
+                if selected!=before{restored.sort();report["restored6"]=json!(restored);}
                 if report["conflicts"] == 0 {
                     ops::validate(&old, &c)?;
                     rules(&c)?;
@@ -1737,6 +1764,10 @@ impl Manager {
                 engine::stop(slot(e), field(e, "kind")?)
             }
             return Err(e.into());
+        }
+        if op=="access" {
+            self.inventory=None;
+            if old["holds"]!=c["holds"]{guard::emergency(&c)?;}
         }
         if matches!(op, "isolation" | "release_hold" | "reidentify") {
             guard::emergency(&c)?;

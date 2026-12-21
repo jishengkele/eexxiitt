@@ -1,12 +1,34 @@
 //! Trust is explicit and local to the host. An address in the guest is never proof.
 use super::*;
 use std::net::Ipv6Addr;
-pub fn trusted(i:&Value,key:&str,d:&Value,allow:&str)->Option<Value>{
+pub fn current()->String{
+    let path=format!("{DATA}/state.db");
+    if !std::path::Path::new(&path).exists(){return String::new()}
+    let saved=rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db|db.query_row("SELECT json_extract(data,'$.access.trusted6') FROM state WHERE id=1",[],|r|r.get::<_,Option<String>>(0)));
+    match saved{
+        Ok(Some(v))=>settings(&serde_json::from_str(&v).unwrap_or_default()).unwrap_or_default(),
+        _=>String::new(),
+    }
+}
+pub fn settings(v:&Value)->Result<String>{
+    if v.is_null(){return Ok(String::new())}
+    let entries=v.as_array().context("请选择 Incus 网络")?;
+    ensure!(entries.len()<=64,"信任范围过多");
+    let mut lines=Vec::new();
+    for item in entries{
+        let s=item.as_str().context("网卡选项无效")?;
+        ensure!(s.split(' ').count()==3 && s.split(' ').all(network::valid),"上联配置无效");
+        lines.push(s);
+    }
+    Ok(lines.join("\n"))
+}
+pub fn trusted(i:&Value,key:&str,d:&Value)->Option<Value>{
  let project=i["project"].as_str()?;
  let parent=d["parent"].as_str()?;
  if d["nictype"]!="routed" || d["ipv4.address"].as_str().is_some_and(|a|!a.is_empty())
     || ![project,key,parent].iter().all(|s|network::valid(s))
-    || !allow.lines().any(|l|l.trim()==format!("{project} {key} {parent}")){return None}
+    {return None}
  let ip=d["ipv6.address"].as_str()?.parse::<Ipv6Addr>().ok()?;
  if ip.segments()[0]>>13!=1{return None}
  let cfg=&i["config"];
@@ -45,9 +67,10 @@ pub fn port(r:&Value)->Result<&str>{
 fn trust_requires_exact_host_and_guest_identity(){
  let i=json!({"project":"default","config":{"volatile.eth1.host_name":"veth1","volatile.eth1.hwaddr":"02:00:00:00:00:01"}});
  let d=json!({"parent":"he-ipv6","nictype":"routed","ipv6.address":"2001:db8::1"});
- assert!(trusted(&i,"eth1",&d,"").is_none());
- assert!(trusted(&i,"eth1",&d,"other eth1 he-ipv6").is_none());
- let mut row=json!({"routed6":trusted(&i,"eth1",&d,"default eth1 he-ipv6").unwrap()});
+ assert!(settings(&json!(["* eth1 he-ipv6"])).is_err());
+ assert!(settings(&Value::Null).unwrap().is_empty());
+ assert!(trusted(&i,"eth1",&json!({"nictype":"bridged"})).is_none());
+ let mut row=json!({"routed6":trusted(&i,"eth1",&d).unwrap()});
  let mut net=json!({"eth1":{"host_name":"veth1","hwaddr":"02:00:00:00:00:01","addresses":[{"scope":"global","family":"inet6","address":"2001:db8::1"}]},"wg0":{}});
  let rest=filter(&mut row,&net);
  assert!(rest["wg0"].is_object()&&rest["eth1"].is_null()&&row["risk"].is_null());

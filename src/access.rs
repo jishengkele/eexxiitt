@@ -117,7 +117,8 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
                 "新实例默认入口机直连，指定落地请在实例管理中切换"
             );
         }
-        c["access"] = json!({"mode":p["mode"],"target":p["target"],"project":p["project"].as_str().unwrap_or("default"),"direct":p["direct"]!=false,"allowed":p["allowed"],"auto":p["auto"]==true});
+        let trusted=p.get("trusted6").unwrap_or(&c["access"]["trusted6"]).clone();
+        c["access"] = json!({"trusted6":trusted,"mode":p["mode"],"target":p["target"],"project":p["project"].as_str().unwrap_or("default"),"direct":p["direct"]!=false,"allowed":p["allowed"],"auto":p["auto"]==true});
         c["enroll"] = Value::Null;
     }
     let p = c["access"].clone();
@@ -247,7 +248,7 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
             changed += 1
         }
         ready += 1;
-        changes.push(json!([id, r["ip"], r["mac"], prev["target"], old]));
+        changes.push(json!([id, r["ip"], r["mac"], r["routed6"], prev["target"], old]));
     }
     if !explicit {
         return Ok(Value::Null);

@@ -48,8 +48,10 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
     Ok(String::from_utf8(r.stdout)?)
 }
 fn list() -> Result<Value> {
+    list_for(&routed::current())
+}
+fn list_for(trust:&str)->Result<Value>{
     let rows=perf::inventory()?;
-    let trust=fs::read_to_string(format!("{DATA}/trusted-ipv6")).unwrap_or_default();
     address_watch::inventory(&rows);
     let mut all = vec![];
     for i in rows {
@@ -73,7 +75,10 @@ fn list() -> Result<Value> {
                 let (key,d)=nics[idx];
                 let main=nics[1-idx].1;
                 if main["network"].is_null() && main["nictype"]!="bridged"{continue;}
-                if let Some(r)=routed::trusted(&i,key,d,&trust){
+                if let Some(r)=routed::trusted(&i,key,d){
+                    let label=format!("{} {} {}",i["project"].as_str().unwrap_or(""),key,d["parent"].as_str().unwrap_or(""));
+                    row["candidate6"]=json!(label);
+                    if !trust.lines().any(|l|l==label){continue;}
                     row["routed6"]=r;
                     nics.remove(idx);break;
                 }
