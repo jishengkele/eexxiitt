@@ -48,7 +48,14 @@ fn request(client:&reqwest::blocking::Client,path:&str)->Result<Value>{
 }
 fn rows(v:Value)->Result<Vec<Value>>{
  let rows:Vec<Value>=serde_json::from_value(v)?;
- ensure!(rows.iter().all(|r|r["name"].is_string() && r["project"].is_string() && r["config"].is_object() && (r["status"]!="Running" || r["state"].is_object())),"Incus 列表缺少状态");
+ // Incus emits a named Error placeholder during rebuilds. list_for marks
+ // these Pending so no authorization or inventory pruning relies on them.
+ ensure!(rows.iter().all(|r|{
+    let pending=r["status"]=="Error" && r["config"].is_null() && r["expanded_devices"].is_null() && r["state"].is_null();
+    r["name"].as_str().is_some_and(|n|!n.is_empty()) &&
+    r["project"].as_str().is_some_and(|p|!p.is_empty()) &&
+    (pending || (r["config"].is_object() && (r["status"]!="Running" || r["state"].is_object())))
+ }),"Incus 列表缺少状态");
  Ok(rows)
 }
 pub fn inventory()->Result<Vec<Value>>{
@@ -132,6 +139,12 @@ mod tests{
   fs::remove_file(&path).unwrap();
   server.join().unwrap();
   assert_eq!(result.unwrap()[0]["state"]["pid"],123);
+ }
+ #[test]fn named_rebuild_placeholder_is_retained(){
+    let v=json!([{"name":"a","project":"default","status":"Error","config":null,"state":null,"expanded_devices":null}]);
+    assert_eq!(rows(v).unwrap().len(),1);
+    assert!(rows(json!([{"status":"Error"}])).is_err());
+    assert!(rows(json!([{"name":"a","project":"default","status":"Running","config":null}])).is_err());
  }
  #[test]fn invalid_inventory_never_becomes_empty(){
  assert!(decode(br#"{"type":"error","metadata":[],"status_code":200}"#).is_err());
