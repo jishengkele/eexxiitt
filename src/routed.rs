@@ -1,14 +1,15 @@
 //! Trust is explicit and local to the host. An address in the guest is never proof.
 use super::*;
 use std::net::Ipv6Addr;
-pub fn current()->String{
+pub fn current()->Result<String>{
     let path=format!("{DATA}/state.db");
-    if !std::path::Path::new(&path).exists(){return String::new()}
+    if !std::path::Path::new(&path).exists(){return Ok(String::new())}
     let saved=rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|db|db.query_row("SELECT json_extract(data,'$.access.trusted6') FROM state WHERE id=1",[],|r|r.get::<_,Option<String>>(0)));
-    match saved{
-        Ok(Some(v))=>settings(&serde_json::from_str(&v).unwrap_or_default()).unwrap_or_default(),
-        _=>String::new(),
+    // A transient read failure must not revoke trust for every instance.
+    match saved?{
+        Some(v)=>settings(&serde_json::from_str(&v)?),
+        None=>Ok(String::new()),
     }
 }
 pub fn settings(v:&Value)->Result<String>{

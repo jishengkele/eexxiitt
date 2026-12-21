@@ -39,7 +39,9 @@ pub fn get(path:&str)->Result<Value>{
 }
 fn request(client:&reqwest::blocking::Client,path:&str)->Result<Value>{
  API.fetch_add(1,Relaxed);
- let r=client.get(format!("http://localhost{path}")).send().and_then(|r|r.error_for_status()).and_then(|r|r.bytes()).map_err(|e|{
+ let mut req=client.get(format!("http://localhost{path}"));
+ if path.starts_with("/1.0/instances?"){req=req.timeout(Duration::from_secs(3));}
+ let r=req.send().and_then(|r|r.error_for_status()).and_then(|r|r.bytes()).map_err(|e|{
  if e.is_timeout(){TIMEOUT.fetch_add(1,Relaxed);} e
  })?;
  decode(&r)
@@ -50,13 +52,18 @@ fn rows(v:Value)->Result<Vec<Value>>{
  Ok(rows)
 }
 pub fn inventory()->Result<Vec<Value>>{
- match get("/1.0/instances?recursion=2&all-projects=true").and_then(rows){
- Ok(r)=>Ok(r),
- Err(_)=>{
+ // Avoid paying the full API timeout on every user action during an outage.
+ // Always fetch fresh data, including while waiting to retry the socket.
+ static RETRY:Mutex<Option<Instant>>=Mutex::new(None);
+ let try_api=RETRY.lock().unwrap().is_none_or(|t|Instant::now()>=t);
+ if try_api{
+    match get("/1.0/instances?recursion=2&all-projects=true").and_then(rows){
+        Ok(r)=>{*RETRY.lock().unwrap()=None;return Ok(r)}
+        Err(_)=>*RETRY.lock().unwrap()=Some(Instant::now()+Duration::from_secs(60)),
+    }
+ }
  FALLBACK.fetch_add(1,Relaxed);
- Ok(serde_json::from_str(&run("incus",&["list","--format=json","--all-projects"],"")?)?)
- }
- }
+ rows(serde_json::from_str(&run("incus",&["list","--format=json","--all-projects"],"")?)?)
 }
 pub fn pressure()->bool{
  let cores=std::thread::available_parallelism().map_or(1,|n|n.get());

@@ -383,7 +383,11 @@ impl Queue{
     self.busy.remove(id);
     let Some(c)=self.items.get_mut(id).filter(|c|c.revision==revision) else{return};
     let ok=result.is_ok();
-    let delay=if !ok{Duration::from_secs(10)}else if c.first{spread(id)}else{Duration::from_secs(120)};
+    // Once removal is verified, the guest has no usable credentials.
+    // Lifecycle changes still enqueue an immediate check, as do failures.
+    let delay=if !ok{Duration::from_secs(10)}
+        else if c.job["held"]==true{Duration::from_secs(480)+spread(id)}
+        else if c.first{spread(id)}else{Duration::from_secs(120)};
     c.due=Instant::now()+delay;
     c.first=!ok;
     c.urgent=!ok;

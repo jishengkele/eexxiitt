@@ -48,7 +48,7 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
     Ok(String::from_utf8(r.stdout)?)
 }
 fn list() -> Result<Value> {
-    list_for(&routed::current())
+    list_for(&routed::current()?)
 }
 fn list_for(trust:&str)->Result<Value>{
     let rows=perf::inventory()?;
