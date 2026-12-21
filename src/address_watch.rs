@@ -166,6 +166,11 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
         // A restart replaces the host veth. Use the port from the same
         // Incus snapshot as the PID, but only for the same enrolled NIC.
         row["routed6"]=b["routed6"].clone();
+        if t["secondary"].is_null(){
+            // An incomplete lifecycle snapshot cannot establish NIC identity.
+            // The caller wakes a full reconcile on every address event.
+            return Ok(());
+        }
         if crate::routed::same(&b["routed6"],&t["secondary"]){
             row["routed6"]["port"]=t["secondary"]["port"].clone();
         }

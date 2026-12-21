@@ -126,7 +126,12 @@ fn list_for(trust:&str)->Result<Value>{
             }
             // During launch Incus may publish eth0 before its volatile MAC.
             // Incomplete inventory may neither enroll nor revoke a guest.
-            if mac.is_empty() && i["status"]=="Running" {
+            // During first launch Incus can combine a pre-launch device
+            // snapshot (no host port) with the live guest's second NIC.
+            let incomplete=i["last_used_at"].as_str().is_some_and(|s|s.starts_with("1970-01-01T00:00:00"))
+                || (d["network"].is_string() || d["nictype"]=="bridged")
+                && cfg[format!("volatile.{key}.host_name")].as_str().is_none_or(str::is_empty);
+            if (mac.is_empty() || incomplete) && i["status"]=="Running" {
                 row["pending"]=json!(true);
                 row["status"]=json!("Pending");
                 all.push(row);
