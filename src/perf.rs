@@ -63,7 +63,17 @@ pub fn inventory()->Result<Vec<Value>>{
     }
  }
  FALLBACK.fetch_add(1,Relaxed);
- rows(serde_json::from_str(&run("incus",&["list","--format=json","--all-projects"],"")?)?)
+ // A rebuild can return a placeholder even from the CLI. Retry once
+ // with a new snapshot, never infer deletion from an incomplete row.
+ let read=||->Result<Value>{Ok(serde_json::from_str(&run("incus",&["list","--format=json","--all-projects"],"")?)?)};
+ let first=read()?;
+ match rows(first){
+    Ok(r)=>Ok(r),
+    Err(_)=>{
+        std::thread::sleep(Duration::from_millis(350));
+        rows(read()?)
+    }
+ }
 }
 pub fn pressure()->bool{
  let cores=std::thread::available_parallelism().map_or(1,|n|n.get());
