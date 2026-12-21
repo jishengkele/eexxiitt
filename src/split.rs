@@ -136,7 +136,25 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     let mut layer2 = String::new();
     let mut peers = String::new();
     let mut deny = String::new();
+    let mut routed=String::new();
     for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+        if b["routed6"].is_object(){
+            let r=&b["routed6"];
+            let dev=crate::routed::port(r)?;
+            let mac=engine::field(r,"mac")?;
+            let ip:Ipv6Addr=engine::field(r,"address")?.parse()?;
+            let src=format!("iifname \"{dev}\"");
+            routed+=&format!("{src} ether saddr != {mac} counter drop\n{src} meta nfproto ipv4 counter drop\n{src} meta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{src} ip6 saddr != {ip} counter drop\n");
+            if b["held"]==true{
+                routed+=&format!("{src} counter drop\n");
+            }else if b["target"]!="direct" || b["redirect"].is_string() || plans.contains_key(id) || b["rules"].as_array().is_some_and(|a|!a.is_empty()){
+                routed+=&format!("{src} ct direction reply return\n");
+                if plans.contains_key(id){
+                    routed+=&format!("{src} meta l4proto {{ tcp, udp }} th dport 53 return\n");
+                }
+                routed+=&format!("{src} counter drop\n");
+            }
+        }
         if let Some(port) = b["port"].as_str().filter(|p| !p.is_empty()) {
             ensure!(
                 port.len() <= 15
@@ -161,6 +179,9 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
                 deny += &format!("iifname \"{bridge}\" ether saddr {mac} counter drop\n");
             }
         }
+    }
+    if !routed.is_empty(){
+        text+=&format!("table inet shlii_exit {{ chain routed6 {{ type filter hook prerouting priority -148; policy accept;\n{routed} }}\n}}\n");
     }
     if !deny.is_empty() {
         text+=&format!("table inet shlii_exit {{ chain quarantine {{ type filter hook prerouting priority -145; policy accept;\nct direction reply return\nudp sport 68 udp dport 67 return\nudp sport 546 udp dport 547 return\nmeta l4proto ipv6-icmp icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} return\n{deny} }}\n}}\n");
@@ -250,6 +271,19 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             strict,
             dns: b["dns"].as_str().map(str::parse).transpose()?,
         };
+        if b["routed6"].is_object(){
+            let r=&b["routed6"];
+            let dev=crate::routed::port(r)?;
+            let ip:Ipv6Addr=engine::field(r,"address")?.parse()?;
+            if std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(){
+                bridges6.insert(dev.to_owned(),IpAddr::V6("fe80::1".parse()?));
+                clients.insert((dev.to_owned(),IpAddr::V6(ip)),guest.clone());
+                let ask=format!("iifname \"{dev}\" ip6 saddr {ip} meta l4proto {{ tcp, udp }} th dport 53");
+                dns+=&format!("{ask} counter dnat ip6 to [fe80::1]:{PORT}\n");
+                protect+=&format!("{ask} counter drop\n");
+                input+=&format!("{ask} counter drop\n");
+            }
+        }
         if !bridges.contains_key(bridge) {
             bridges.insert(bridge.to_owned(), IpAddr::V4(guest::address(bridge)?));
         }
@@ -493,10 +527,20 @@ fn allocate(
 }
 use rusqlite::OptionalExtension;
 fn listen(br: &str, addr: IpAddr) -> Result<(TcpListener, Arc<UdpSocket>)> {
-    let tcp = std::net::TcpListener::bind((addr, PORT))?;
+    let mut socket=std::net::SocketAddr::new(addr,PORT);
+    if let std::net::SocketAddr::V6(v)=&mut socket{
+        if v.ip().is_unicast_link_local(){
+            let name=std::ffi::CString::new(br)?;
+            // SAFETY: name is a live NUL-terminated interface name.
+            let idx=unsafe{libc::if_nametoindex(name.as_ptr())};
+            ensure!(idx>0,"IPv6 网卡已移除");
+            v.set_scope_id(idx);
+        }
+    }
+    let tcp = std::net::TcpListener::bind(socket)?;
     guest::device(&tcp, br)?;
     tcp.set_nonblocking(true)?;
-    let udp = std::net::UdpSocket::bind((addr, PORT))?;
+    let udp = std::net::UdpSocket::bind(socket)?;
     guest::device(&udp, br)?;
     udp.set_nonblocking(true)?;
     Ok((

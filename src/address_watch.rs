@@ -160,6 +160,7 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
         return Ok(());
     }
     let mut row = json!({"id":id,"name":name,"project":project,"mac":b["mac"],"bridge":b["bridge"],"port":b["port"],"status":"Running"});
+    if b["routed6"].is_object(){row["routed6"]=b["routed6"].clone();}
     guard::observe(
         &mut row,
         &state["network"],

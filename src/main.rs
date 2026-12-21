@@ -26,6 +26,7 @@ mod perf;
 mod policy;
 mod relay;
 mod requests;
+mod routed;
 mod rename;
 mod split;
 const SOCKET: &str = "/run/shlii-exit/control";
@@ -48,6 +49,7 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
 }
 fn list() -> Result<Value> {
     let rows=perf::inventory()?;
+    let trust=fs::read_to_string(format!("{DATA}/trusted-ipv6")).unwrap_or_default();
     address_watch::inventory(&rows);
     let mut all = vec![];
     for i in rows {
@@ -65,7 +67,18 @@ fn list() -> Result<Value> {
             all.push(row);
             continue;
         };
-        let nics: Vec<_> = devices.iter().filter(|(_, d)| d["type"] == "nic").collect();
+        let mut nics: Vec<_> = devices.iter().filter(|(_, d)| d["type"] == "nic").collect();
+        if nics.len()==2{
+            for idx in 0..2{
+                let (key,d)=nics[idx];
+                let main=nics[1-idx].1;
+                if main["network"].is_null() && main["nictype"]!="bridged"{continue;}
+                if let Some(r)=routed::trusted(&i,key,d,&trust){
+                    row["routed6"]=r;
+                    nics.remove(idx);break;
+                }
+            }
+        }
         if nics.len() == 1 {
             let (key, d) = nics[0];
             let bridge = d["parent"].as_str().or(d["network"].as_str()).unwrap_or("");
@@ -89,6 +102,14 @@ fn list() -> Result<Value> {
                         }
                     }
                 }
+            }
+            // During launch Incus may publish eth0 before its volatile MAC.
+            // Incomplete inventory may neither enroll nor revoke a guest.
+            if mac.is_empty() && i["status"]=="Running" {
+                row["pending"]=json!(true);
+                row["status"]=json!("Pending");
+                all.push(row);
+                continue;
             }
             row["port"] = cfg[format!("volatile.{key}.host_name")].clone();
             if let Some(n) = i["state"]["network"].as_object() {

@@ -1,0 +1,57 @@
+//! Trust is explicit and local to the host. An address in the guest is never proof.
+use super::*;
+use std::net::Ipv6Addr;
+pub fn trusted(i:&Value,key:&str,d:&Value,allow:&str)->Option<Value>{
+ let project=i["project"].as_str()?;
+ let parent=d["parent"].as_str()?;
+ if d["nictype"]!="routed" || d["ipv4.address"].as_str().is_some_and(|a|!a.is_empty())
+    || ![project,key,parent].iter().all(|s|network::valid(s))
+    || !allow.lines().any(|l|l.trim()==format!("{project} {key} {parent}")){return None}
+ let ip=d["ipv6.address"].as_str()?.parse::<Ipv6Addr>().ok()?;
+ if ip.segments()[0]>>13!=1{return None}
+ let cfg=&i["config"];
+ let port=cfg[format!("volatile.{key}.host_name")].as_str()?;
+ let mac=d["hwaddr"].as_str().or_else(||cfg[format!("volatile.{key}.hwaddr")].as_str())?.to_lowercase();
+ if !network::valid(port)||port.len()>15||!valid_mac(&mac){return None}
+ Some(json!({"address":ip.to_string(),"port":port,"mac":mac,"parent":parent,"key":key}))
+}
+fn valid_mac(s:&str)->bool{
+ s.split(':').count()==6 && s.split(':').all(|x|x.len()==2 && x.bytes().all(|c|c.is_ascii_hexdigit()))
+}
+pub fn filter(row:&mut Value,net:&Value)->Value{
+ let mut rest=net.clone();
+ let r=&row["routed6"];
+ if !r.is_object(){return rest}
+ let mut matched=None;
+ for (name,d) in net.as_object().into_iter().flatten(){
+    if d["host_name"]!=r["port"]{continue;}
+    let mut global=d["addresses"].as_array().into_iter().flatten().filter(|a|a["scope"]=="global"||a["scope"]=="");
+    if matched.is_some() || d["hwaddr"].as_str().is_none_or(|m|Some(m.to_lowercase())!=r["mac"].as_str().map(String::from))
+       || global.next().is_none_or(|a|a["family"]!="inet6" || a["address"]!=r["address"]) || global.next().is_some(){
+        row["risk"]=json!("受信 IPv6 网卡地址或 MAC 不符");return rest;
+    }
+    matched=Some(name);
+ }
+ if let Some(n)=matched{rest.as_object_mut().unwrap().remove(n);}
+ else{row["risk"]=json!("受信 IPv6 网卡未核验");}
+ rest
+}
+pub fn port(r:&Value)->Result<&str>{
+ let p=engine::field(r,"port")?;
+ ensure!(network::valid(p)&&p.len()<=15 && valid_mac(engine::field(r,"mac")?),"受信 IPv6 端口异常");
+ Ok(p)
+}
+#[test]
+fn trust_requires_exact_host_and_guest_identity(){
+ let i=json!({"project":"default","config":{"volatile.eth1.host_name":"veth1","volatile.eth1.hwaddr":"02:00:00:00:00:01"}});
+ let d=json!({"parent":"he-ipv6","nictype":"routed","ipv6.address":"2001:db8::1"});
+ assert!(trusted(&i,"eth1",&d,"").is_none());
+ assert!(trusted(&i,"eth1",&d,"other eth1 he-ipv6").is_none());
+ let mut row=json!({"routed6":trusted(&i,"eth1",&d,"default eth1 he-ipv6").unwrap()});
+ let mut net=json!({"eth1":{"host_name":"veth1","hwaddr":"02:00:00:00:00:01","addresses":[{"scope":"global","family":"inet6","address":"2001:db8::1"}]},"wg0":{}});
+ let rest=filter(&mut row,&net);
+ assert!(rest["wg0"].is_object()&&rest["eth1"].is_null()&&row["risk"].is_null());
+ net["eth1"]["addresses"][0]["address"]=json!("2001:db8::2");
+ filter(&mut row,&net);
+ assert!(row["risk"].is_string());
+}

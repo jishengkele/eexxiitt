@@ -15,6 +15,11 @@ fn docker(name: &str, dev: &Value, ip: IpAddr) -> bool {
         }
 }
 pub fn observe(row: &mut Value, network: &Value, nic: &Value) {
+    let filtered;
+    let network=if row["routed6"].is_object(){
+        filtered=routed::filter(row,network);
+        &filtered
+    }else{network};
     let Some(n) = network.as_object().filter(|n| !n.is_empty()) else {
         return;
     };
@@ -100,6 +105,9 @@ pub fn risk(row: &Value, b: &Value) -> Option<String> {
         return Some(r.to_owned());
     }
     if b.is_object() {
+        if b["routed6"].is_object() && ["key","address","mac","parent"].iter().any(|k|row["routed6"][*k]!=b["routed6"][*k]){
+            return Some("受信 IPv6 网卡身份变化".into());
+        }
         for k in ["mac", "bridge", "ip"] {
             if row[k].as_str().is_some_and(|s| !s.is_empty()) && b[k] != row[k] {
                 return Some(format!("已登记的 {k} 发生变化"));
@@ -630,6 +638,10 @@ pub fn install_gate(c: &Value) -> Result<()> {
                     &format!("iifname \"sle*\" oifname \"{bridge}\" ip daddr {ip} counter drop\n");
             }
         }
+        if b["routed6"].is_object(){
+            let dev=routed::port(&b["routed6"])?;
+            replies+=&format!("iifname \"{dev}\" ct direction original counter drop\n");
+        }
         if b["direct_only"] == true {
             continue;
         }
@@ -683,6 +695,10 @@ pub fn boot() -> Result<()> {
                     .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "MAC 格式错误"
         );
+        if let Some(secondary)=b["routed6"]["mac"].as_str(){
+            routed::port(&b["routed6"])?;
+            macs.insert(secondary.to_owned());
+        }
         macs.insert(mac.to_owned());
     }
     gate("shlii_boot", macs, "")
