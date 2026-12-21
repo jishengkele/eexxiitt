@@ -41,6 +41,9 @@ pub fn trusted(i:&Value,key:&str,d:&Value)->Option<Value>{
 fn valid_mac(s:&str)->bool{
  s.split(':').count()==6 && s.split(':').all(|x|x.len()==2 && x.bytes().all(|c|c.is_ascii_hexdigit()))
 }
+pub fn same(a:&Value,b:&Value)->bool{
+    ["key","address","mac","parent"].iter().all(|k|a[*k].is_string() && a[*k]==b[*k])
+}
 pub fn filter(row:&mut Value,net:&Value)->Value{
  let mut rest=net.clone();
  let r=&row["routed6"];
@@ -72,6 +75,11 @@ fn trust_requires_exact_host_and_guest_identity(){
  assert!(settings(&Value::Null).unwrap().is_empty());
  assert!(trusted(&i,"eth1",&json!({"nictype":"bridged"})).is_none());
  let mut row=json!({"routed6":trusted(&i,"eth1",&d).unwrap()});
+ let mut renewed=row["routed6"].clone();
+ renewed["port"]=json!("veth2");
+ assert!(same(&row["routed6"],&renewed));
+ renewed["mac"]=json!("02:00:00:00:00:02");
+ assert!(!same(&row["routed6"],&renewed));
  let mut net=json!({"eth1":{"host_name":"veth1","hwaddr":"02:00:00:00:00:01","addresses":[{"scope":"global","family":"inet6","address":"2001:db8::1"}]},"wg0":{}});
  let rest=filter(&mut row,&net);
  assert!(rest["wg0"].is_object()&&rest["eth1"].is_null()&&row["risk"].is_null());

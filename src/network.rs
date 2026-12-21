@@ -478,7 +478,7 @@ impl Manager {
                         && (policy::actual(b)!="direct" || b["strict"]==true) {
                         b["ip6"]=i["ip6"].clone();
                     }
-                    if i["routed6"].is_object() && b["routed6"]!=i["routed6"]{
+                    if i["routed6"].is_object() && b["routed6"]!=i["routed6"] && (!b["routed6"].is_object() || routed::same(&b["routed6"],&i["routed6"])){
                         b["routed6"]=i["routed6"].clone();
                     }
                     for key in ["port", "name", "project"] {

@@ -105,7 +105,7 @@ pub fn risk(row: &Value, b: &Value) -> Option<String> {
         return Some(r.to_owned());
     }
     if b.is_object() {
-        if b["routed6"].is_object() && ["key","address","mac","parent"].iter().any(|k|row["routed6"][*k]!=b["routed6"][*k]){
+        if b["routed6"].is_object() && !routed::same(&row["routed6"],&b["routed6"]){
             return Some("受信 IPv6 网卡身份变化".into());
         }
         for k in ["mac", "bridge", "ip"] {

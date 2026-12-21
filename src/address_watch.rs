@@ -50,7 +50,9 @@ pub fn inventory(rows: &[Value]) {
             .and_then(|p| u32::try_from(p).ok())
             .filter(|p| *p > 1)
         {
-            targets.insert(pid,json!({"boot":row["last_used_at"],"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
+            let secondary=row["expanded_devices"].as_object().and_then(|devices|
+                devices.iter().find_map(|(k,d)|crate::routed::trusted(row,k,d)));
+            targets.insert(pid,json!({"secondary":secondary,"boot":row["last_used_at"],"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
             next.insert(pid, watch.remove(&pid).unwrap_or_else(|| snapshot(pid)));
         }
     }
@@ -160,7 +162,14 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
         return Ok(());
     }
     let mut row = json!({"id":id,"name":name,"project":project,"mac":b["mac"],"bridge":b["bridge"],"port":b["port"],"status":"Running"});
-    if b["routed6"].is_object(){row["routed6"]=b["routed6"].clone();}
+    if b["routed6"].is_object(){
+        // A restart replaces the host veth. Use the port from the same
+        // Incus snapshot as the PID, but only for the same enrolled NIC.
+        row["routed6"]=b["routed6"].clone();
+        if crate::routed::same(&b["routed6"],&t["secondary"]){
+            row["routed6"]["port"]=t["secondary"]["port"].clone();
+        }
+    }
     guard::observe(
         &mut row,
         &state["network"],
