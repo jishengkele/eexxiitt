@@ -54,7 +54,7 @@ fn list_for(trust:&str)->Result<Value>{
     let rows=perf::inventory()?;
     address_watch::inventory(&rows);
     let mut all = vec![];
-    for i in rows {
+    'instance: for i in rows {
         let cfg = &i["config"];
         let id = cfg["volatile.uuid"].as_str().unwrap_or("");
         let mut row = json!({"id":id,"name":i["name"],"project":i["project"],"os":cfg["image.os"],"kind":i["type"],"status":i["status"],"ip":"","mac":"","bridge":""});
@@ -75,10 +75,26 @@ fn list_for(trust:&str)->Result<Value>{
                 let (key,d)=nics[idx];
                 let main=nics[1-idx].1;
                 if main["network"].is_null() && main["nictype"]!="bridged"{continue;}
+                let label=format!("{} {} {}",i["project"].as_str().unwrap_or(""),key,d["parent"].as_str().unwrap_or(""));
+                // Incus may still report Running while removing volatile NIC
+                // fields on shutdown. Do not authorize or latch a false hold.
+                if trust.lines().any(|l|l==label) && routed::starting(&i,key,d){
+                    if i["status"]=="Running"{
+                        row["pending"]=json!(true);
+                        row["status"]=json!("Pending");
+                    }
+                    all.push(row);
+                    continue 'instance;
+                }
                 if let Some(r)=routed::trusted(&i,key,d){
-                    let label=format!("{} {} {}",i["project"].as_str().unwrap_or(""),key,d["parent"].as_str().unwrap_or(""));
                     row["candidate6"]=json!(label);
                     if !trust.lines().any(|l|l==label){continue;}
+                    if i["status"]=="Running" && i["state"]["network"].as_object().is_none_or(|n|n.keys().all(|k|k=="lo")){
+                        row["pending"]=json!(true);
+                        row["status"]=json!("Pending");
+                        all.push(row);
+                        continue 'instance;
+                    }
                     row["routed6"]=r;
                     nics.remove(idx);break;
                 }

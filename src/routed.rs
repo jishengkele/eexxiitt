@@ -24,7 +24,7 @@ pub fn settings(v:&Value)->Result<String>{
     }
     Ok(lines.join("\n"))
 }
-pub fn trusted(i:&Value,key:&str,d:&Value)->Option<Value>{
+pub fn configured(i:&Value,key:&str,d:&Value)->Option<Ipv6Addr>{
  let project=i["project"].as_str()?;
  let parent=d["parent"].as_str()?;
  if d["nictype"]!="routed" || d["ipv4.address"].as_str().is_some_and(|a|!a.is_empty())
@@ -32,6 +32,17 @@ pub fn trusted(i:&Value,key:&str,d:&Value)->Option<Value>{
     {return None}
  let ip=d["ipv6.address"].as_str()?.parse::<Ipv6Addr>().ok()?;
  if ip.segments()[0]>>13!=1{return None}
+ Some(ip)
+}
+pub fn starting(i:&Value,key:&str,d:&Value)->bool{
+ let cfg=&i["config"];
+ configured(i,key,d).is_some() &&
+ (cfg[format!("volatile.{key}.host_name")].as_str().is_none_or(str::is_empty)
+ || d["hwaddr"].as_str().or_else(||cfg[format!("volatile.{key}.hwaddr")].as_str()).is_none_or(str::is_empty))
+}
+pub fn trusted(i:&Value,key:&str,d:&Value)->Option<Value>{
+ let ip=configured(i,key,d)?;
+ let parent=d["parent"].as_str()?;
  let cfg=&i["config"];
  let port=cfg[format!("volatile.{key}.host_name")].as_str()?;
  let mac=d["hwaddr"].as_str().or_else(||cfg[format!("volatile.{key}.hwaddr")].as_str())?.to_lowercase();
@@ -71,6 +82,12 @@ pub fn port(r:&Value)->Result<&str>{
 fn trust_requires_exact_host_and_guest_identity(){
  let i=json!({"project":"default","config":{"volatile.eth1.host_name":"veth1","volatile.eth1.hwaddr":"02:00:00:00:00:01"}});
  let d=json!({"parent":"he-ipv6","nictype":"routed","ipv6.address":"2001:db8::1"});
+ let mut launching=i.clone();
+ launching["config"]["volatile.eth1.host_name"]=Value::Null;
+ assert!(starting(&launching,"eth1",&d));
+ assert!(!starting(&i,"eth1",&d));
+ assert!(trusted(&launching,"eth1",&d).is_none());
+ assert!(!starting(&launching,"eth1",&json!({"nictype":"bridged"})));
  assert!(settings(&json!(["* eth1 he-ipv6"])).is_err());
  assert!(settings(&Value::Null).unwrap().is_empty());
  assert!(trusted(&i,"eth1",&json!({"nictype":"bridged"})).is_none());
