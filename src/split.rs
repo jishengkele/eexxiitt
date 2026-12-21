@@ -41,6 +41,7 @@ struct State {
     slots: HashMap<String, u64>,
     connect: BTreeSet<u64>,
     plain: BTreeSet<u64>,
+    retry_scoped: bool,
     handles: HashMap<String, JoinHandle<()>>,
     db: Option<Connection>,
     hits: HashMap<(String, String), u64>,
@@ -105,7 +106,8 @@ fn check_pool() -> Result<()> {
     Ok(())
 }
 pub fn expired() -> bool {
-    STATE.lock().unwrap().db.as_ref().is_some_and(|db| {
+    let st=STATE.lock().unwrap();
+    st.retry_scoped || st.db.as_ref().is_some_and(|db| {
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM leases WHERE expires < ?)",
             [now()],
@@ -417,11 +419,24 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
  .replace("hook input priority -140; policy accept;\nct direction reply return\n",&format!("hook input priority -140; policy accept;\nct direction reply return\n{input}"))
  .replace("hook postrouting priority 98; policy accept;\n",&format!("hook postrouting priority 98; policy accept;\n{snat}"));
     text += &elements;
+    let mut retry_scoped=false;
     let mut added = vec![];
     for (br, addr) in bridges.iter().chain(&bridges6) {
         let label = format!("{br}/{addr}");
         if !st.handles.contains_key(&label) {
-            added.push((label, br.clone(), listen(br, *addr)?));
+            match listen(br,*addr){
+                Ok(sockets)=>added.push((label,br.clone(),sockets)),
+                // A routed veth can exist before its link-local gateway is
+                // ready. Keep DNS interception and drops in place, but don't
+                // let one restarting guest block unrelated route updates.
+                Err(e) if matches!(addr,IpAddr::V6(ip) if ip.is_unicast_link_local())
+                    && e.downcast_ref::<std::io::Error>().is_some_and(|io|
+                        matches!(io.raw_os_error(),Some(libc::EADDRNOTAVAIL|libc::ENODEV|libc::ENXIO)))=>{
+                    clients.retain(|(dev,_),_|dev!=br);
+                    retry_scoped=true;
+                }
+                Err(e)=>return Err(e),
+            }
         }
     }
     run("nft", &["-f", "-"], &text)?;
@@ -441,6 +456,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
     for (label, br, (tcp, udp)) in added {
         st.handles.insert(label, tokio::spawn(serve(br, tcp, udp)));
     }
+    st.retry_scoped=retry_scoped;
     st.clients = clients;
     st.connect = c["exits"]
         .as_object()
@@ -533,7 +549,7 @@ fn listen(br: &str, addr: IpAddr) -> Result<(TcpListener, Arc<UdpSocket>)> {
             let name=std::ffi::CString::new(br)?;
             // SAFETY: name is a live NUL-terminated interface name.
             let idx=unsafe{libc::if_nametoindex(name.as_ptr())};
-            ensure!(idx>0,"IPv6 网卡已移除");
+            if idx==0{return Err(std::io::Error::last_os_error().into());}
             v.set_scope_id(idx);
         }
     }
