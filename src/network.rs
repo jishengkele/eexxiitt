@@ -445,6 +445,7 @@ impl Manager {
                     }
                 }
             }
+            let index=inventory_index(rows);
             if !rows.is_empty()
                 && rows.iter().all(|r| {
                     r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
@@ -452,14 +453,14 @@ impl Manager {
             {
                 for k in ["holds", "misses", "excluded", "switches", "verified_boot"] {
                     if let Some(map) = c[k].as_object_mut() {
-                        map.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
+                        map.retain(|id, _| index.contains_key(id.as_str()));
                     }
                 }
                 for id in old["bindings"]
                     .as_object()
                     .unwrap()
                     .keys()
-                    .filter(|id| !rows.iter().any(|r| r["id"].as_str() == Some(id.as_str())))
+                    .filter(|id| !index.contains_key(id.as_str()))
                 {
                     c["bindings"].as_object_mut().unwrap().remove(id);
                     if let Some(cl) = c["clients"].as_object_mut() {
@@ -468,12 +469,7 @@ impl Manager {
                 }
             }
             for (id, b) in c["bindings"].as_object_mut().unwrap() {
-                if let Some(i) = inventory
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|r| r["id"] == *id && r["status"] == "Running")
-                {
+                if let Some(i)=index.get(id.as_str()).filter(|r|r["status"]=="Running"){
                     // SLAAC can complete after the first IPv4 enrollment. Only learn
                     // a single, verified DNS source, never change dual-stack identity.
                     if b["dual"]!=true && b["held"]!=true && i["ip"]==b["ip"] && i["mac"]==b["mac"]
@@ -1874,4 +1870,25 @@ fn native_direct_only_until_policy_applies() {
     assert!(!rules(&c).unwrap().contains("ipv6 counter drop"));
     c["govern"] = json!({"rules":[{"name":"ban","apps":["okx"],"scope":"all","target":"block"}]});
     assert!(rules(&c).unwrap().contains("ipv6 counter drop"));
+}
+
+// Keep the first running entry, matching the previous linear lookup even
+// when Incus reports a transient duplicate during a move.
+fn inventory_index(rows:&[Value])->std::collections::HashMap<&str,&Value>{
+    let mut index=std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let Some(id)=row["id"].as_str().filter(|s|!s.is_empty()){
+            let current=index.entry(id).or_insert(row);
+            if current["status"]!="Running" && row["status"]=="Running"{*current=row;}
+        }
+    }
+    index
+}
+#[test]
+fn index_preserves_live_identity(){
+    let rows=[json!({"id":"a","status":"Stopped"}),json!({"id":"b","status":"Stopped"}),json!({"id":"a","status":"Running","name":"live"}),json!({"pending":true})];
+    let index=inventory_index(&rows);
+    assert_eq!(index.len(),2);
+    assert_eq!(index["a"]["name"],"live");
+    assert_eq!(index["b"]["status"],"Stopped");
 }

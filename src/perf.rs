@@ -1,7 +1,7 @@
 //! Local Incus reads only. Never reuse inventory for an authorization decision.
 use super::*;
-use anyhow::Context as _;
-use std::sync::{LazyLock,Mutex,atomic::{AtomicU64,Ordering::Relaxed}};
+
+use std::sync::{Mutex,atomic::{AtomicU64,Ordering::Relaxed}};
 use std::time::Instant;
 pub static API:AtomicU64=AtomicU64::new(0);
 pub static CLI:AtomicU64=AtomicU64::new(0);
@@ -15,20 +15,29 @@ pub static LAST:AtomicU64=AtomicU64::new(0);
 pub static PEAK:AtomicU64=AtomicU64::new(0);
 pub static FAIL:AtomicU64=AtomicU64::new(0);
 
-static CLIENT:LazyLock<Option<reqwest::blocking::Client>>=LazyLock::new(||{
- let socket=["/var/lib/incus/unix.socket","/var/snap/incus/common/incus/unix.socket"]
- .into_iter().find(|s|std::path::Path::new(s).exists())?;
- reqwest::blocking::Client::builder().unix_socket(socket).no_proxy()
+static CLIENT:std::sync::OnceLock<reqwest::blocking::Client>=std::sync::OnceLock::new();
+fn connect(socket:&std::path::Path)->Result<reqwest::blocking::Client>{
+ Ok(reqwest::blocking::Client::builder().unix_socket(socket.to_path_buf()).no_proxy()
  .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(12))
- .build().ok()
-});
+ .build()?)
+}
+fn client()->Result<&'static reqwest::blocking::Client>{
+ if let Some(c)=CLIENT.get(){return Ok(c);}
+
+ let socket=["/var/lib/incus/unix.socket","/var/snap/incus/common/incus/unix.socket"]
+ .into_iter().find(|s|std::path::Path::new(s).exists()).context("Incus socket 未就绪")?;
+ let _=CLIENT.set(connect(std::path::Path::new(socket))?);
+ Ok(CLIENT.get().unwrap())
+}
 fn decode(body:&[u8])->Result<Value>{
  let mut v:Value=serde_json::from_slice(body)?;
  ensure!(v["type"]=="sync" && v["status_code"]==200 && !v["metadata"].is_null(),"Incus 返回异常");
  Ok(v["metadata"].take())
 }
 pub fn get(path:&str)->Result<Value>{
- let client=CLIENT.as_ref().context("本地 Incus socket 不可用")?;
+ request(client()?,path)
+}
+fn request(client:&reqwest::blocking::Client,path:&str)->Result<Value>{
  API.fetch_add(1,Relaxed);
  let r=client.get(format!("http://localhost{path}")).send().and_then(|r|r.error_for_status()).and_then(|r|r.bytes()).map_err(|e|{
  if e.is_timeout(){TIMEOUT.fetch_add(1,Relaxed);} e
@@ -87,7 +96,26 @@ pub fn status()->Value{
 #[cfg(test)]
 mod tests{
  use super::*;
-use anyhow::Context as _;
+
+ #[test]fn unix_inventory_roundtrip(){
+  let path=std::env::temp_dir().join(format!("sle-{}-{}.sock",std::process::id(),rand::random::<u64>()));
+  assert!(!path.exists());
+  let listener=UnixListener::bind(&path).unwrap();
+  let server=std::thread::spawn(move||{
+    let(mut stream,_)=listener.accept().unwrap();
+    let mut line=String::new();
+    let mut reader=BufReader::new(&stream);
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("GET /1.0/instances?recursion=2&all-projects=true "));
+    for l in reader.lines(){if l.unwrap().is_empty(){break;}}
+    let body=json!({"type":"sync","status_code":200,"metadata":[{"name":"test","project":"non-default","status":"Running","state":{"pid":123},"config":{"volatile.uuid":"a"}}]}).to_string();
+    write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+  });
+  let result=request(&connect(&path).unwrap(),"/1.0/instances?recursion=2&all-projects=true").and_then(rows);
+  fs::remove_file(&path).unwrap();
+  server.join().unwrap();
+  assert_eq!(result.unwrap()[0]["state"]["pid"],123);
+ }
  #[test]fn invalid_inventory_never_becomes_empty(){
  assert!(decode(br#"{"type":"error","metadata":[],"status_code":200}"#).is_err());
  assert!(rows(json!([{"name":"a","project":"default","config":{},"status":"Running"}])).is_err());

@@ -471,6 +471,9 @@ pub fn sync(c: &Value, force: bool) {
                 (br.to_owned(), row["ip"].as_str().unwrap_or("").to_owned()),
                 (id.clone(), key.to_owned()),
             );
+            // Interactive clients get their current target over RPC; their file
+            // does not change when the user selects a different exit.
+            job.as_object_mut().unwrap().remove("target");
             job["secret"] = json!(key);
             job["addr"] = json!(addr);
         }
@@ -667,6 +670,20 @@ mod scheduling {
     q.finish("new",1,Ok("已安装"));
     assert!(q.items["new"].urgent);
     assert!(q.take(Instant::now(),false).is_some());
+ }
+ #[test]fn unchanged_fleet_keeps_deadlines_and_only_rebuild_is_due(){
+    let mut q=Queue::default();
+    let mut fleet:HashMap<String,Value>=(0..102).map(|i|(format!("q{i}"),json!({"generation":1}))).collect();
+    q.update(fleet.clone(),false);
+    let now=Instant::now();
+    for (id,task) in &mut q.items{task.urgent=false;task.due=now+spread(id);}
+    q.update(fleet.clone(),false);
+    assert_eq!(q.serial,102);
+    assert!(q.take(now,false).is_none());
+    fleet.get_mut("q37").unwrap()["generation"]=json!(2);
+    q.update(fleet,false);
+    assert_eq!(q.serial,103);
+    assert_eq!(q.take(Instant::now(),true).unwrap().0,"q37");
  }
  #[test]fn stable_spread_fills_the_window(){
     let slots:HashSet<_>=(0..102).map(|i|spread(&i.to_string()).as_secs()).collect();
