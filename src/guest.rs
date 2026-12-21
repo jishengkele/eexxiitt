@@ -162,9 +162,27 @@ fn serve(bridge: &str, addr: Ipv4Addr) -> Result<JoinHandle<()>> {
         }
     }))
 }
+fn guest_timeout(limit: &str) -> Command {
+    // incus exec can forward SIGTERM to the guest and keep waiting on its agent.
+    let mut cmd = Command::new("timeout");
+    cmd.args(["-k", "2", limit]);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_timeout_bounds_unresponsive_client() {
+    let start = std::time::Instant::now();
+    let status = guest_timeout("0.2")
+        .args(["sh", "-c", "trap '' TERM; exec sleep 10"])
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+
 fn inside(b: &Value, script: &str, stdin: &[u8]) -> Result<String> {
-    let mut p = Command::new("timeout")
-        .arg("12")
+    let mut p = guest_timeout("12")
         .arg("incus")
         .args([
             "exec",

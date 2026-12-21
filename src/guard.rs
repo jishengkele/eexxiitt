@@ -166,7 +166,7 @@ fn leased(row: &Value) -> bool {
 
 // A changed address can precede the new boot time and host veth in Incus.
 // Keep the last approved identity separate from the live forwarding port.
-fn incarnation(row: &Value) -> Value {
+pub(crate) fn incarnation(row: &Value) -> Value {
     json!({"boot":row["boot"],"port":row["port"],"generation":row["generation"]})
 }
 
@@ -414,9 +414,7 @@ pub fn set_mode(c: &mut Value, v: &Value) -> Result<()> {
 }
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
-    if let Some(m) = c["verified_boot"].as_object_mut() {
-        m.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
-    }
+    // Keep verified_boot until the binding is removed from a complete inventory.
     if let Some(m) = c["misses"].as_object_mut() {
         m.retain(|id, _| {
             rows.iter()
@@ -449,7 +447,7 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
         }
         if reason.is_none()
             && c["bindings"][id].is_object()
-            && ready(row)
+            && eligible(row, &c["bindings"][id], rows)
             && !c["holds"][id].is_object()
         {
             c["verified_boot"][id] = incarnation(row);
@@ -744,6 +742,26 @@ mod rebuild_tests {
         next["actual4"] = json!(["10.0.0.3"]);
         (c, next)
     }
+    #[test]
+    fn rebuild_placeholder_and_empty_nic_keep_last_verified_boot() {
+        let (mut c, mut r) = fixture();
+        c["holds"] = json!({});
+        let trusted = c["verified_boot"]["a"].clone();
+        scan(&mut c, &[json!({"pending":true,"id":"","status":"Pending"})]);
+        r["boot"] = json!("new");
+        r["port"] = json!("veth2");
+        r["ip"] = json!("");
+        r["actual4"] = json!([]);
+        scan(&mut c, std::slice::from_ref(&r));
+        assert_eq!(c["verified_boot"]["a"], trusted);
+        r["ip"] = json!("10.0.0.3");
+        r["actual4"] = json!(["10.0.0.3"]);
+        scan(&mut c, std::slice::from_ref(&r));
+        assert!(c["holds"]["a"]["lease_pending"].is_number());
+        assert!(!awaiting_lease(&mut c, &r, &[], "a", health::stamp(), |_| true));
+        assert_eq!(c["bindings"]["a"]["ip"], r["ip"]);
+    }
+
     #[test]
     fn stale_boot_then_delayed_lease_then_restart() {
         let (mut c, mut r) = fixture();

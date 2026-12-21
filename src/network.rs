@@ -433,7 +433,7 @@ impl Manager {
                     r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
                 })
             {
-                for k in ["holds", "misses", "excluded", "switches"] {
+                for k in ["holds", "misses", "excluded", "switches", "verified_boot"] {
                     if let Some(map) = c[k].as_object_mut() {
                         map.retain(|id, _| rows.iter().any(|r| r["id"] == *id));
                     }

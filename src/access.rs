@@ -216,6 +216,7 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
             b["native"] = json!(true);
             b["rules"] = json!([]);
             c["bindings"][id] = b;
+            c["verified_boot"][id] = guard::incarnation(r);
             assigned += 1;
         } else if !a.is_empty() && !a.contains(&prev["target"]) {
             conflicts += 1;
