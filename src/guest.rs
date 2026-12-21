@@ -429,6 +429,7 @@ impl Drop for Permit{
  fn drop(&mut self){*ACTIVE.lock().unwrap()-=1;FREE.notify_one();}
 }
 pub fn sync(c: &Value, force: bool) {
+    crate::address_watch::update_unbound(c);
     watch(true);
     let mut ids = HashMap::new();
     let mut svc = SERVICES.lock().unwrap();

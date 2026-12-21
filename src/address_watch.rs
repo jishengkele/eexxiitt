@@ -14,6 +14,16 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+// Unbound holds have no route and cannot use the emergency fast path.
+// Continue watching them at about 1 Hz. A new binding must immediately
+// resume full-rate checks, including when the PID has not changed.
+static UNBOUND:LazyLock<Mutex<std::collections::HashSet<String>>>=LazyLock::new(Default::default);
+pub fn update_unbound(c:&Value){
+    let ids=c["holds"].as_object().into_iter().flatten()
+        .filter(|(k,h)|h["mode"]=="unbound" && !c["bindings"][k.as_str()].is_object())
+        .map(|(k,_)|k.clone()).collect();
+    *UNBOUND.lock().unwrap()=ids;
+}
 static WATCH: LazyLock<Mutex<HashMap<u32, Option<u64>>>> = LazyLock::new(Default::default);
 
 fn snapshot(pid: u32) -> Option<u64> {
@@ -215,13 +225,21 @@ pub fn start() {
             }
         }
     });
-    std::thread::spawn(|| loop {
+    std::thread::spawn(|| {
+      let mut slot=0u32;
+      loop {
         std::thread::sleep(std::time::Duration::from_millis(120));
+        slot=(slot+1)%8;
         let mut jobs = Vec::new();
         {
             let mut watch = WATCH.lock().unwrap();
             let targets = TARGETS.lock().unwrap();
+            let unbound=UNBOUND.lock().unwrap();
             for (&pid, prev) in watch.iter_mut() {
+                if pid%8!=slot && !unbound.is_empty() &&
+                    targets.get(&pid).and_then(|t|t["id"].as_str()).is_some_and(|id|unbound.contains(id)){
+                    continue;
+                }
                 let now = snapshot(pid);
                 if *prev != now {
                     *prev = now;
@@ -244,5 +262,6 @@ pub fn start() {
             }
             DIRTY.store(true, Ordering::Release);
         }
+      }
     });
 }
