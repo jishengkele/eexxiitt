@@ -95,6 +95,13 @@ fn list_for(trust:&str)->Result<Value>{
                         all.push(row);
                         continue 'instance;
                     }
+                    if i["status"]=="Running" && !routed::live_port(&i["state"]["network"],&r)
+                        && !std::path::Path::new("/sys/class/net").join(r["port"].as_str().unwrap()).exists(){
+                        row["pending"]=json!(true);
+                        row["status"]=json!("Pending");
+                        all.push(row);
+                        continue 'instance;
+                    }
                     row["routed6"]=r;
                     nics.remove(idx);break;
                 }
@@ -129,7 +136,7 @@ fn list_for(trust:&str)->Result<Value>{
             // During first launch Incus can combine a pre-launch device
             // snapshot (no host port) with the live guest's second NIC.
             let incomplete=i["last_used_at"].as_str().is_some_and(|s|s.starts_with("1970-01-01T00:00:00"))
-                || (d["network"].is_string() || d["nictype"]=="bridged")
+                || !trust.is_empty() && (d["network"].is_string() || d["nictype"]=="bridged")
                 && cfg[format!("volatile.{key}.host_name")].as_str().is_none_or(str::is_empty);
             if (mac.is_empty() || incomplete) && i["status"]=="Running" {
                 row["pending"]=json!(true);

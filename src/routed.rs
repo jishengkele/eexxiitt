@@ -55,6 +55,9 @@ fn valid_mac(s:&str)->bool{
 pub fn same(a:&Value,b:&Value)->bool{
     ["key","address","mac","parent"].iter().all(|k|a[*k].is_string() && a[*k]==b[*k])
 }
+pub fn live_port(net:&Value,r:&Value)->bool{
+    r["port"].is_string() && net.as_object().is_some_and(|n|n.values().any(|d|d["host_name"]==r["port"]))
+}
 pub fn filter(row:&mut Value,net:&Value)->Value{
  let mut rest=net.clone();
  let r=&row["routed6"];
@@ -98,6 +101,8 @@ fn trust_requires_exact_host_and_guest_identity(){
  renewed["mac"]=json!("02:00:00:00:00:02");
  assert!(!same(&row["routed6"],&renewed));
  let mut net=json!({"eth1":{"host_name":"veth1","hwaddr":"02:00:00:00:00:01","addresses":[{"scope":"global","family":"inet6","address":"2001:db8::1"}]},"wg0":{}});
+ assert!(live_port(&net,&row["routed6"]));
+ assert!(!live_port(&net,&renewed));
  let rest=filter(&mut row,&net);
  assert!(rest["wg0"].is_object()&&rest["eth1"].is_null()&&row["risk"].is_null());
  net["eth1"]["addresses"][0]["address"]=json!("2001:db8::2");
