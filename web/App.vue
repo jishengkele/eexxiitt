@@ -204,6 +204,30 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <button @click="status.exits.length?go('同步与授权'):add()">{{status.exits.length?'设置开放权限':'添加第一个出口'}}</button> <button class="soft" @click="hideGuide=true">跳过引导</button>
 </article>
 <section><button @click="add">新增线路</button><button @click="go('同步与授权')">同步给实例</button><button @click="probes" :disabled="busy||!status.exits.length">测试全部出口</button><button @click="go('分流管理')">添加分流</button></section>
+<article v-if="status.performance" class="perf">
+<b>巡检性能</b> · {{status.performance.high?'负载较高，延后例行检查':'正常调度'}}
+<section>
+<span>控制器 CPU {{status.performance.cpu}}%</span>
+<span>正在检查 {{status.performance.active}} / 3</span>
+<span>等待检查 {{status.performance.queued}}</span>
+<span>上次同步 {{status.performance.last_ms}} ms</span>
+<span>最慢同步 {{status.performance.peak_ms}} ms</span>
+</section>
+<details><summary>查看调用和异常统计</summary>
+<section>
+<span>同步 {{status.performance.runs}} 次</span>
+<span>同步失败 {{status.performance.failures}} 次</span>
+<span>生命周期事件 {{status.performance.events}} 次</span>
+<span>Incus API {{status.performance.api}} 次</span>
+<span>Incus CLI {{status.performance.cli}} 次</span>
+<span>清单回退 {{status.performance.fallback}} 次</span>
+<span>面板缓存命中 {{status.performance.cached}} 次</span>
+<span>超时 {{status.performance.timeouts}} 次</span>
+<span>延后 {{status.performance.deferred}} 次</span>
+</section>
+<p>点击刷新状态更新。累计值从控制器启动开始统计。CPU 按两次采样之间的控制器及已退出子进程计算，100% 代表一个核心。高负载仅延后例行完整性检查。</p>
+</details>
+</article>
 <article><b>需要关注</b>
 <section><button class="soft" @click="go('健康中心')">故障线路 {{status.exits.filter(e=>e.state==='故障').length}}</button>
 <button class="soft" @click="go('健康中心')">TCP 可用 · 能力受限 {{status.exits.filter(e=>['仅 TCP','TCP 可用'].includes(e.state)).length}}</button>

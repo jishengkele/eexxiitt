@@ -130,7 +130,10 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
         return Ok(());
     }
     let uri = format!("/1.0/instances/{name}/state?project={project}");
-    let state: Value = serde_json::from_str(&run("incus", &["query", &uri], "")?)?;
+    let state=match crate::perf::get(&uri){
+        Ok(v) if v["pid"].is_number() && v["network"].is_object()=>v,
+        _=>serde_json::from_str(&run("incus", &["query", &uri], "")?)?,
+    };
     if state["pid"] != pid {
         return Ok(());
     }

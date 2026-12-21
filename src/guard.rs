@@ -465,7 +465,7 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
             update_hold(c, row, rows, id);
         }
         if ready(row) || c["holds"][id].is_object() {
-            roster.insert(id.into(),json!({"name":row["name"],"project":row["project"],"ip":row["ip"],"mac":row["mac"],"bridge":row["bridge"]}));
+            roster.insert(id.into(),json!({"name":row["name"],"project":row["project"],"ip":row["ip"],"mac":row["mac"],"bridge":row["bridge"],"boot":row["boot"],"generation":row["generation"],"port":row["port"]}));
         }
     }
     c["roster"] = Value::Object(roster);

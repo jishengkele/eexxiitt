@@ -22,6 +22,7 @@ mod metrics;
 mod network;
 mod ops;
 mod panel;
+mod perf;
 mod policy;
 mod relay;
 mod requests;
@@ -30,6 +31,7 @@ mod split;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";
 fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
+    if bin=="incus"{perf::CLI.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
     let mut c = Command::new("timeout")
         .arg("25")
         .arg(bin)
@@ -40,12 +42,12 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
         .spawn()?;
     c.stdin.take().unwrap().write_all(input.as_bytes())?;
     let r = c.wait_with_output()?;
+    if bin=="incus"{perf::record_timeout(&r.status);}
     ensure!(r.status.success(), "{bin} 执行失败 ({})", r.status);
     Ok(String::from_utf8(r.stdout)?)
 }
 fn list() -> Result<Value> {
-    let raw = run("incus", &["list", "--format=json", "--all-projects"], "")?;
-    let rows: Vec<Value> = serde_json::from_str(&raw)?;
+    let rows=perf::inventory()?;
     address_watch::inventory(&rows);
     let mut all = vec![];
     for i in rows {
@@ -123,6 +125,7 @@ fn rpc(v: &Value) -> Result<Value> {
     Ok(serde_json::from_str(&response)?)
 }
 fn serve() -> Result<()> {
+    perf::init();
     let mut manager = network::Manager::open()?;
     if fs::symlink_metadata(SOCKET).is_ok() {
         fs::remove_file(SOCKET)?;
@@ -148,7 +151,9 @@ fn serve() -> Result<()> {
             .max(1);
         let ready = unsafe { libc::poll(&mut poll, 1, wait as i32) };
         let changed = last.elapsed() >= Duration::from_millis(250) && address_watch::changed();
-        if changed || last.elapsed() >= Duration::from_secs(10) {
+        // Keep the trailing event even if another reconciliation is in flight.
+        let lifecycle=last.elapsed()>=Duration::from_secs(1) && guest::changed();
+        if changed || lifecycle || last.elapsed() >= manager.interval() {
             if let Err(e) = manager.reconcile() {
                 eprintln!("同步异常 {e}")
             }

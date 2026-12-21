@@ -348,7 +348,24 @@ impl Manager {
         metrics::record("维护推进", "", &json!({"at":now}));
         Ok(())
     }
+    pub fn interval(&self)->Duration{
+        // VMs lack the host /proc watcher. Keep their original safety interval.
+        let steady=self.inventory.as_ref().is_some_and(|(_,v)|v.as_array().is_some_and(|rows|
+            rows.iter().all(|r|r["kind"]=="container" && r["pending"]!=true && (r["status"]!="Running" || (r["observed"]==true && r["issues"].is_null() && r["ip"]!="")))));
+        Duration::from_secs(if steady && guest::monitored(){30}else{10})
+    }
     pub fn reconcile(&mut self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t=std::time::Instant::now();
+        let result=self.reconcile_once();
+        let ms=t.elapsed().as_millis() as u64;
+        perf::LAST.store(ms,Relaxed);
+        perf::PEAK.fetch_max(ms,Relaxed);
+        perf::RUNS.fetch_add(1,Relaxed);
+        if result.is_err(){self.inventory=None;perf::FAIL.fetch_add(1,Relaxed);}
+        result
+    }
+    fn reconcile_once(&mut self) -> Result<()> {
         requests::flush();
         self.inventory=None;
         let old = self.read()?;
@@ -1214,6 +1231,13 @@ impl Manager {
                 return Ok(self.reports[name].clone());
             }
             "status" => {
+                let display=match &self.inventory{
+                    Some((at,rows)) if at.elapsed()<Duration::from_secs(3)=>{
+                        perf::CACHE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                        rows.clone()
+                    },
+                    _=>list()?,
+                };
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
@@ -1224,7 +1248,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":list()?,"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":display,"performance":perf::status(),"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {

@@ -182,6 +182,8 @@ fn guest_timeout_bounds_unresponsive_client() {
 }
 
 fn inside(b: &Value, script: &str, stdin: &[u8]) -> Result<String> {
+    let _slot=Permit::get();
+    perf::CLI.fetch_add(1,Ordering::Relaxed);
     let mut p = guest_timeout("12")
         .arg("incus")
         .args([
@@ -200,17 +202,33 @@ fn inside(b: &Value, script: &str, stdin: &[u8]) -> Result<String> {
         .spawn()?;
     let written = p.stdin.take().unwrap().write_all(stdin);
     let out = p.wait_with_output()?;
+    perf::record_timeout(&out.status);
     ensure!(
         out.status.success() && written.is_ok(),
         "实例 Agent 不可用或存在同名文件"
     );
     Ok(String::from_utf8(out.stdout)?)
 }
+// Keep a single immutable copy per file identity. Detect in-place updates and atomic swaps.
+fn package()->Result<(std::sync::Arc<Vec<u8>>,String)>{
+    use std::os::unix::fs::MetadataExt;
+    type Package=(std::sync::Arc<Vec<u8>>,String);
+    static BIN:Mutex<Option<([u64;5],Package)>>=Mutex::new(None);
+    let path=std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_|"/usr/local/lib/shlii-exit/out".into());
+    let mut cache=BIN.lock().unwrap();
+    let mut file=fs::File::open(path).context("缺少 out 安装包")?;
+    let meta=file.metadata()?;
+    let identity=[meta.dev(),meta.ino(),meta.len(),meta.ctime() as u64,meta.ctime_nsec() as u64];
+    if let Some((_,data))=cache.as_ref().filter(|(key,_)|*key==identity){return Ok(data.clone())}
+    let mut bin=Vec::new();
+    file.read_to_end(&mut bin)?;
+    let hash=hex::encode(Sha256::digest(&bin));
+    let data=(std::sync::Arc::new(bin),hash);
+    *cache=Some((identity,data.clone()));
+    Ok(data)
+}
 fn install(id: &str, b: &Value, key: &str, addr: Ipv4Addr) -> Result<()> {
-    let path =
-        std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
-    let bin = fs::read(path).context("缺少 out 安装包")?;
-    let hash = hex::encode(Sha256::digest(&bin));
+    let (bin,hash)=package()?;
     let mut conf=if key.is_empty(){
         json!({"id":id,"readonly":true,"current":b["target"].as_str().unwrap_or("direct"),"disabled":b["disabled"],"owner":"shlii-exit","sha256":hash})
     }else{json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash})}.to_string();
@@ -269,15 +287,11 @@ mv -f "$p" /usr/local/bin/out"#,
         conf.len(),
         hash
     );
-    inside(b, &script, &[conf.as_bytes(), &bin].concat())?;
+    inside(b, &script, &[conf.as_bytes(), bin.as_slice()].concat())?;
     Ok(())
 }
 pub fn remove(b: &Value) -> Result<()> {
-    let path =
-        std::env::var("SHLII_OUT_BIN").unwrap_or_else(|_| "/usr/local/lib/shlii-exit/out".into());
-    let hash = fs::read(path)
-        .map(|bin| hex::encode(Sha256::digest(bin)))
-        .unwrap_or_default();
+    let hash=package().map(|(_,h)|h).unwrap_or_default();
     inside(
         b,
         &r#"set -e
@@ -300,11 +314,116 @@ pub fn report() -> Value {
     json!(*INSTALL.lock().unwrap())
 }
 // Keep preinstallation separate from route ownership and switching rights.
-static WANTED: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Default::default);
-static CHECKED: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
-    LazyLock::new(Default::default);
-static BUSY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-
+// One queue for the entire daemon. A revision prevents a stale completion
+// from certifying a replacement instance or a changed credential.
+use std::time::Instant;
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool,Ordering};
+#[derive(Clone)]
+struct Check {
+    job: Value,
+    revision: u64,
+    due: Instant,
+    urgent: bool,
+    first: bool,
+    deferred: bool,
+}
+#[derive(Default)]
+struct Queue {
+    items: HashMap<String,Check>,
+    busy: HashSet<String>,
+    serial:u64,
+}
+static QUEUE:LazyLock<Mutex<Queue>>=LazyLock::new(Default::default);
+static WAKE:Condvar=Condvar::new();
+static CHANGE:AtomicBool=AtomicBool::new(false);
+static MONITOR:AtomicBool=AtomicBool::new(false);
+pub fn changed()->bool{CHANGE.swap(false,Ordering::AcqRel)}
+pub fn monitored()->bool{MONITOR.load(Ordering::Acquire)}
+pub fn queue_stats()->(usize,usize){
+    let q=QUEUE.lock().unwrap();
+    let now=Instant::now();
+    (q.items.iter().filter(|(k,v)|v.due<=now && !q.busy.contains(*k)).count(),q.busy.len())
+}
+fn spread(id:&str)->Duration{
+    let hash=Sha256::digest(id.as_bytes());
+    Duration::from_millis(1000+u16::from_be_bytes([hash[0],hash[1]]) as u64*119000/65536)
+}
+impl Queue{
+ fn update(&mut self,wanted:HashMap<String,Value>,force:bool){
+    let mut report=INSTALL.lock().unwrap();
+    self.items.retain(|k,_|wanted.contains_key(k));
+    report.retain(|k,_|wanted.contains_key(k));
+    for (id,job) in wanted {
+        if !force && self.items.get(&id).is_some_and(|v|v.job==job){continue;}
+        self.serial+=1;
+        report.insert(id.clone(),if job["held"]==true{"正在移除"}else{"安装中"}.into());
+        self.items.insert(id,Check{job,revision:self.serial,due:Instant::now(),urgent:true,first:true,deferred:false});
+    }
+ }
+ fn take(&mut self,now:Instant,high:bool)->Option<(String,Check)>{
+    let busy=&self.busy;
+    let mut best=None;
+    for (id,c) in &mut self.items{
+        if busy.contains(id)||now<c.due{continue;}
+        if high && !c.urgent && !c.deferred {
+            c.deferred=true;
+            c.due=now+Duration::from_secs(30);
+            perf::DEFER.fetch_add(1,Ordering::Relaxed);
+            continue;
+        }
+        let rank=(!c.urgent,c.job["held"]!=true,c.due,id);
+        if best.is_none_or(|b|rank<b){best=Some(rank);}
+    }
+    let id=best?.3.clone();
+    self.busy.insert(id.clone());
+    Some((id.clone(),self.items[&id].clone()))
+ }
+ fn finish(&mut self,id:&str,revision:u64,result:Result<&str>){
+    self.busy.remove(id);
+    let Some(c)=self.items.get_mut(id).filter(|c|c.revision==revision) else{return};
+    let ok=result.is_ok();
+    let delay=if !ok{Duration::from_secs(10)}else if c.first{spread(id)}else{Duration::from_secs(120)};
+    c.due=Instant::now()+delay;
+    c.first=!ok;
+    c.urgent=!ok;
+    c.deferred=false;
+    INSTALL.lock().unwrap().insert(id.to_owned(),result.map(String::from).unwrap_or_else(|e|e.to_string()));
+ }
+}
+fn worker(){
+ loop{
+    let (id,c)={
+        let mut q=QUEUE.lock().unwrap();
+        loop{
+            if let Some(task)=q.take(Instant::now(),perf::pressure()){break task;}
+            q=WAKE.wait_timeout(q,Duration::from_secs(1)).unwrap().0;
+        }
+    };
+    let job=&c.job;
+    let result=if job["held"]==true{
+        remove(job).map(|_|"已移除")
+    }else{
+        let secret=job["secret"].as_str().unwrap_or("");
+        let addr=job["addr"].as_str().and_then(|s|s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        install(&id,job,secret,addr).map(|_|if secret.is_empty(){"只读"}else{"已安装"})
+    };
+    QUEUE.lock().unwrap().finish(&id,c.revision,result);
+ }
+}
+// Share the three exec slots with DNS cache flushes as well.
+static ACTIVE:Mutex<usize>=Mutex::new(0);
+static FREE:Condvar=Condvar::new();
+struct Permit;
+impl Permit{
+ fn get()->Self{
+    let mut n=FREE.wait_while(ACTIVE.lock().unwrap(),|n|*n>=3).unwrap();
+    *n+=1;Self
+ }
+}
+impl Drop for Permit{
+ fn drop(&mut self){*ACTIVE.lock().unwrap()-=1;FREE.notify_one();}
+}
 pub fn sync(c: &Value, force: bool) {
     watch(true);
     let mut ids = HashMap::new();
@@ -367,86 +486,10 @@ pub fn sync(c: &Value, force: bool) {
         }
     });
     drop(svc);
-    let mut old = WANTED.lock().unwrap();
-    let mut last = CHECKED.lock().unwrap();
-    let mut busy = BUSY.lock().unwrap();
-    let mut report = INSTALL.lock().unwrap();
-    let mut jobs = Vec::new();
-    for (id, job) in &wanted {
-        let changed = old.get(id) != Some(job);
-        if changed {
-            last.remove(id);
-        }
-        if !force
-            && last
-                .get(id)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
-        {
-            continue;
-        }
-        if busy.insert(id.clone()) {
-            if changed || !report.contains_key(id) {
-                report.insert(
-                    id.clone(),
-                    if job["held"] == true {
-                        "正在移除"
-                    } else {
-                        "安装中"
-                    }
-                    .into(),
-                );
-            }
-            jobs.push((id.clone(), job.clone()));
-        }
-    }
-    last.retain(|id, _| wanted.contains_key(id));
-    report.retain(|id, _| wanted.contains_key(id));
-    *old = wanted;
-    if jobs.is_empty() {
-        return;
-    }
-    jobs.sort_by_key(|(_, job)| job["held"] == true);
-    let queue = std::sync::Arc::new(Mutex::new(jobs));
-    for _ in 0..3 {
-        let queue = queue.clone();
-        tokio::task::spawn_blocking(move || loop {
-            let Some((id, job)) = queue.lock().unwrap().pop() else {
-                return;
-            };
-            let current = || WANTED.lock().unwrap().get(&id) == Some(&job);
-            if current() {
-                let result = if job["held"] == true {
-                    remove(&job).map(|_| "已移除")
-                } else {
-                    let secret = job["secret"].as_str().unwrap_or("");
-                    let addr = job["addr"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    install(&id, &job, secret, addr).map(|_| {
-                        if secret.is_empty() {
-                            "只读"
-                        } else {
-                            "已安装"
-                        }
-                    })
-                };
-                if current() {
-                    if result.is_ok() {
-                        CHECKED
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), std::time::Instant::now());
-                    }
-                    INSTALL.lock().unwrap().insert(
-                        id.clone(),
-                        result.map(String::from).unwrap_or_else(|e| e.to_string()),
-                    );
-                }
-            }
-            BUSY.lock().unwrap().remove(&id);
-        });
-    }
+    QUEUE.lock().unwrap().update(wanted,force);
+    static START:std::sync::Once=std::sync::Once::new();
+    START.call_once(||{for _ in 0..3{std::thread::spawn(worker);}});
+    WAKE.notify_all();
 }
 pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, Value>) -> Value {
     let b = &c["bindings"][id];
@@ -489,6 +532,7 @@ fn watch(enabled: bool) {
     if !enabled {
         return;
     }
+    perf::CLI.fetch_add(1,Ordering::Relaxed);
     let Ok(mut c) = Command::new("incus")
         .args([
             "monitor",
@@ -506,13 +550,16 @@ fn watch(enabled: bool) {
     let input = c.stdout.take().unwrap();
     *guard = Some(c);
     std::thread::spawn(move || {
-        let mut last = None;
+        MONITOR.store(true,Ordering::Release);
         for line in BufReader::new(input)
             .lines()
             .map_while(std::result::Result::ok)
         {
             if ![
+                "instance-created",
                 "instance-started",
+                "instance-stopped",
+                "instance-restarted",
                 "instance-deleted",
                 "instance-renamed",
                 "instance-restored",
@@ -524,13 +571,11 @@ fn watch(enabled: bool) {
             {
                 continue;
             }
-            if last.is_some_and(|t: std::time::Instant| t.elapsed() < Duration::from_secs(4)) {
-                continue;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-            let _ = rpc(&json!({"op":"sync"}));
-            last = Some(std::time::Instant::now());
+            perf::EVENTS.fetch_add(1,Ordering::Relaxed);
+            CHANGE.store(true,Ordering::Release);
         }
+        MONITOR.store(false,Ordering::Release);
+        CHANGE.store(true,Ordering::Release);
     });
 }
 
@@ -586,7 +631,7 @@ pub fn refresh_resolvers(old: &Value, new: &Value) {
                 })
             })
             .collect();
-        for chunk in jobs.chunks(4) {
+        for chunk in jobs.chunks(1) {
             std::thread::scope(|scope| {
                 for (_, b) in chunk {
                     scope.spawn(move || {
@@ -596,4 +641,35 @@ pub fn refresh_resolvers(old: &Value, new: &Value) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod scheduling {
+ use super::*;
+ fn job(held:bool,urgent:bool)->Check{
+    Check{job:json!({"held":held}),revision:1,due:Instant::now(),first:true,urgent,deferred:false}
+ }
+ #[test]fn repair_preempts_routine_and_same_id_cannot_overlap(){
+    let mut q=Queue::default();
+    q.items.insert("routine".into(),job(false,false));
+    q.items.insert("install".into(),job(false,true));
+    q.items.insert("hold".into(),job(true,true));
+    let now=Instant::now();
+    assert_eq!(q.take(now,true).unwrap().0,"hold");
+    assert_eq!(q.take(now,true).unwrap().0,"install");
+    assert!(q.take(now,true).is_none());
+    assert_eq!(q.take(now+Duration::from_secs(31),true).unwrap().0,"routine");
+ }
+ #[test]fn stale_completion_cannot_mark_rebuilt_guest_checked(){
+    let mut q=Queue::default();
+    let mut c=job(false,true);c.revision=2;
+    q.items.insert("new".into(),c);
+    q.finish("new",1,Ok("已安装"));
+    assert!(q.items["new"].urgent);
+    assert!(q.take(Instant::now(),false).is_some());
+ }
+ #[test]fn stable_spread_fills_the_window(){
+    let slots:HashSet<_>=(0..102).map(|i|spread(&i.to_string()).as_secs()).collect();
+    assert!(slots.len()>45 && slots.iter().all(|s|*s>0 && *s<=120));
+ }
 }

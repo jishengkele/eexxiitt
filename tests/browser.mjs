@@ -92,6 +92,11 @@ try{
  for(const tab of ['运行总览','健康中心','网络异常','资源池','维护管理','流量统计']){
   await page.getByRole('button',{name:tab,exact:true}).click()
   await page.locator('.cards').waitFor()
+  if(tab==='运行总览'){
+   await page.getByText('巡检性能',{exact:true}).waitFor()
+   await page.getByText('查看调用和异常统计').click()
+   await page.getByText(/Incus API [0-9]+ 次/).waitFor()
+  }
   if(tab==='资源池') await page.getByText('最少用户',{exact:true}).waitFor({state:'attached'})
   if(tab==='网络异常'){
    await page.getByText('异常档案',{exact:false}).waitFor()
