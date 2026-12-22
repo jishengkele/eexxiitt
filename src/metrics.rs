@@ -97,6 +97,9 @@ pub fn start() {
                             params![app, boot, up, down],
                         )?;
                     }
+                } else if kind=="verified_route" {
+                    t.execute_batch("CREATE TABLE IF NOT EXISTS trusted_route(subject TEXT PRIMARY KEY,revision TEXT,at INTEGER,evidence TEXT);DELETE FROM trusted_route WHERE at<unixepoch()-604800;")?;
+                    t.execute("INSERT OR REPLACE INTO trusted_route VALUES(?,?,?,?)",params![id,v["revision"].as_str(),now,v.to_string()])?;
                 } else {
                     t.execute(
                         "INSERT INTO events VALUES(?,?,?,?)",
@@ -209,4 +212,12 @@ pub fn activity()->Result<Value>{
     let mut q=d.prepare("SELECT at,kind,subject,data FROM events WHERE kind IN ('guest','请求汇总') AND at>=unixepoch()-86400 ORDER BY at DESC,rowid DESC LIMIT 500")?;
     let rows=q.query_map([],|r|Ok(json!({"at":r.get::<_,u64>(0)?,"kind":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"recent":rows,"pending":requests::pending()}))
+}
+
+// Only read when configuring a pair. A missing or stale observation grants no trust.
+pub fn trusted(name:&str,revision:&str)->Option<String>{
+    let raw:String=db().ok()?.query_row("SELECT evidence FROM trusted_route WHERE subject=? AND revision=? AND at BETWEEN unixepoch()-604800 AND unixepoch()",params![name,revision],|r|r.get(0)).ok()?;
+    let proof:Value=serde_json::from_str(&raw).ok()?;
+    let ip=proof["ip"].as_str()?;
+    (proof["dns"]==ip).then(||ip.to_owned())
 }

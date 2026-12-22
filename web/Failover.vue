@@ -4,16 +4,17 @@ const p=defineProps<{status:any,exit:any,busy:boolean,api:Function}>()
 const emit=defineEmits(['refresh'])
 const pair=computed(()=>p.status.pairs?.[p.exit.name])
 const config=ref<any>(null),pending=ref(false),error=ref('')
+const backup=computed(()=>p.status.exits.find((e:any)=>e.name===config.value?.backup))
 const count=computed(()=>Object.values(p.status.bindings).filter((b:any)=>b.target===p.exit.name&&!b.held).length)
 const caption=(s:string)=>s==='backup'?'备用接管中':s==='primary'?'主线路工作中':'双线保护阻断'
 function open(){
  const f=pair.value
- config.value={name:p.exit.name,revision:p.status.pair_revision||0,backup:f?.backup||'',fail:f?.fail||2,recover:f?.recover||2,auto:f?.auto!==false,hide:f?.hide!==false,same_ip:!f||!!f.ip}
+ config.value={expected_ip:'',allow_block:false,name:p.exit.name,revision:p.status.pair_revision||0,backup:f?.backup||'',fail:f?.fail||2,recover:f?.recover||2,auto:f?.auto!==false,hide:f?.hide!==false,same_ip:!f||!!f.ip}
  error.value=''
 }
 async function save(action:string){
- const verb=action==='disable'?'解除全局设置，恢复原实例配置':action==='restore'?'校验并回切主线路':'校验两条线路并启用主线路'
- if(!confirm(verb+'？影响 '+count.value+' 台已选主出口的实例。已有连接可能中断。'))return
+ const verb=action==='disable'?'解除全局设置，恢复原实例配置':action==='restore'?'校验并回切主线路':'实时校验主备，主线不可用时由合格备用接管'
+ if(!confirm(verb+(action==='save'&&config.value.allow_block?'，无可用线路时阻断已选用户':'')+'？影响 '+count.value+' 台已选主出口的实例。已有连接可能中断。'))return
  pending.value=true;error.value=''
  try{await p.api('failover',{...config.value,action});config.value=null;emit('refresh')}
  catch(e:any){error.value=e.message}
@@ -34,7 +35,13 @@ async function save(action:string){
 <label class="wide"><input type="checkbox" v-model="config.auto">主线路恢复后自动回切</label>
 <label class="wide"><input type="checkbox" v-model="config.hide">在用户 out 中隐藏备用并禁止直接选择</label>
 <label class="wide"><input type="checkbox" v-model="config.same_ip">校验主备 HTTPS 公网 IPv4 和默认 DNS 来源一致</label>
-<p class="wide">启用时记住当前公网 IPv4。换 IP 后需要复核。两条线路均不可用时阻断，绝不回退入口机。关闭自动回切后需手动恢复主线路。</p>
+<div class="wide" v-for="line in [exit,backup].filter(Boolean)" :key="line.name">
+<strong>{{line.name}} · {{line.state}}</strong>
+<small>HTTPS {{line.health?.checks?.tcp4?.ip||'未通过'}} · DNS {{line.health?.checks?.dns_source?.ip||'待验证'}} {{line.health?.cause}}</small>
+</div>
+<label class="wide" v-if="config.same_ip">预期公网 IPv4（可选）<input placeholder="主线故障且无可信记录时填写" v-model.trim="config.expected_ip"></label>
+<p class="wide">保存时重新检测。主线故障时优先沿用已锁定地址或同一配置近 7 天的可信记录。无记录时请手动确认，不能用中转地址代替。主线恢复需满足连续成功次数和校验条件。</p>
+<label class="wide"><input type="checkbox" v-model="config.allow_block">无可用线路时仍保存并阻断，等待恢复（不回退入口机）</label>
 <p class="warn wide" v-if="error">{{error}}</p>
 <section class="wide"><button :disabled="pending">{{pending?'正在校验…':'保存并启用'}}</button>
 <button v-if="pair&&pair.state!=='primary'" type="button" :disabled="pending" @click="save('restore')">手动回切</button>

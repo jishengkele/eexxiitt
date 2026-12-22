@@ -20,3 +20,4 @@ panel=$!
 trap 'kill "$core" "$panel" || true' EXIT
 for i in {1..30};do if [[ -s /run/shlii-panel/ready ]];then break;fi;sleep .1;done
 node tests/browser.mjs
+node tests/layout.mjs

@@ -69,6 +69,35 @@ pub fn verify_target(c:&Value,n:&str,e:&Value)->Result<()>{
     ensure!(c["limits"][n]["pin"].as_str().is_none_or(|p|p==ip),"出口地址不符合锁定值");
     Ok(())
 }
+pub fn revision(e:&Value)->String{
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(e.to_string().as_bytes()))
+}
+fn initial(main:&Value,alt:&Value,x:&Value,y:&Value,expected:Option<&str>,old:&Value)->Result<&'static str>{
+    for (label,checks) in [("主",x),("备",y)] {
+        if let Some(ip)=expected {
+            for observed in [&checks["tcp4"]["ip"],&checks["dns_source"]["ip"]] {
+                ensure!(observed.as_str().is_none_or(|v|v==ip),"{label}线路公网 IPv4 或 DNS 来源与预期 {ip} 不一致");
+            }
+        }
+    }
+    let a=evidence(main,x,expected);
+    let b=evidence(alt,y,expected);
+    // Editing an active pair must not shortcut recovery thresholds or manual restore.
+    if a && (old.is_null() || old=="primary"){return Ok("primary")}
+    if b{return Ok("backup")}
+
+    Ok("block")
+}
+fn anchor<'a>(old:&'a Value,manual:&'a str,live:&'a Value,history:Option<&'a str>)->Result<&'a str>{
+    let ip=old["ip"].as_str().or_else(||live["tcp4"]["ip"].as_str().filter(|v|live["dns_source"]["ip"]==*v))
+        .or(history).or_else(||(!manual.is_empty()).then_some(manual))
+        .context("主线路暂无可信记录，请填写已确认的预期公网 IPv4")?;
+    let addr=ip.parse::<std::net::Ipv4Addr>().context("预期公网 IPv4 格式错误")?;
+    ensure!(!addr.is_private()&&!addr.is_loopback()&&!addr.is_multicast()&&!addr.is_unspecified()&&!addr.is_link_local()&&!addr.is_broadcast(),"请填写公网 IPv4");
+    ensure!(manual.is_empty()||manual==ip,"预期地址与已校验的主线路地址不一致");
+    Ok(ip)
+}
 pub fn configure(c:&mut Value,v:&Value)->Result<()>{
     let a=field(v,"name")?;
     ensure!(c["exits"][a].is_object(),"主出口已不存在");
@@ -103,20 +132,28 @@ pub fn configure(c:&mut Value,v:&Value)->Result<()>{
             let recover=v["recover"].as_u64().unwrap_or(2);
             ensure!((1..=20).contains(&fail)&&(1..=20).contains(&recover),"连续次数应为 1–20");
             let strict=v["same_ip"]!=false;
-            let ip=verify(main,None)?;
-            for n in [a,b] {
-                if let Some(pin)=c["limits"][n]["pin"].as_str(){ verify(&c["exits"][n],Some(pin))?; }
+            let manual=v["expected_ip"].as_str().unwrap_or("").trim();
+            let an=main["slot"].as_u64().context("主线路不存在")?;
+            let bn=alt["slot"].as_u64().context("备用线路不存在")?;
+            let (x,y)=std::thread::scope(|scope|{
+                let other=scope.spawn(||health::sample(bn,alt,false,strict));
+                (health::sample(an,main,false,strict),other.join().unwrap_or(Value::Null))
+            });
+            for (n,checks) in [(a,&x),(b,&y)] {
+                if let Some(pin)=c["limits"][n]["pin"].as_str(){
+                    ensure!(checks["tcp4"]["ip"].as_str().is_none_or(|ip|ip==pin),"出口地址不符合锁定值");
+                }
             }
             let cap=c["limits"][b]["max"].as_u64().unwrap_or(0);
             let needed=c["bindings"].as_object().into_iter().flatten().filter(|(_,x)|x["target"]==a || x["target"]==b || policy::actual(x)==b).count() as u64;
             ensure!(cap==0 || needed<=cap,"备用线路不足以接替当前实例，请调整容量");
-            if strict{
-                ensure!(old["ip"].as_str().is_none_or(|x|x==ip),"主出口公网地址已变化，请先复核");
-                verify(main,Some(&ip)).context("主出口 DNS 来源校验失败")?;
-            }
-            verify(alt,strict.then_some(ip.as_str())).context("备用线路公网 IP、DNS 或出网能力校验失败")?;
+            let history=metrics::trusted(a,&revision(main));
+            let ip=if strict{Some(anchor(&old,manual,&x,history.as_deref())?)}else{None};
+            let auto=v["auto"]!=false;
+            let state=initial(main,alt,&x,&y,ip,&old["state"])?;
+            ensure!(state!="block" || v["allow_block"]==true,"当前没有可安全接管的线路。确认阻断受影响实例后可保存待恢复配置");
             c["pairs"][a]=json!({"backup":b,"hide":hide,"fail":fail,"recover":recover,
-                "auto":v["auto"]!=false,"ip":strict.then_some(ip),"state":"primary"});
+                "auto":auto,"ip":ip,"state":state,"changed":health::stamp()});
         }
         _=>bail!("不支持的主备操作")
     }
@@ -201,4 +238,30 @@ fn both_addresses_required(){
     assert!(!evidence(&e,&checks,Some("192.0.2.1")));
     checks["dns_source"]["ip"]=json!("192.0.2.1");
     assert!(evidence(&e,&checks,Some("192.0.2.1")));
+}
+
+#[test]
+fn emergency_pair_matrix(){
+    let e=json!({"kind":"ss"});
+    let live=json!({"tcp4":{"ip":"81.134.143.34"},"dns_source":{"ip":"81.134.143.34"}});
+    let down=json!({"tcp4":false});
+    let none=Value::Null;
+    let ip=Some("81.134.143.34");
+    let choose=|x:&Value,y:&Value|initial(&e,&e,x,y,ip,&none);
+    assert_eq!(choose(&down,&live).unwrap(),"backup");
+    assert_eq!(choose(&live,&down).unwrap(),"primary");
+    assert_eq!(choose(&down,&down).unwrap(),"block");
+    assert_eq!(choose(&live,&live).unwrap(),"primary");
+    assert_eq!(initial(&e,&e,&live,&live,ip,&json!("backup")).unwrap(),"backup");
+    for key in ["tcp4","dns_source"]{
+        let mut drift=live.clone();drift[key]["ip"]=json!("8.8.8.8");
+        assert!(choose(&down,&drift).is_err());
+        assert!(choose(&drift,&live).is_err());
+    }
+    assert!(anchor(&none,"",&down,None).is_err());
+    assert_eq!(anchor(&none,"",&down,ip).unwrap(),ip.unwrap());
+    assert_eq!(anchor(&none,ip.unwrap(),&down,None).unwrap(),ip.unwrap());
+    assert!(anchor(&none,"8.8.8.8",&down,ip).is_err());
+    assert!(anchor(&none,"127.0.0.1",&down,None).is_err());
+    assert_ne!(revision(&json!({"slot":1})),revision(&json!({"slot":2})));
 }

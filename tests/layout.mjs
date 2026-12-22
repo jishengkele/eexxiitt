@@ -1,0 +1,26 @@
+import {readFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+import {chromium} from 'playwright-core'
+
+// Use the real bundle with a synthetic inventory. No live API requests.
+const b=await chromium.launch({executablePath:process.env.CHROME,headless:true})
+try{
+const p=await b.newPage();p.setDefaultTimeout(3000);
+const d={version:'0.7.18',left:600,bindings:{},allowed:{},clients:{},holds:{},limits:{},audit:[],access:{},instances:[],exits:[]};
+for(let i=0;i<103;i++){let name='测试出口ABC'+i;d.exits.push({name,server:'a'.repeat(58)+'.example.net',kind:'ss',state:'正常',port:443,used:1});d.instances.push({name:'customer-'+i,id:''+i,ip:'10.10.1.'+i,status:'Running',kind:'container',project:'default'});d.bindings[i]={target:name};d.allowed[i]=['direct',name]}
+const errors=[];p.on('pageerror',e=>errors.push(e.message))
+await p.route('**/*',r=>{const path=new URL(r.request().url()).pathname;return r.fulfill(path=='/api'?{json:d}:{contentType:path=='/'?'text/html; charset=utf-8':'application/javascript',body:readFileSync(path=='/'?'web/index.html':'web/dist/app.js')})})
+await p.goto('http://localhost/');for(let n of ['落地出口','实例管理']){
+await p.getByRole('button',{name:n,exact:true}).first().click()
+await p.locator('.adaptive').waitFor()
+for(let w of [2560,1440,1400,1280,1024,390]){
+await p.setViewportSize({width:w,height:810})
+assert.deepEqual(await p.evaluate(()=>[document.documentElement.scrollWidth-innerWidth,...[...document.querySelectorAll('article:has(.adaptive), .adaptive, .adaptive tr:first-child td')].map(x=>x.scrollWidth-x.clientWidth).filter(x=>x>2)]),[0],n+' width '+w)}
+for(let size of [20,50,100]){await p.locator('.pager select').selectOption(''+size);assert.equal(await p.locator('.adaptive tbody tr').count(),size)}
+await p.getByText('下一页',{exact:true}).first().click();assert.equal(await p.locator('.adaptive tbody tr').count(),3)
+if(n=='落地出口'){await p.getByText('自动故障转移',{exact:true}).first().click();await p.getByPlaceholder('主线故障且无可信记录时填写').waitFor();await p.keyboard.press('Escape')}
+else {await p.getByText('选择本页',{exact:true}).click();assert.equal(await p.locator('.adaptive input:checked').count(),3)}}
+
+assert.deepEqual(errors,[])
+console.log('Responsive lists, paging and selection passed')
+}finally{await b.close()}

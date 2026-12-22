@@ -10,5 +10,30 @@
 .pair-dialog .wide{grid-column:1/-1}
 .pair-dialog p,.pair-dialog h3{margin:0;line-height:1.65}
 .pair-dialog select{width:100%}
+@media(min-width:1040px){.console:has(.adaptive){max-width:2100px}}
+.adaptive{table-layout:fixed;white-space:normal;overflow-wrap:anywhere}
+.adaptive :is(td,th){padding:10px 7px}
+.adaptive small,.adaptive button{white-space:normal;overflow-wrap:anywhere}
+.adaptive details{margin:5px 0;padding:0;background:transparent;border:none}
+.adaptive summary{color:#08665e;cursor:pointer}
+.adaptive tbody tr:hover{background:#f4faf9}
+.guests th:first-child{width:54px}.guests th:nth-child(2){width:17%}.guests th:nth-child(3){width:7%}.guests th:nth-child(7){width:20%}
+.routes th:nth-child(3){width:16%}.routes th:nth-child(7){width:18%}.routes th:last-child{width:24%}
+.route-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.route-actions button,.guests button{padding:8px 10px}
+.route-actions button:last-child{color:#ac3628}
+.route-actions small{flex-basis:100%;order:1;color:#006f64}
+.pager{gap:10px}.pager label{display:flex;align-items:center;gap:6px}
+@media(max-width:1399px){
+.adaptive,.adaptive tbody{display:block}
+.adaptive thead{display:none}
+.adaptive tbody tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:10px 0;border-bottom:1px solid #d9e4e9}
+.adaptive tbody td{display:block;min-width:0;border:0;padding:6px}
+.adaptive td:before{content:attr(data-label);display:block;font-size:12px;color:#527084;margin-bottom:4px}
+.adaptive td:nth-child(7){grid-column:span 2}
+.routes td:last-child{grid-column:1/-1}
+.routes td:nth-child(7){grid-column:1/-1}
+}
+@media(max-width:650px){.adaptive tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}.adaptive td:last-child{grid-column:1/-1}}
 </style>
 <body><div id="app"></div><script type="module" src="/app.js"></script></body></html>

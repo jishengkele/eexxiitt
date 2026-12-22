@@ -814,6 +814,11 @@ impl Manager {
         if !ok {
             report["error"] = json!("必选探测失败");
         }
+        if ok && checks["dns_source"]["at"].as_u64().is_some_and(|at|health::stamp().abs_diff(at)<15)
+            && checks["tcp4"]["ip"].is_string() && checks["tcp4"]["ip"]==checks["dns_source"]["ip"] {
+            metrics::record("verified_route",name,&json!({"revision":failover::revision(e),"ip":checks["tcp4"]["ip"],
+                "dns":checks["dns_source"]["ip"],"ipv6":checks["tcp6"]["ip"],"at":checks["dns_source"]["at"]}));
+        }
         report["checks"] = checks;
         let previous=self.reports.get(name);
         if !ok {
