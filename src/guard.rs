@@ -97,7 +97,7 @@ pub fn observe(row: &mut Value, network: &Value, nic: &Value) {
     row["actual4"] = json!(four);
     row["actual6"] = json!(six);
     if let Some(r) = reason {
-        row["risk"] = json!(r)
+        if row["risk"]!="受信 IPv6 网卡地址或 MAC 不符" {row["risk"] = json!(r)}
     }
 }
 pub fn risk(row: &Value, b: &Value) -> Option<String> {
@@ -420,6 +420,65 @@ pub fn set_mode(c: &mut Value, v: &Value) -> Result<()> {
     );
     Ok(())
 }
+// Only a missing observation is eligible for startup grace. Persist the
+// deadline and approved route separately so a daemon restart cannot reset it.
+fn check_vm(c:&mut Value,row:&Value,rows:&[Value],id:&str,now:u64,reason:&mut Option<String>)->bool {
+    let b=&c["bindings"][id];
+    let prior=&c["vm_wait"][id];
+    if row["kind"]!="virtual-machine" || c["holds"][id].is_object() ||
+        (!row["routed6"].is_object() && !b["routed6"].is_object()) {return false}
+    let active=row["status"]=="Running" || row["pending"]==true;
+    let missing=row["waiting6"]==true || !ready(row);
+    let verified=&c["verified_boot"][id];
+    let new_boot=!verified.is_object() || verified["boot"]!=row["boot"] ||
+        verified["generation"]!=row["generation"];
+    let mut wait;
+    // Incus can drop volatile port names before publishing Stopped.
+    // Keep the gate and original deadline until the next complete snapshot.
+    let pending_port=row["pending"]==true && row["status"]=="Pending" && row["risk"].is_null();
+    let soft=pending_port || reason.is_none() || (row["waiting6"]==true && reason.as_deref()==Some("受信 IPv6 网卡未核验")
+        && (!b.is_object() || (routed::same(&row["routed6"],&b["routed6"]) &&
+            ["mac","bridge","ip"].iter().all(|k|row[*k]==b[*k] || row[*k]==""))));
+    if !active {
+        wait=json!({"stopped":true});
+    } else if !soft {
+        wait=Value::Null;
+    } else if !prior.is_object() && !new_boot {
+        return false;
+    } else {
+        let start=prior["since"].as_u64().unwrap_or(now);
+        let same_boot=prior["boot"]==row["boot"];
+        let complete=!pending_port && !missing && (!b.is_object() || eligible(row,b,rows));
+        if now.saturating_sub(start)>=120 || now<start {
+            *reason=Some("KVM 启动网络核验超时".to_string());
+            wait=Value::Null;
+        } else if complete && same_boot && prior["sample"].as_u64().is_some_and(|s|now>s)
+            && prior["identity"]==vm_identity(row) {
+            wait=Value::Null;
+        } else {
+            wait=json!({"since":start,"boot":row["boot"]});
+            if complete {
+                wait["sample"]=json!(now);
+                wait["identity"]=vm_identity(row);
+            }
+            address_watch::retry_lease();
+        }
+    }
+    if wait.is_object(){
+        c["vm_wait"][id]=wait;
+        if c["bindings"][id].is_object(){c["bindings"][id]["held"]=json!(true);}
+        return true
+    }
+    if let Some(m)=c["vm_wait"].as_object_mut(){
+        if m.remove(id).is_some(){
+            if let Some(binding)=c["bindings"][id].as_object_mut(){binding.remove("held");}
+        }
+    }
+    false
+}
+fn vm_identity(r:&Value)->Value{
+    json!([r["ip"],r["bridge"],r["port"],r["mac"],r["routed6"],r["generation"]])
+}
 pub fn scan(c: &mut Value, rows: &[Value]) {
     let mut roster = serde_json::Map::new();
     // Keep verified_boot until the binding is removed from a complete inventory.
@@ -429,13 +488,17 @@ pub fn scan(c: &mut Value, rows: &[Value]) {
                 .any(|r| r["id"] == *id && r["status"] == "Running")
         });
     }
-    for row in rows.iter().filter(|r| r["status"] == "Running") {
+    for row in rows.iter().filter(|r| r["status"] == "Running" || r["kind"]=="virtual-machine") {
         let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
         let b = &c["bindings"][id];
         let baseline = if b.is_object() { b } else { &c["roster"][id] };
         let mut reason = risk(row, baseline);
+        if check_vm(c,row,rows,id,health::stamp(),&mut reason){continue;}
+        if row["status"]!="Running" && reason.as_deref()!=Some("KVM 启动网络核验超时"){continue;}
+        let b=&c["bindings"][id];
+        let baseline=if b.is_object(){b}else{&c["roster"][id]};
         let previous = json!({"ip":baseline["ip"],"mac":baseline["mac"],"bridge":baseline["bridge"],"target":baseline["target"]});
         if b.is_object()
             && row["actual4"].as_array().is_some_and(Vec::is_empty)
@@ -639,6 +702,9 @@ pub fn install_gate(c: &Value) -> Result<()> {
             }
         }
         if b["routed6"].is_object(){
+            if c["vm_wait"][id].is_object(){
+                entries.insert(engine::field(&b["routed6"],"mac")?.to_owned());
+            }
             let dev=routed::port(&b["routed6"])?;
             replies+=&format!("iifname \"{dev}\" ct direction original counter drop\n");
         }
@@ -830,4 +896,56 @@ mod rebuild_tests {
             assert_ne!(c["bindings"]["a"]["ip"], r["ip"]);
         }
     }
+}
+#[cfg(test)]
+mod vm_tests{
+ use super::*;
+ fn setup()->(Value,Value){
+    let r=json!({"id":"a","kind":"virtual-machine","status":"Running","boot":"new","port":"tap1","bridge":"br0","mac":"m","ip":"10.0.0.1","observed":true,"actual4":["10.0.0.1"],"routed6":{"mac":"m6","port":"tap2","address":"2001:db8::2","parent":"he","key":"eth1"}});
+    let mut c=json!({"bindings":{"a":r},"clients":{"a":{"allowed":["direct","jp"]}},"verified_boot":{"a":{"boot":"old"}}});
+    c["bindings"]["a"]["target"]=json!("jp");
+    (c,r)
+ }
+ #[test]fn vm_wait_keeps_authorization_and_requires_matching_samples(){
+    let (mut c,mut r)=setup();
+    let original=c.clone();
+    r["waiting6"]=json!(true); r["risk"]=json!("受信 IPv6 网卡未核验");
+    scan(&mut c,&[r.clone()]);
+    assert_eq!(c["bindings"]["a"]["held"],true);
+    assert_eq!(c["clients"],original["clients"]);
+    assert!(c["holds"]["a"].is_null());
+    r["waiting6"]=json!(false);r["risk"]=Value::Null;
+    scan(&mut c,&[r.clone()]);
+    assert_eq!(c["bindings"]["a"]["held"],true);
+    c["vm_wait"]["a"]["sample"]=json!(health::stamp()-1);
+    scan(&mut c,&[r]);
+    assert!(c["bindings"]["a"]["held"].is_null());
+    assert_eq!(c["bindings"]["a"]["target"],"jp");
+    assert_eq!(c["clients"],original["clients"]);
+ }
+ #[test]fn partial_port_snapshot_preserves_deadline(){
+    let (mut c,mut r)=setup();
+    r["pending"]=json!(true);
+    r["status"]=json!("Pending");
+    r["routed6"]=Value::Null;
+    let since=health::stamp()-10;
+    c["vm_wait"]["a"]=json!({"since":since});
+    scan(&mut c,&[r]);
+    assert_eq!(c["vm_wait"]["a"]["since"],since);
+    assert_eq!(c["bindings"]["a"]["held"],true);
+    assert!(c["holds"]["a"].is_null());
+ }
+ #[test]fn timeout_and_real_faults_stay_locked(){
+    for reason in ["受信 IPv6 网卡未核验","额外网卡 wg0=172.16.0.2","主网卡 IPv4 异常","受信 IPv6 网卡地址或 MAC 不符"]{
+        let (mut c,mut r)=setup();
+        r["risk"]=json!(reason);r["waiting6"]=json!(true);
+        if reason=="受信 IPv6 网卡未核验" {c["vm_wait"]["a"]=json!({"since":health::stamp()-120});}
+        scan(&mut c,&[r.clone()]);
+        assert!(c["holds"]["a"].is_object());
+        assert!(c["clients"]["a"].is_null());
+        r["risk"]=Value::Null;r["waiting6"]=json!(false);r["boot"]=json!("again");
+        scan(&mut c,&[r]);
+        assert!(c["holds"]["a"].is_object());
+    }
+ }
 }

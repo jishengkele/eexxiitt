@@ -89,13 +89,13 @@ fn list_for(trust:&str)->Result<Value>{
                 if let Some(r)=routed::trusted(&i,key,d){
                     row["candidate6"]=json!(label);
                     if !trust.lines().any(|l|l==label){continue;}
-                    if i["status"]=="Running" && i["state"]["network"].as_object().is_none_or(|n|n.keys().all(|k|k=="lo")){
+                    if i["type"]!="virtual-machine" && i["status"]=="Running" && i["state"]["network"].as_object().is_none_or(|n|n.keys().all(|k|k=="lo")){
                         row["pending"]=json!(true);
                         row["status"]=json!("Pending");
                         all.push(row);
                         continue 'instance;
                     }
-                    if i["status"]=="Running" && !routed::live_port(&i["state"]["network"],&r)
+                    if i["type"]!="virtual-machine" && i["status"]=="Running" && !routed::live_port(&i["state"]["network"],&r)
                         && !std::path::Path::new("/sys/class/net").join(r["port"].as_str().unwrap()).exists(){
                         row["pending"]=json!(true);
                         row["status"]=json!("Pending");

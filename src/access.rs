@@ -158,7 +158,7 @@ pub fn sync(c: &mut Value, rows: &[Value], request: Option<&Value>) -> Result<Va
             }
             continue;
         }
-        if c["holds"][id].is_object() || prev["held"] == true || prev["target"] == "block" {
+        if c["vm_wait"][id].is_object() || c["holds"][id].is_object() || prev["held"] == true || prev["target"] == "block" {
             blocked += 1;
             continue;
         }

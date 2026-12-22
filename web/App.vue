@@ -39,6 +39,7 @@ function origin(id:string){const s=status.value;const f=s.pairs?.[s.bindings[id]
    if(f.state==='backup')return f.backup+'（备用接管）'
    if(f.state==='block')return '双线保护阻断'
  }
+ if(s.vm_wait?.[id])return s.vm_wait[id].stopped?'已停止 · 保留原出口':'启动核验中 · 暂停出网'
  return s.holds?.[id]?(!s.bindings[id]?'未接管 · 禁止落地':s.bindings[id].direct_only?'落地隔离':'完全隔离'):s.excluded?.[id]?'禁止切换':s.bindings[id]?.inherit?'全局继承':s.allowed?.[id]?'单独授权':'只读'}
 function visible(r:any){const s=status.value;return filter.value==='全部'||(filter.value==='已开放'?s.allowed?.[r.id]:filter.value==='只读'?s.clients?.[r.id]==='只读':filter.value==='异常'?(s.holds?.[r.id]||r.issues?.length||s.operations?.stops?.some((o:any)=>o.name===r.name&&o.project===r.project)):!['已安装','只读'].includes(s.clients?.[r.id]))}
 
@@ -83,6 +84,7 @@ function isolate(id:string,mode:'direct'|'full'){
 }
 function routeLabel(id:string){
  const s=status.value
+ if(s.vm_wait?.[id])return s.vm_wait[id].stopped?'已停止 · 保留原出口':'启动核验中 · 暂停出网'
  return s.holds?.[id]?(s.bindings[id]?.direct_only?'仅入口 IPv4 直连':s.bindings[id]?'完全隔离':'未接管'):label(s.bindings[id]?.target||'direct')
 }
 function reidentify(id:string){

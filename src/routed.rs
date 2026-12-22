@@ -60,12 +60,19 @@ pub fn live_port(net:&Value,r:&Value)->bool{
 }
 pub fn filter(row:&mut Value,net:&Value)->Value{
  let mut rest=net.clone();
- let r=&row["routed6"];
+ let r=row["routed6"].clone();
  if !r.is_object(){return rest}
  let mut matched=None;
  for (name,d) in net.as_object().into_iter().flatten(){
     if d["host_name"]!=r["port"]{continue;}
     let mut global=d["addresses"].as_array().into_iter().flatten().filter(|a|a["scope"]=="global"||a["scope"]=="");
+    if row["kind"]=="virtual-machine" && matched.is_none()
+        && d["hwaddr"]==r["mac"] && global.clone().next().is_none(){
+        row["waiting6"]=json!(true);
+        row["risk"]=json!("受信 IPv6 网卡未核验");
+        matched=Some(name);
+        continue;
+    }
     if matched.is_some() || d["hwaddr"].as_str().is_none_or(|m|Some(m.to_lowercase())!=r["mac"].as_str().map(String::from))
        || global.next().is_none_or(|a|a["family"]!="inet6" || a["address"]!=r["address"]) || global.next().is_some(){
         row["risk"]=json!("受信 IPv6 网卡地址或 MAC 不符");return rest;
@@ -73,7 +80,7 @@ pub fn filter(row:&mut Value,net:&Value)->Value{
     matched=Some(name);
  }
  if let Some(n)=matched{rest.as_object_mut().unwrap().remove(n);}
- else{row["risk"]=json!("受信 IPv6 网卡未核验");}
+ else{row["risk"]=json!("受信 IPv6 网卡未核验");row["waiting6"]=json!(true);}
  rest
 }
 pub fn port(r:&Value)->Result<&str>{
