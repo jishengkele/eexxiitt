@@ -68,6 +68,31 @@ fn trace(n: u64, six: bool) -> Result<Value> {
         }
     })
 }
+fn trace_client(slot:u64,dev:&str,url:&str)->Result<String>{
+    use std::sync::{LazyLock,Mutex};
+    use std::collections::HashMap;
+    type Entry=(String,reqwest::blocking::Client,std::time::Instant);
+    static POOL:LazyLock<Mutex<HashMap<u64,Entry>>>=LazyLock::new(Default::default);
+    let index=fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))?;
+    let client={
+        let mut pool=POOL.lock().unwrap();
+        pool.retain(|_,v|v.2.elapsed().as_secs()<120);
+        if pool.get(&slot).is_none_or(|v|v.0!=index){
+            let c=reqwest::blocking::Client::builder().no_proxy().interface(dev)
+                .redirect(reqwest::redirect::Policy::none()).https_only(true)
+                .pool_max_idle_per_host(0).timeout(Duration::from_secs(5)).build()?;
+            pool.insert(slot,(index,c,std::time::Instant::now()));
+        }
+        let v=pool.get_mut(&slot).unwrap();
+        v.2=std::time::Instant::now();
+        v.1.clone()
+    };
+    perf::PROBES.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let mut body=String::new();
+    client.get(url).send()?.error_for_status()?.take(4097).read_to_string(&mut body)?;
+    ensure!(body.len()<=4096,"探测响应超长");
+    Ok(body)
+}
 fn trace_at(n: u64, six: bool, secondary: bool) -> Result<Value> {
     let dev = format!("sle{n}");
     // Never accept an arbitrary test URL over the web API.
@@ -104,7 +129,11 @@ fn trace_at(n: u64, six: bool, secondary: bool) -> Result<Value> {
         args.extend(["--interface", iface.as_str()]);
     }
     args.extend(["--url", &url]);
-    let body = run("curl", &args, "")?;
+    // The built-in numeric trace does not need an external resolver. Share TLS
+    // setup, never a live HTTP connection or a previous health result.
+    let body = if !secondary && n!=0 && matches!(url.as_str(),"https://1.1.1.1/cdn-cgi/trace"|"https://[2606:4700:4700::1111]/cdn-cgi/trace"){
+        trace_client(n,&dev,&url)?
+    }else{run("curl", &args, "")?};
     let ip = body
         .lines()
         .find_map(|l| l.strip_prefix("ip="))

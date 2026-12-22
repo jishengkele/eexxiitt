@@ -93,9 +93,10 @@ try{
   await page.getByRole('button',{name:tab,exact:true}).click()
   await page.locator('.cards').waitFor()
   if(tab==='运行总览'){
+   await page.getByText('OUT 资源监控',{exact:true}).waitFor()
    await page.getByText('巡检性能',{exact:true}).waitFor()
    await page.getByText('查看调用和异常统计').click()
-   await page.getByText(/Incus API [0-9]+ 次/).waitFor()
+   await page.locator('details').getByText(/Incus API [0-9]+ 次/).waitFor()
   }
   if(tab==='资源池') await page.getByText('最少用户',{exact:true}).waitFor({state:'attached'})
   if(tab==='网络异常'){

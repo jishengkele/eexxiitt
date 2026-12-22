@@ -40,7 +40,7 @@ pub fn get(path:&str)->Result<Value>{
 fn request(client:&reqwest::blocking::Client,path:&str)->Result<Value>{
  API.fetch_add(1,Relaxed);
  let mut req=client.get(format!("http://localhost{path}"));
- if path.starts_with("/1.0/instances?"){req=req.timeout(Duration::from_secs(3));}
+ if path.starts_with("/1.0/instances?"){req=req.timeout(Duration::from_secs(8));}
  let r=req.send().and_then(|r|r.error_for_status()).and_then(|r|r.bytes()).map_err(|e|{
  if e.is_timeout(){TIMEOUT.fetch_add(1,Relaxed);} e
  })?;
@@ -62,11 +62,12 @@ pub fn inventory()->Result<Vec<Value>>{
  // Avoid paying the full API timeout on every user action during an outage.
  // Always fetch fresh data, including while waiting to retry the socket.
  static RETRY:Mutex<Option<Instant>>=Mutex::new(None);
+ static ERRORS:AtomicU64=AtomicU64::new(0);
  let try_api=RETRY.lock().unwrap().is_none_or(|t|Instant::now()>=t);
  if try_api{
     match get("/1.0/instances?recursion=2&all-projects=true").and_then(rows){
-        Ok(r)=>{*RETRY.lock().unwrap()=None;return Ok(r)}
-        Err(_)=>*RETRY.lock().unwrap()=Some(Instant::now()+Duration::from_secs(60)),
+        Ok(r)=>{ERRORS.store(0,Relaxed);*RETRY.lock().unwrap()=None;return Ok(r)}
+        Err(_)=>*RETRY.lock().unwrap()=Some(Instant::now()+Duration::from_secs(15<<ERRORS.fetch_add(1,Relaxed).min(4))),
     }
  }
  FALLBACK.fetch_add(1,Relaxed);
@@ -109,10 +110,81 @@ pub fn record_timeout(status:&std::process::ExitStatus){
  use std::os::unix::process::ExitStatusExt;
  if matches!(status.code(),Some(124|137))||status.signal()==Some(libc::SIGKILL){TIMEOUT.fetch_add(1,Relaxed);}
 }
-pub fn init(){let _=cpu();}
+pub static TOTAL_MS:AtomicU64=AtomicU64::new(0);
+pub static LOCAL:AtomicU64=AtomicU64::new(0);
+pub static SIGNALS:AtomicU64=AtomicU64::new(0);
+pub static EXEC:AtomicU64=AtomicU64::new(0);
+pub static LISTENERS:AtomicU64=AtomicU64::new(0);
+pub static PROBES:AtomicU64=AtomicU64::new(0);
+
+#[derive(Default,Clone)]
+struct Sample{cpu:u64,bytes:[u64;2],packets:u64,drops:u64}
+fn resources()->Value{
+    use std::collections::BTreeMap;
+    type Samples=BTreeMap<String,Sample>;
+    static LAST_SAMPLE:Mutex<Option<(Instant,Samples,Value)>>=Mutex::new(None);
+    let mut lock=LAST_SAMPLE.lock().unwrap();
+    let now=Instant::now();
+    if let Some((t,_,v))=&*lock{if t.elapsed()<Duration::from_secs(1){return v.clone()}}
+    let root=std::path::Path::new("/sys/fs/cgroup/system.slice");
+    let mut paths=vec![root.join("shlii-exit.service")];
+    if let Ok(dir)=root.join(r"system-shlii\x2dproxy.slice").read_dir(){
+        paths.extend(dir.flatten().filter(|p|p.file_name().to_string_lossy().starts_with("shlii-proxy@")).map(|p|p.path()));
+    }
+    let mut snapshot=Samples::new();
+    let mut mem=0u64;
+    for p in paths{
+        let Ok(stat)=fs::read_to_string(p.join("cpu.stat")) else{continue};
+        let usage=stat.lines().find_map(|l|l.strip_prefix("usage_usec ")?.parse::<u64>().ok()).unwrap_or_default();
+        mem+=fs::read_to_string(p.join("memory.current")).ok().and_then(|s|s.trim().parse::<u64>().ok()).unwrap_or_default();
+        snapshot.insert(p.file_name().unwrap().to_string_lossy().into_owned(),Sample{cpu:usage,..Sample::default()});
+    }
+    let proxies=snapshot.keys().filter(|n|n.starts_with("shlii-proxy@")).count();
+    let ok=snapshot.contains_key("shlii-exit.service");
+    for line in fs::read_to_string("/proc/net/dev").unwrap_or_default().lines(){
+        let Some((name,data))=line.trim().split_once(':') else{continue};
+        if !name.strip_prefix("sle").is_some_and(|n|n.parse::<u64>().is_ok()){continue}
+        let v:Vec<u64>=data.split_whitespace().filter_map(|x|x.parse().ok()).collect();
+        if v.len()>=12{snapshot.insert(name.into(),Sample{bytes:[v[0],v[8]],packets:v[1]+v[9],drops:v[3]+v[11],cpu:0});}
+    }
+    let mut result=json!({"memory":mem/1048576,"proxies":proxies,"cores":std::thread::available_parallelism().map_or(1,|n|n.get()),"available":ok});
+    if let Some((t,prev,_))=&*lock{
+        let dt=now.duration_since(*t).as_secs_f64();
+        let mut sums=[0u64;6];
+        for (name,b) in &snapshot{
+            let Some(a)=prev.get(name) else{continue};
+            sums[usize::from(name.starts_with("shlii-proxy@"))]+=b.cpu.saturating_sub(a.cpu);
+            for i in 0..2{sums[2+i]+=b.bytes[i].saturating_sub(a.bytes[i])}
+            sums[4]+=b.drops.saturating_sub(a.drops);
+            sums[5]+=b.packets.saturating_sub(a.packets);
+        }
+        let [ctrl,proxy,rx,tx,drops,packets]=sums;
+        let percent=|c:u64|(c as f64/dt/1000.).round()/10.;
+        let mbps=|c:u64|(c as f64*8./dt/10000.).round()/100.;
+        result["window"]=json!({"seconds":dt.round(),"controller":percent(ctrl),"proxy":percent(proxy),"total":percent(ctrl+proxy),"rx":mbps(rx),"tx":mbps(tx),"drops":drops,"loss":(drops as f64*100000./(drops+packets).max(1) as f64).round()/1000.});
+    }
+    *lock=Some((now,snapshot,result.clone()));result
+}
+pub fn init(){let _=cpu();let _=resources();let _=rates();}
+fn counters()->[u64;4]{[API.load(Relaxed),CLI.load(Relaxed),LOCAL.load(Relaxed),EXEC.load(Relaxed)]}
+fn rates()->Value{
+    static WINDOW:Mutex<Option<(Instant,[u64;4],Value)>>=Mutex::new(None);
+    let mut data=WINDOW.lock().unwrap();
+    let now=Instant::now();
+    let next=counters();
+    let mut result=Value::Null;
+    if let Some((t,prev,last))=&*data{
+        let dt=now.duration_since(*t).as_secs_f64();
+        if dt<5.{return last.clone()}
+        let rate=|i:usize|(next[i].saturating_sub(prev[i]) as f64*600./dt).round()/10.;
+        result=json!({"seconds":dt.round(),"api":rate(0),"cli":rate(1),"local":rate(2),"exec":rate(3)});
+    }
+    *data=Some((now,next,result.clone()));
+    result
+}
 pub fn status()->Value{
  let (queued,active)=guest::queue_stats();
- json!({"cpu":cpu(),"queued":queued,"active":active,"high":pressure(),"deferred":DEFER.load(Relaxed),
+ json!({"resources":resources(),"rates":rates(),"avg_ms":TOTAL_MS.load(Relaxed)/RUNS.load(Relaxed).max(1),"local":LOCAL.load(Relaxed),"exec":EXEC.load(Relaxed),"signals":SIGNALS.load(Relaxed),"listeners":LISTENERS.load(Relaxed),"probes":PROBES.load(Relaxed),"cpu":cpu(),"queued":queued,"active":active,"high":pressure(),"deferred":DEFER.load(Relaxed),
  "api":API.load(Relaxed),"cli":CLI.load(Relaxed),"fallback":FALLBACK.load(Relaxed),"cached":CACHE.load(Relaxed),
  "timeouts":TIMEOUT.load(Relaxed),"events":EVENTS.load(Relaxed),"runs":RUNS.load(Relaxed),
  "last_ms":LAST.load(Relaxed),"peak_ms":PEAK.load(Relaxed),"failures":FAIL.load(Relaxed)})

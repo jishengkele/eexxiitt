@@ -250,6 +250,16 @@ pub fn stop(n: u64, kind: &str) {
     ]);
     let _ = fs::remove_file(format!("{DATA}/{n}.json"));
 }
+// Owned TUN only. Keep administrator-provided non-default queue sizes intact.
+pub fn tune_queue(dev:&str){
+    let base=format!("/sys/class/net/{dev}");
+    if std::path::Path::new(&format!("{base}/tun_flags")).exists() &&
+        fs::read_to_string(format!("{base}/tx_queue_len")).is_ok_and(|v|v.trim()=="500"){
+        if let Err(err)=ip(&["link","set","dev",dev,"txqueuelen","1024"]){
+            eprintln!("TUN queue {dev}: {err}");
+        }
+    }
+}
 pub fn repair(n: u64, e: &Value) -> Result<()> {
     let dev = format!("sle{n}");
     let table = mark(n).to_string();
@@ -271,6 +281,7 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     }
     let routes = ip(&["route", "show", "table", &table])?;
     ensure!(routes.contains("unreachable default"), "缺少阻断路由");
+    tune_queue(&dev);
     if routes.lines().any(|l| l.starts_with("default dev ")) {
         return Ok(());
     }
@@ -392,6 +403,7 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             ensure!(ready, "双栈隧道未就绪");
+            tune_queue(&dev);
         }
         if reuse {
             ensure!(std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(), "隧道未就绪");

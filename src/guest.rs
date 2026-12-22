@@ -183,6 +183,7 @@ fn guest_timeout_bounds_unresponsive_client() {
 
 fn inside(b: &Value, script: &str, stdin: &[u8]) -> Result<String> {
     let _slot=Permit::get();
+    perf::EXEC.fetch_add(1,Ordering::Relaxed);
     perf::CLI.fetch_add(1,Ordering::Relaxed);
     let mut p = guest_timeout("12")
         .arg("incus")
@@ -227,12 +228,45 @@ fn package()->Result<(std::sync::Arc<Vec<u8>>,String)>{
     *cache=Some((identity,data.clone()));
     Ok(data)
 }
+#[cfg(test)]
+#[test]
+fn local_check_cannot_certify_an_unknown_pid(){
+    assert_eq!(local_match("missing",&json!({}),"",""),None);
+}
+// Fast path only confirms existing files. Never write via a tenant's mount namespace.
+fn local_match(id:&str,b:&Value,hash:&str,digest:&str)->Option<bool>{
+    let pid=crate::address_watch::guest_pid(id,b)?;
+    let root=std::fs::File::open(format!("/proc/{pid}/root")).ok()?;
+    let verify=|path:&std::ffi::CStr,expected:&str,executable:bool|->Option<bool>{
+        use std::os::{fd::{AsRawFd,FromRawFd},unix::fs::PermissionsExt};
+        use std::io::Read;
+        // RESOLVE_BENEATH | NO_SYMLINKS | NO_XDEV. O_PATH first to reject
+        // devices/FIFOs without invoking a driver; reopen only the pinned inode.
+        let how=[(libc::O_PATH|libc::O_CLOEXEC) as u64,0,0x0d];
+        let fd=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),path.as_ptr(),how.as_ptr(),std::mem::size_of_val(&how))};
+        if fd<0{return None}
+        let pin=unsafe{std::fs::File::from_raw_fd(fd as i32)};
+        let meta=pin.metadata().ok()?;
+        let limit=if executable{8*1024*1024}else{4096};
+        if !meta.is_file() || meta.len()>limit || (executable && meta.permissions().mode()&0o111==0){return None}
+        let mut file=std::fs::File::open(format!("/proc/self/fd/{fd}")).ok()?.take(limit+1);
+        let mut hasher=Sha256::new();
+        if std::io::copy(&mut file,&mut hasher).ok()?!=meta.len(){return None}
+        Some(hex::encode(hasher.finalize())==expected)
+    };
+    Some(verify(c"etc/shlii-out.key",digest,false)? && verify(c"usr/local/bin/out",hash,true)?
+        && crate::address_watch::guest_pid(id,b)==Some(pid))
+}
 fn install(id: &str, b: &Value, key: &str, addr: Ipv4Addr) -> Result<()> {
     let (bin,hash)=package()?;
     let mut conf=if key.is_empty(){
         json!({"id":id,"readonly":true,"current":b["target"].as_str().unwrap_or("direct"),"disabled":b["disabled"],"owner":"shlii-exit","sha256":hash})
     }else{json!({"id":id,"secret":key,"endpoint":format!("{addr}:{PORT}"),"owner":"shlii-exit","sha256":hash})}.to_string();
     let digest = hex::encode(Sha256::digest(conf.as_bytes()));
+    if local_match(id,b,&hash,&digest)==Some(true){
+        perf::LOCAL.fetch_add(1,Ordering::Relaxed);
+        return Ok(())
+    }
     let status = inside(
         b,
         &r#"set -e

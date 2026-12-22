@@ -26,6 +26,23 @@ pub fn update_unbound(c:&Value){
 }
 static WATCH: LazyLock<Mutex<HashMap<u32, Option<u64>>>> = LazyLock::new(Default::default);
 
+#[test]
+fn proc_identity_is_stable(){
+    let pid=std::process::id();
+    let first=process_start(pid).unwrap();
+    assert_eq!(process_start(pid),Some(first));
+    assert!(namespace(pid).is_some());
+    assert!(process_start(0).is_none());
+}
+fn process_start(pid:u32)->Option<u64>{
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+pub fn guest_pid(id:&str,b:&Value)->Option<u32>{
+    let (pid,start)=TARGETS.lock().ok()?.iter().find_map(|(&pid,t)|{
+        (t["id"]==id && t["boot"]==b["boot"] && t["project"]==b["project"] && t["name"]==b["name"]).then_some((pid,t["start"].as_u64()))
+    })?;
+    (process_start(pid)?==start?).then_some(pid)
+}
 fn snapshot(pid: u32) -> Option<u64> {
     let mut h = DefaultHasher::new();
     let mut buf = [0u8; 4096];
@@ -34,7 +51,7 @@ fn snapshot(pid: u32) -> Option<u64> {
         let Ok(f) = std::fs::File::open(format!("/proc/{pid}/net/{file}")) else {
             continue;
         };
-        let mut f = f.take(65536);
+        let mut f = f.take(65537);
         loop {
             let n = f.read(&mut buf).ok()?;
             if n == 0 {
@@ -42,6 +59,7 @@ fn snapshot(pid: u32) -> Option<u64> {
             }
             h.write(&buf[..n]);
         }
+        if f.limit()==0 {return None}
         found = true;
     }
     found.then(|| h.finish())
@@ -62,7 +80,7 @@ pub fn inventory(rows: &[Value]) {
         {
             let secondary=row["expanded_devices"].as_object().and_then(|devices|
                 devices.iter().find_map(|(k,d)|crate::routed::trusted(row,k,d)));
-            targets.insert(pid,json!({"secondary":secondary,"boot":row["last_used_at"],"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
+            targets.insert(pid,json!({"start":process_start(pid),"secondary":secondary,"boot":row["last_used_at"],"id":row["config"]["volatile.uuid"],"name":row["name"],"project":row["project"]}));
             next.insert(pid, watch.remove(&pid).unwrap_or_else(|| snapshot(pid)));
         }
     }
@@ -208,6 +226,42 @@ fn verify(pid: u32, t: &Value) -> Result<()> {
     guest::remove(&row)?;
     Ok(())
 }
+// One multicast socket per LXC. setns is confined to a disposable thread;
+// no controller thread or guest command ever inherits the guest namespace.
+struct Listener { ns:u64, fd:std::os::fd::OwnedFd }
+fn namespace(pid:u32)->Option<u64>{
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}/ns/net")).ok().map(|m|m.ino())
+}
+fn subscribe(pid:u32,ns:u64)->Option<Listener>{
+    use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
+    std::thread::Builder::new().spawn(move||{
+        let file=std::fs::File::open(format!("/proc/{pid}/ns/net")).ok()?;
+        if namespace(pid)!=Some(ns){return None}
+        // SAFETY: file lives across setns; the new socket is owned exactly once.
+        unsafe{
+            if libc::setns(file.as_raw_fd(),libc::CLONE_NEWNET)!=0{return None}
+            let raw=libc::socket(libc::AF_NETLINK,libc::SOCK_RAW|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,libc::NETLINK_ROUTE);
+            if raw<0{return None}
+            let fd=OwnedFd::from_raw_fd(raw);
+            let mut addr:libc::sockaddr_nl=std::mem::zeroed();
+            addr.nl_family=libc::AF_NETLINK as _;
+            addr.nl_groups=0x10|0x100; // RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR
+            if libc::bind(raw,(&addr as *const libc::sockaddr_nl).cast(),std::mem::size_of_val(&addr) as _)!=0{return None}
+            Some(Listener{ns,fd})
+        }
+    }).ok()?.join().ok()?
+}
+fn drain(l:&Listener)->Option<bool>{
+    use std::os::fd::AsRawFd;
+    let mut byte=0u8;
+    for i in 0..32{
+        // Datagram contents cannot authorize a change. Even ENOBUFS triggers revalidation.
+        let n=unsafe{libc::recv(l.fd.as_raw_fd(),(&mut byte as *mut u8).cast(),1,libc::MSG_DONTWAIT)};
+        if n<0{return (std::io::Error::last_os_error().kind()==std::io::ErrorKind::WouldBlock).then_some(i!=0)}
+    }
+    Some(true)
+}
 pub fn start() {
     // A rebuild replaces the host veth before we know the new guest PID.
     // Wake inventory on interface changes; only Incus may confirm identity.
@@ -227,21 +281,43 @@ pub fn start() {
     });
     std::thread::spawn(|| {
       let mut slot=0u32;
+      let mut listeners=HashMap::<u32,Listener>::new();
+      let mut retry=HashMap::<u32,std::time::Instant>::new();
       loop {
         std::thread::sleep(std::time::Duration::from_millis(120));
-        slot=(slot+1)%8;
+        slot=slot.wrapping_add(1);
+        let mut attach=Vec::new();
         let mut jobs = Vec::new();
         {
             let mut watch = WATCH.lock().unwrap();
             let targets = TARGETS.lock().unwrap();
             let unbound=UNBOUND.lock().unwrap();
+            listeners.retain(|pid,_|watch.contains_key(pid));
+            retry.retain(|pid,_|watch.contains_key(pid));
             for (&pid, prev) in watch.iter_mut() {
-                if pid%8!=slot && !unbound.is_empty() &&
+                if pid%8!=slot%8 && !unbound.is_empty() &&
                     targets.get(&pid).and_then(|t|t["id"].as_str()).is_some_and(|id|unbound.contains(id)){
                     continue;
                 }
+                let periodic=pid%16==slot%16;
+                let event=match listeners.get(&pid){
+                    Some(l) if !periodic || namespace(pid)==Some(l.ns)=>drain(l),
+                    _=>None
+                };
+                if event==Some(false) && !periodic{continue}
+                if event.is_none(){
+                    listeners.remove(&pid);
+                    if attach.len()<8 && retry.get(&pid).is_none_or(|t|t.elapsed().as_secs()>=30){
+                        attach.push(pid);
+                    }
+                }else if event==Some(true){
+                    crate::perf::SIGNALS.fetch_add(1,Ordering::Relaxed);
+                }
                 let now = snapshot(pid);
-                if *prev != now {
+                // Router advertisements refresh lifetimes for the whole bridge.
+                // Identical address snapshots need no Incus request. Missing
+                // procfs data is never accepted as evidence of stability.
+                if *prev != now || (event==Some(true) && now.is_none()) {
                     *prev = now;
                     if let Some(t) = targets.get(&pid) {
                         jobs.push((pid, t.clone()));
@@ -249,6 +325,21 @@ pub fn start() {
                 }
             }
         }
+        for pid in attach{
+            if let Some(l)=namespace(pid).and_then(|ns|subscribe(pid,ns)){
+                listeners.insert(pid,l);
+                // Cover the gap between taking the initial snapshot and bind.
+                let mut watch=WATCH.lock().unwrap();
+                if let Some(prev)=watch.get_mut(&pid){
+                    let now=snapshot(pid);
+                    if *prev!=now{
+                        *prev=now;
+                        if let Some(t)=TARGETS.lock().unwrap().get(&pid){jobs.push((pid,t.clone()));}
+                    }
+                }
+            }else{retry.insert(pid,std::time::Instant::now());}
+        }
+        crate::perf::LISTENERS.store(listeners.len() as u64,Ordering::Relaxed);
         if !jobs.is_empty() {
             for (pid, t) in jobs {
                 // Exiting namespaces also remove /proc/PID/net. Wake the full

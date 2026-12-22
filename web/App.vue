@@ -207,9 +207,40 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 </article>
 <section><button @click="add">新增线路</button><button @click="go('同步与授权')">同步给实例</button><button @click="probes" :disabled="busy||!status.exits.length">测试全部出口</button><button @click="go('分流管理')">添加分流</button></section>
 <article v-if="status.performance" class="perf">
+<template v-if="status.performance.resources">
+<b>OUT 资源监控</b>
+<div v-if="status.performance.resources.available">
+<span>代理 {{status.performance.resources.proxies}} 个</span>
+<span>服务内存 {{status.performance.resources.memory}} MiB</span>
+<template v-if="status.performance.resources.window">
+<span>控制器 {{status.performance.resources.window.controller}}%</span>
+<span>代理 {{status.performance.resources.window.proxy}}%</span>
+<span>总 CPU {{status.performance.resources.window.total}}% / {{status.performance.resources.cores * 100}}%</span>
+</template>
+</div>
+<p v-else>当前系统未提供服务 cgroup 统计。</p>
+<div v-if="status.performance.resources.window">
+<span>最近 {{status.performance.resources.window.seconds}} 秒</span>
+<span>TUN 收 / 发 {{status.performance.resources.window.rx}} / {{status.performance.resources.window.tx}} Mbps</span>
+<span>丢弃 {{status.performance.resources.window.drops}} 包（{{status.performance.resources.window.loss}}%）</span>
+</div>
+<p v-else>等待下一次采样</p>
+<div v-if="status.performance.rates">
+<span>近 {{status.performance.rates.seconds}} 秒折算每分钟</span>
+<span>Incus API {{status.performance.rates.api}} 次</span>
+<span>CLI {{status.performance.rates.cli}} 次</span>
+<span>本地核验 {{status.performance.rates.local}} 次</span>
+<span>实例命令 {{status.performance.rates.exec}} 次</span>
+</div>
+<div><span>平均同步 {{status.performance.avg_ms}} ms</span><span>监听 {{status.performance.listeners}} 个网络命名空间</span>
+<span>地址事件 {{status.performance.signals}} 次</span>
+<span>本地核验 {{status.performance.local}} 次</span>
+<span>实例命令 {{status.performance.exec}} 次</span>
+<span>内置探测 {{status.performance.probes}} 次</span></div>
+</template>
 <b>巡检性能</b> · {{status.performance.high?'负载较高，延后例行检查':'正常调度'}}
 <section>
-<span>控制器 CPU {{status.performance.cpu}}%</span>
+<span v-if="!status.performance.resources?.available">控制器 CPU {{status.performance.cpu}}%</span>
 <span>正在检查 {{status.performance.active}} / 3</span>
 <span>等待检查 {{status.performance.queued}}</span>
 <span>上次同步 {{status.performance.last_ms}} ms</span>

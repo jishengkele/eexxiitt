@@ -51,8 +51,35 @@ fn list() -> Result<Value> {
     list_for(&routed::current()?)
 }
 fn list_for(trust:&str)->Result<Value>{
-    let rows=perf::inventory()?;
-    address_watch::inventory(&rows);
+    for _ in 0..2{
+        let rows=perf::inventory()?;
+        if let Some(all)=parse_inventory(&rows,trust)?{
+            address_watch::inventory(&rows);
+            return Ok(all)
+        }
+        address_watch::retry_lease();
+    }
+    bail!("Incus 实例身份正在变化，已放弃混合清单")
+}
+// Incus recursion=2 may pair the deleted guest's config with the network
+// state of a same-name replacement. Reject the entire mixed generation.
+fn replaced(row:&Value)->bool{
+    if row["risk"]!="主网卡 MAC 不符"{return false}
+    let (Some(name),Some(project))=(row["name"].as_str(),row["project"].as_str()) else{return false};
+    if !network::valid(name)||!network::valid(project){return false}
+    perf::get(&format!("/1.0/instances/{name}?project={project}")).is_ok_and(|fresh|
+        different_identity(&row["id"],&fresh["config"]["volatile.uuid"]))
+}
+fn different_identity(old:&Value,new:&Value)->bool{
+    new.as_str().is_some_and(|s|!s.is_empty()) && new!=old
+}
+#[test]
+fn mac_mismatch_is_retained_unless_replacement_is_confirmed(){
+    let old=json!("old");
+    assert!(different_identity(&old,&json!("new")));
+    for other in [Value::Null,json!(""),old.clone()]{assert!(!different_identity(&old,&other))}
+}
+fn parse_inventory(rows:&[Value],trust:&str)->Result<Option<Value>>{
     let mut all = vec![];
     'instance: for i in rows {
         let cfg = &i["config"];
@@ -165,9 +192,10 @@ fn list_for(trust:&str)->Result<Value>{
         if nics.len() != 1 {
             row["risk"] = json!("Incus 网卡数量异常");
         }
+        if replaced(&row){return Ok(None)}
         all.push(row)
     }
-    Ok(Value::Array(all))
+    Ok(Some(Value::Array(all)))
 }
 use anyhow::Context;
 fn rpc(v: &Value) -> Result<Value> {
@@ -237,9 +265,11 @@ fn serve() -> Result<()> {
         let _ = writeln!(s, "{res}");
     }
 }
-#[tokio::main(flavor = "current_thread")]
-async fn daemon() -> Result<()> {
-    tokio::task::spawn_blocking(serve).await?
+fn daemon() -> Result<()> {
+    // Leave headroom above the DNS budget for guest operations and the control socket.
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(128)
+        .thread_keep_alive(Duration::from_secs(4)).build()?
+        .block_on(async {tokio::task::spawn_blocking(serve).await?})
 }
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();

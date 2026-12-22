@@ -767,10 +767,13 @@ async fn answer(br: String, peer: std::net::SocketAddr, q: Vec<u8>, tcp: bool) -
         let g = st.clients.get(&(br, ip))?.clone();
         (g, st.generation)
     };
+    // Bound DNS fan-out across all bridges, not per listener. Keep spare RPC workers.
+    static DNS_WORKERS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(96);
     let (_, _, end) = question(&q).ok()?;
     let fail = response(&q, end, 2, &[]);
+    let Ok(Ok(permit))=tokio::time::timeout(Duration::from_secs(2),DNS_WORKERS.acquire()).await else{return Some(fail)};
     Some(
-        tokio::task::spawn_blocking(move || process(g.0, g.1, q, tcp))
+        tokio::task::spawn_blocking(move || {let _permit=permit;process(g.0, g.1, q, tcp)})
             .await
             .ok()
             .and_then(Result::ok)

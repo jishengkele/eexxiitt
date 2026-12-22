@@ -6,6 +6,7 @@ pub struct Manager {
     db: Connection,
     reports: std::collections::BTreeMap<String, Value>,
     retries: std::collections::BTreeMap<String, Retry>,
+    display_cache: Option<(std::time::Instant,Value)>,
     inventory: Option<(std::time::Instant,Value)>,
     cursor: usize,
     probes: std::collections::BTreeMap<String, (Value, std::thread::JoinHandle<Value>)>,
@@ -258,6 +259,7 @@ impl Manager {
             db,
             reports: Default::default(),
             retries: Default::default(),
+            display_cache: None,
             inventory: None,
             cursor: 0,
             probes: Default::default(),
@@ -281,6 +283,7 @@ impl Manager {
                     eprintln!("出口 {n} 未恢复 {err}")
                 }
             } else {
+                engine::tune_queue(&format!("sle{n}"));
                 relay::restore(n, e);
             }
         }
@@ -360,6 +363,7 @@ impl Manager {
         let result=self.reconcile_once();
         let ms=t.elapsed().as_millis() as u64;
         perf::LAST.store(ms,Relaxed);
+        perf::TOTAL_MS.fetch_add(ms,Relaxed);
         perf::PEAK.fetch_max(ms,Relaxed);
         perf::RUNS.fetch_add(1,Relaxed);
         if result.is_err(){self.inventory=None;perf::FAIL.fetch_add(1,Relaxed);}
@@ -368,6 +372,7 @@ impl Manager {
     fn reconcile_once(&mut self) -> Result<()> {
         requests::flush();
         self.inventory=None;
+        self.display_cache=None;
         let old = self.read()?;
         let mut c = old.clone();
         {
@@ -1230,12 +1235,17 @@ impl Manager {
                 return Ok(self.reports[name].clone());
             }
             "status" => {
-                let display=match &self.inventory{
-                    Some((at,rows)) if at.elapsed()<Duration::from_secs(3)=>{
+                // Read-only requests share the latest display snapshot. Never use it for switching.
+                let display=match self.display_cache.as_ref().or(self.inventory.as_ref()){
+                    Some((at,rows)) if at.elapsed()<Duration::from_secs(8)=>{
                         perf::CACHE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                         rows.clone()
                     },
-                    _=>list()?,
+                    _=>{
+                        let rows=list()?;
+                        self.display_cache=Some((std::time::Instant::now(),rows.clone()));
+                        rows
+                    },
                 };
                 let mut out = vec![];
                 for (name, e) in exits {
@@ -1767,6 +1777,7 @@ impl Manager {
         }
         if op=="access" {
             self.inventory=None;
+            self.display_cache=None;
             if old["holds"]!=c["holds"]{guard::emergency(&c)?;}
         }
         if matches!(op, "isolation" | "release_hold" | "reidentify") {
