@@ -105,7 +105,18 @@ def overview():
     print('  宿主机      ',clean(os.uname().nodename),' · ',os.uname().machine)
     try:
         print('  控制服务    ',badge(state('shlii-exit')),'  面板',badge(state('shlii-panel')))
-        summary(inventory())
+        runtime=pathlib.Path('/run/shlii-exit')
+        progress=runtime/'startup'
+        if progress.exists() or not (runtime/'control').is_socket():
+            try:
+                reason=clean(progress.read_text()) if progress.exists() else '控制接口尚未就绪'
+            except OSError:
+                reason='控制接口状态变化中'
+            print('  启动诊断    ',reason)
+            print('  Incus       ',badge(state('incus')),'  开机保护服务',badge(state('shlii-boot')))
+            print('  按 R 刷新，持续异常请用 [12] 查看运行日志。')
+        else:
+            summary(inventory())
     except Exception as e:
         print(ink('  概况暂不可用 · '+clean(e),'33'))
     for section,entries in [

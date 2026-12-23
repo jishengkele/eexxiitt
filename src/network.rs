@@ -3,6 +3,8 @@ use crate::engine::{self, field};
 use rusqlite::Connection;
 use std::{collections::BTreeSet, net::Ipv4Addr};
 pub struct Manager {
+    startup: startup::Progress,
+    restore_after: std::collections::BTreeMap<u64,std::time::Instant>,
     db: Connection,
     reports: std::collections::BTreeMap<String, Value>,
     retries: std::collections::BTreeMap<String, Retry>,
@@ -256,6 +258,8 @@ impl Manager {
         db.execute_batch("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, op TEXT, subject TEXT, success INTEGER);")?;
         metrics::start();
         let mut m = Self {
+            startup: startup::Progress::new(),
+            restore_after: Default::default(),
             db,
             reports: Default::default(),
             retries: Default::default(),
@@ -274,12 +278,13 @@ impl Manager {
             guard::emergency(&c)?;
         }
         if !c["bindings"].as_object().unwrap().is_empty() {
-            apply(&c)?;
+            startup::prepare(&c, ||apply(&c))?;
         }
         for e in c["exits"].as_object().unwrap().values() {
             let n = slot(e);
             if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists() {
                 if let Err(err) = engine::restore(n, e) {
+                    m.restore_after.insert(n,std::time::Instant::now()+Duration::from_secs(60));
                     eprintln!("出口 {n} 未恢复 {err}")
                 }
             } else {
@@ -352,6 +357,7 @@ impl Manager {
         Ok(())
     }
     pub fn interval(&self)->Duration{
+        if self.startup.active(){return Duration::from_secs(5)}
         // VMs lack the host /proc watcher. Keep their original safety interval.
         let steady=self.inventory.as_ref().is_some_and(|(_,v)|v.as_array().is_some_and(|rows|
             rows.iter().all(|r|r["kind"]=="container" && r["pending"]!=true && (r["status"]!="Running" || (r["observed"]==true && r["issues"].is_null() && r["ip"]!="")))));
@@ -366,11 +372,12 @@ impl Manager {
         perf::TOTAL_MS.fetch_add(ms,Relaxed);
         perf::PEAK.fetch_max(ms,Relaxed);
         perf::RUNS.fetch_add(1,Relaxed);
-        if result.is_err(){self.inventory=None;perf::FAIL.fetch_add(1,Relaxed);}
+        if let Err(e)=&result{self.startup.error(e);self.inventory=None;perf::FAIL.fetch_add(1,Relaxed);}
         result
     }
     fn reconcile_once(&mut self) -> Result<()> {
         requests::flush();
+        let loading=self.startup.loading()?;
         self.inventory=None;
         self.display_cache=None;
         let old = self.read()?;
@@ -378,7 +385,8 @@ impl Manager {
         {
             let inventory = list()?;
             self.inventory=Some((std::time::Instant::now(),inventory.clone()));
-            let rows = inventory.as_array().unwrap();
+            let rows = inventory.as_array().context("实例清单格式异常")?;
+            ensure!(!self.startup.active() || !rows.is_empty() || c["bindings"].as_object().unwrap().is_empty(),"Incus 启动中，清单为空");
             address_watch::merge(&mut c);
             guard::scan(&mut c, rows);
             if c["holds"].as_object().into_iter().flatten().any(|(_,h)|h["lease_pending"].is_number()){
@@ -451,7 +459,7 @@ impl Manager {
                 }
             }
             let index=inventory_index(rows);
-            if !rows.is_empty()
+            if !self.startup.active() && !rows.is_empty()
                 && rows.iter().all(|r| {
                     r["pending"] != true && r["id"].as_str().is_some_and(|s| !s.is_empty())
                 })
@@ -524,12 +532,12 @@ impl Manager {
                 }
             }
         }
-        if run("nft", &["list", "table", "inet", "shlii_boot"], "").is_ok() {
-            guard::boot_done()?;
-        }
         if c["holds"] != old["holds"] {
             guard::emergency(&c)?;
             guest::refresh_resolvers(&old,&c);
+        }
+        if self.startup.active(){
+            self.startup.commit(&c,self.inventory.as_ref().and_then(|(_,v)|v.as_array()).context("启动清单缺失")?,loading)?;
         }
         guest::sync(&c, false);
         if let Err(e) = self.advance() {
@@ -544,6 +552,11 @@ impl Manager {
         for e in exits.values() {
             let n = slot(e);
             relay::restore(n, e);
+            if self.restore_after.contains_key(&n)
+                && std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()
+            {
+                self.restore_after.remove(&n);
+            }
             if (engine::supports6(e)
                 && !routes6
                     .lines()
@@ -552,6 +565,21 @@ impl Manager {
                     .lines()
                     .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
             {
+                // Retry only failed boot restores. Never restart an intentionally
+                // stopped proxy from the regular route maintenance loop.
+                if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists() {
+                    let now = std::time::Instant::now();
+                    if self.restore_after.get(&n).is_some_and(|until| *until <= now) {
+                        match engine::restore(n, e) {
+                            Ok(()) => { self.restore_after.remove(&n); }
+                            Err(err) => {
+                                self.restore_after.insert(n, now + Duration::from_secs(60));
+                                eprintln!("出口 {n} 重新恢复失败 {err}");
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Err(err) = engine::repair(n, e) {
                     eprintln!("出口 {n} 路由检查 {err}")
                 }

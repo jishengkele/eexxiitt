@@ -130,7 +130,7 @@ pub fn ready(row: &Value) -> bool {
 }
 // A hold always revokes the client. Direct IPv4 is a separate, narrowly
 // scoped exception, recomputed from Incus inventory, never from a guest file.
-fn eligible(row: &Value, b: &Value, rows: &[Value]) -> bool {
+pub(crate) fn eligible(row: &Value, b: &Value, rows: &[Value]) -> bool {
     ready(row)
         && b.is_object()
         && b["target"] != "block"
@@ -750,8 +750,14 @@ pub fn boot() -> Result<()> {
     let db = rusqlite::Connection::open_with_flags(f, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let raw: String = db.query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
     let c: Value = serde_json::from_str(&raw)?;
+    boot_gate(&c,&std::collections::BTreeSet::new())
+}
+// Rebuild the original MAC gate atomically. Only remove verified instances
+// after their source guards, DNS plan and routing rules have been committed.
+pub fn boot_gate(c:&Value, released:&std::collections::BTreeSet<String>)->Result<()>{
     let mut macs = std::collections::BTreeSet::new();
-    for (_, b) in c["bindings"].as_object().into_iter().flatten() {
+    for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+        if released.contains(id){continue}
         let mac = engine::field(b, "mac")?;
         ensure!(
             mac.len() == 17

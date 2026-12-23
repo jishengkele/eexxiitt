@@ -99,7 +99,8 @@ EOF
 cat >/etc/systemd/system/shlii-exit.service <<'EOF'
 [Unit]
 Description=Shlii Incus controller
-After=network-online.target incus.service
+# Do not wait for incusd waitready to serially start every guest.
+After=network-online.target shlii-boot.service
 Wants=network-online.target
 
 [Service]

@@ -29,6 +29,7 @@ mod requests;
 mod routed;
 mod rename;
 mod split;
+mod startup;
 const SOCKET: &str = "/run/shlii-exit/control";
 const DATA: &str = "/var/lib/shlii-exit";
 fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
@@ -44,6 +45,11 @@ fn run(bin: &str, args: &[&str], input: &str) -> Result<String> {
     c.stdin.take().unwrap().write_all(input.as_bytes())?;
     let r = c.wait_with_output()?;
     if bin=="incus"{perf::record_timeout(&r.status);}
+    if !r.status.success() && bin=="ip" {
+        // Only log iproute2 operations. Other commands can carry node credentials.
+        let detail:String=String::from_utf8_lossy(&r.stderr).chars().filter(|c|!c.is_control()).take(240).collect();
+        bail!("ip {} 执行失败 ({}) {}",args.join(" "),r.status,detail);
+    }
     ensure!(r.status.success(), "{bin} 执行失败 ({})", r.status);
     Ok(String::from_utf8(r.stdout)?)
 }

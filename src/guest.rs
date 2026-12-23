@@ -32,7 +32,7 @@ pub fn address(bridge: &str) -> Result<Ipv4Addr> {
         &["-j", "-4", "addr", "show", "dev", bridge],
         "",
     )?)?;
-    let a: Ipv4Addr = field_ip(&info)?;
+    let a: Ipv4Addr = field_ip(&info).with_context(||format!("网桥 {bridge} 尚无 IPv4 网关"))?;
     ensure!(a.is_private(), "管理端仅支持私网网桥");
     Ok(a)
 }
