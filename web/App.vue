@@ -354,7 +354,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <label><input type="checkbox" v-model="form.monitor"> 定期探测出网</label>
 <label><input type="checkbox" v-model="form.ddns"> DDNS 跟踪（含出网探测）</label>
 <label v-if="form.ddns"><input type="checkbox" v-model="form.aaaa">跟踪 AAAA（默认 A）</label>
-<label><input type="checkbox" v-model="form.check6">必须通过 IPv6 出网检测</label>
+<label><input type="checkbox" v-model="form.check6">必须通过 IPv6 出网检测（可选，纯 IPv4 主机请勿勾选）</label>
 <label v-if="!['http','https'].includes(form.kind)"><input type="checkbox" v-model="form.check_udp">必须通过 UDP DNS 检测</label>
 <p v-if="form.monitor||form.ddns">启用后会经该出口访问 Cloudflare Trace，候选出口探测失败时保留旧配置。</p>
 <label>共享接收上限 Mbps · 0 不限<input type="number" min="0" max="100000" v-model.number="form.down_mbps"></label>

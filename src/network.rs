@@ -548,7 +548,7 @@ impl Manager {
             return Ok(());
         }
         let routes = run("ip", &["-4", "route", "show", "table", "all"], "")?;
-        let routes6 = run("ip", &["-6", "route", "show", "table", "all"], "")?;
+        let routes6 = if engine::ipv6_stack() { run("ip", &["-6", "route", "show", "table", "all"], "")? } else { String::new() };
         for e in exits.values() {
             let n = slot(e);
             relay::restore(n, e);
@@ -1639,7 +1639,7 @@ impl Manager {
                 }
                 ensure!(
                     e["check6"] != true || engine::supports6(&e),
-                    "双栈检测需要配置隧道 IPv6"
+                    "已要求 IPv6 出网，但新隧道不支持 IPv6。请检查宿主机网卡默认设置或 WireGuard IPv6 地址"
                 );
                 if op != "trial" {
                     ensure!(!(e["dedicated"] == true && e["admin"] == true), "用途冲突");

@@ -70,11 +70,11 @@ fn verdict(map: &HashMap<String, u64>, target: &str) -> Result<String> {
 }
 fn check_pool() -> Result<()> {
     let v6: ipnet::Ipv6Net = POOL6.parse()?;
-    let routes: Value = serde_json::from_str(&run(
+    let routes: Value = if engine::ipv6_stack() { serde_json::from_str(&run(
         "ip",
         &["-j", "-6", "route", "show", "table", "all"],
         "",
-    )?)?;
+    )?)? } else { json!([]) };
     for row in routes.as_array().unwrap() {
         if let Some(n) = row["dst"].as_str().and_then(|s| {
             s.parse::<ipnet::Ipv6Net>()

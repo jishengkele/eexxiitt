@@ -34,7 +34,23 @@ fn hostname(s: &str) -> bool {
                 && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
 }
-pub fn config(e: &Value, n: u64) -> Result<Value> {
+// A missing public IPv6 route says nothing about a proxy's IPv6 egress.
+// New Linux TUNs inherit conf/default, independently of existing guest NICs.
+pub fn ipv6_stack() -> bool {
+    std::path::Path::new("/proc/sys/net/ipv6/conf/default").exists()
+}
+fn new_link_v6() -> bool {
+    fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6")
+        .is_ok_and(|s| s.trim() == "0")
+}
+fn capability(e: &Value, link_v6: bool) -> bool {
+    link_v6 && (e["kind"] != "wg" || e["address6"].as_str().is_some_and(|s| !s.is_empty()))
+}
+fn config(e: &Value, n: u64, link_v6: bool) -> Result<Value> {
+    ensure!(e["check6"] != true || capability(e, link_v6),
+        "已要求 IPv6 出网，但新隧道不支持 IPv6，请检查宿主机网卡默认设置和隧道配置");
+    ensure!(link_v6 || e["kind"] != "wg" || !e["address6"].as_str().is_some_and(|s| !s.is_empty()),
+        "宿主机对新网卡禁用了 IPv6，不能应用 WireGuard IPv6 地址");
     let server = endpoint(e)?;
     ensure!(hostname(server), "服务器格式错误");
     let port = e["port"].as_u64().unwrap_or(0);
@@ -120,11 +136,15 @@ pub fn config(e: &Value, n: u64) -> Result<Value> {
         _ => bail!("不支持此协议"),
     }
     let dev = format!("sle{n}");
-    let addr = format!("198.19.{}.{} /30", n / 64, n % 64 * 4 + 1).replace(' ', "");
+    let addr = format!("198.19.{}.{}/30", n / 64, n % 64 * 4 + 1);
+    let mut addresses = vec![addr];
+    if link_v6 {
+        addresses.push(format!("fd72:736c:6500:{n:x}::1/126"));
+    }
     // The IPv6 route can use a different uplink from the default IPv4 interface.
     let autodetect = server.parse::<std::net::Ipv6Addr>().is_err();
     Ok(
-        json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":[addr,format!("fd72:736c:6500:{n:x}::1/126")],"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":autodetect,"default_domain_resolver":"local","final":"exit"}}),
+        json!({"log":{"level":"warn"},"dns":{"servers":[{"type":"local","tag":"local"}]},"inbounds":[{"type":"tun","tag":"in","interface_name":dev,"address":addresses,"mtu":1400,"stack":"system","auto_route":false}],"outbounds":[o],"route":{"auto_detect_interface":autodetect,"default_domain_resolver":"local","final":"exit"}}),
     )
 }
 fn ip(a: &[&str]) -> Result<String> {
@@ -267,7 +287,7 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     if !std::path::Path::new(&p).exists() {
         return Ok(());
     }
-    if ip(&["-6", "rule"])?
+    if ipv6_stack() && ip(&["-6", "rule"])?
         .lines()
         .any(|l| l.starts_with(&format!("{table}:")))
     {
@@ -293,7 +313,21 @@ pub fn repair(n: u64, e: &Value) -> Result<()> {
     Ok(())
 }
 pub fn supports6(e: &Value) -> bool {
-    e["kind"] != "wg" || e["address6"].as_str().is_some_and(|s| !s.is_empty())
+    // The default may have changed since an existing dual-stack tunnel
+    // started. In particular a per-device exception can keep IPv6 working.
+    let mut enabled = new_link_v6();
+    if let Some(n) = e["slot"].as_u64() {
+        let dev = format!("sle{n}");
+        let path = format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6");
+        if let Ok(flag) = fs::read_to_string(path) {
+            enabled = flag.trim() == "0" && (enabled || fs::read_to_string("/proc/net/if_inet6")
+                .is_ok_and(|data| data.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.nth(3) == Some("00") && fields.nth(1) == Some(dev.as_str())
+                })));
+        }
+    }
+    capability(e, enabled)
 }
 // Only reuse the complete fail-closed policy left by a previously managed
 // tunnel. Newly assigned slots still require completely unused tables.
@@ -339,7 +373,7 @@ pub fn restore(n: u64, e: &Value) -> Result<()> {
     }
     ensure!(
         detached(n, &rules, &ip(&["route", "show", "table", &t])?, false)
-            && detached(n, &ip(&["-6", "rule"])?, &ip(&["-6", "route", "show", "table", &t])?, true),
+            && (!ipv6_stack() || detached(n, &ip(&["-6", "rule"])?, &ip(&["-6", "route", "show", "table", &t])?, true)),
         "路由优先级冲突或阻断规则不完整"
     );
     launch(n, e, true)
@@ -350,7 +384,8 @@ pub fn start(n: u64, e: &Value) -> Result<()> {
 }
 
 fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
-    let mut cfg = config(e, n)?;
+    let link_v6 = new_link_v6();
+    let mut cfg = config(e, n, link_v6)?;
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
     ensure!(
@@ -371,7 +406,7 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
             "路由表冲突"
         );
         ensure!(
-            !ip(&["-6", "rule"])?
+            !ipv6_stack() || !ip(&["-6", "rule"])?
                 .lines()
                 .any(|l| l.starts_with(&format!("{t}:")))
                 && ip(&["-6", "route", "show", "table", &t])
@@ -391,18 +426,22 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
             fs::write(&file, cfg.to_string())?;
             run(SB, &["check", "-c", &file], "")?;
             run("systemctl", &["start", &format!("shlii-proxy@{n}")], "")?;
+            let expected4 = cfg["inbounds"][0]["address"][0].as_str().context("缺少 TUN IPv4 地址")?;
+            let expected6 = cfg["inbounds"][0]["address"][1].as_str();
             let mut ready = false;
             for _ in 0..100 {
                 if ip(&["-o", "link", "show", "dev", &dev, "up"]).is_ok_and(|r| !r.is_empty())
-                    && ip(&["-6", "addr", "show", "dev", &dev])
-                        .is_ok_and(|r| r.contains("fd72:736c:6500:"))
+                    && ip(&["-4", "addr", "show", "dev", &dev])
+                        .is_ok_and(|r| r.split_whitespace().any(|v| v == expected4))
+                    && expected6.is_none_or(|addr| ip(&["-6", "addr", "show", "dev", &dev])
+                        .is_ok_and(|r| r.split_whitespace().any(|v| v == addr)))
                 {
                     ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            ensure!(ready, "双栈隧道未就绪");
+            ensure!(ready, "{} 隧道 {dev} 未就绪，请检查 shlii-proxy@{n} 服务日志", if link_v6 {"双栈"} else {"IPv4"});
             tune_queue(&dev);
         }
         if reuse {
@@ -425,24 +464,28 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
         ])?;
         ip(&["rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
         ip(&["rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
-        ip(&[
-            "-6",
-            "route",
-            "add",
-            "unreachable",
-            "default",
-            "metric",
-            "32760",
-            "table",
-            &t,
-        ])?;
-        if supports6(e) {
+        // Keep the IPv6 deny route even for IPv4-only TUNs when the stack
+        // exists. Marked traffic must never fall through to the host uplink.
+        if ipv6_stack() {
             ip(&[
-                "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
+                "-6",
+                "route",
+                "add",
+                "unreachable",
+                "default",
+                "metric",
+                "32760",
+                "table",
+                &t,
             ])?;
+            if capability(e, link_v6) {
+                ip(&[
+                    "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
+                ])?;
+            }
+            ip(&["-6", "rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
+            ip(&["-6", "rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         }
-        ip(&["-6", "rule", "add", "pref", &t, "oif", &dev, "lookup", &t])?;
-        ip(&["-6", "rule", "add", "pref", &t, "fwmark", &t, "lookup", &t])?;
         limits(&dev, e)?;
         Ok(())
     })();
@@ -452,6 +495,33 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
     result
 }
 #[test]
+fn tun_address_families_follow_new_link_settings() {
+    let mut e = json!({"server":"example.org","port":443,"method":"aes-256-gcm","password":"test","uuid":"00000000-0000-0000-0000-000000000001","sni":"example.org","path":"/"});
+    for kind in ["ss", "socks5", "vless", "vless-ws", "http", "https"] {
+        e["kind"] = json!(kind);
+        e["username"] = json!("lab");
+        e["check6"] = json!(false);
+        let v4 = config(&e, 65, false).unwrap();
+        let dual = config(&e, 65, true).unwrap();
+        assert_eq!(v4["inbounds"][0]["address"], json!(["198.19.1.5/30"]));
+        assert_eq!(dual["inbounds"][0]["address"], json!(["198.19.1.5/30", "fd72:736c:6500:41::1/126"]));
+        assert_eq!(v4["outbounds"], dual["outbounds"]);
+        e["check6"] = json!(true);
+        assert!(config(&e, 65, false).is_err());
+        assert!(config(&e, 65, true).is_ok());
+    }
+}
+#[test]
+fn explicit_wireguard_ipv6_is_not_downgraded() {
+    let mut e = json!({"kind":"wg","address6":"fd00::1/128"});
+    assert!(capability(&e, true));
+    assert!(!capability(&e, false));
+    assert!(config(&e, 1, false).unwrap_err().to_string().contains("WireGuard"));
+    e["address6"] = Value::Null;
+    assert!(!capability(&e, true));
+}
+
+#[test]
 fn ipv6_and_private_ca() {
     let mut e = json!({"kind":"vless-ws","server":"2001:db8::1","port":443,"uuid":"test","sni":"example.org","path":"/"});
     let pem = rcgen::generate_simple_self_signed(vec!["example.org".to_string()])
@@ -459,11 +529,11 @@ fn ipv6_and_private_ca() {
         .cert
         .pem();
     e["certificate"] = json!(pem);
-    let c = config(&e, 1).unwrap();
+    let c = config(&e, 1, true).unwrap();
     assert_eq!(c["route"]["auto_detect_interface"], false);
     assert_eq!(c["outbounds"][0]["tls"]["certificate"], pem.trim());
     e["certificate"] = json!(format!("{pem}-----BEGIN PRIVATE KEY-----"));
-    assert!(config(&e, 1).is_err());
+    assert!(config(&e, 1, true).is_err());
 }
 #[test]
 fn policy_precedes_main() {
@@ -475,26 +545,26 @@ fn policy_precedes_main() {
 fn connect_tls() {
     let mut e =
         json!({"server":"192.0.2.1","port":443,"kind":"https","username":"u","password":"p"});
-    let out = |e: &Value| config(e, 1).unwrap()["outbounds"][0].clone();
+    let out = |e: &Value| config(e, 1, true).unwrap()["outbounds"][0].clone();
     assert_eq!(out(&e)["tls"]["insecure"], false);
     e["insecure"] = json!(true);
     assert_eq!(out(&e)["tls"]["insecure"], true);
     e["kind"] = json!("http");
-    assert!(config(&e, 1).is_err());
+    assert!(config(&e, 1, true).is_err());
     e["insecure"] = json!(false);
     assert!(out(&e)["tls"].is_null());
     e["check_udp"] = json!(true);
-    assert!(config(&e, 1).is_err());
+    assert!(config(&e, 1, true).is_err());
 }
 #[test]
 fn protocol_scope() {
     let mut e = json!({"server":"example.org","port":443,"method":"aes-256-gcm","password":"test","uuid":"00000000-0000-0000-0000-000000000001","sni":"example.org","path":"/"});
     for kind in ["ss", "socks5", "vless", "vless-ws"] {
         e["kind"] = json!(kind);
-        assert_eq!(config(&e, 1).unwrap()["route"]["final"], "exit")
+        assert_eq!(config(&e, 1, true).unwrap()["route"]["final"], "exit")
     }
     e["kind"] = json!("other");
-    assert!(config(&e, 1).is_err())
+    assert!(config(&e, 1, true).is_err())
 }
 fn limits(dev: &str, e: &Value) -> Result<()> {
     for k in ["mbps", "down_mbps"] {
