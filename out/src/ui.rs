@@ -147,6 +147,10 @@ impl Screen {
                 &fit(label(now), self.width - 11)
             )
         );
+        if let Some(r)=current.filter(|_|now!="direct") {
+            let value=r["access_ms"].as_u64().map(|ms|format!("{ms} ms {}",r["access_method"].as_str().unwrap_or(""))).unwrap_or_else(||"--".into());
+            let _=writeln!(out,"  {}  {}",self.ink("90","接入延迟"),fit(&value,self.width-12));
+        }
         if readonly {
             let _ = writeln!(
                 out,
@@ -174,10 +178,10 @@ impl Screen {
             let _ = writeln!(
                 out,
                 " {line}\n  {}{:gap$}{}",
-                self.ink("1;96", "出口列表"),
+                self.ink("1;96", if self.width>=36 {"出口列表 · 接入延迟"} else {"出口列表"}),
                 "",
                 self.ink("90", &total),
-                gap = self.width.saturating_sub(cells(&total) + 10)
+                gap = self.width.saturating_sub(cells(&total) + if self.width>=36 {21} else {10})
             );
             for (idx, r) in rows.iter().enumerate().skip(page * n).take(n) {
                 let name = r["name"].as_str().unwrap_or("-");
@@ -206,19 +210,26 @@ impl Screen {
                 } else {
                     display
                 };
-                let display = if let Some(ms) = r["ms"].as_u64() {
-                    format!("{display} · {ms}ms")
-                } else {
-                    display
+                let ms = r["access_ms"].as_u64();
+                let suffix = match (name, ms) {
+                    ("direct",_) => String::new(),
+                    (_,Some(v)) => format!(" {v}ms"),
+                    _ => " --".to_string(),
                 };
-                let text = fit(&display, room);
+                let suffix = if cells(&suffix)+3 <= room {suffix} else {String::new()};
+                let text = fit(&display, room - cells(&suffix));
+                let color = match ms {
+                    Some(0..=50) => "92", Some(51..=100) => "32",
+                    Some(101..=200) => "93", Some(201..=300) => "33",
+                    Some(_) => "91", None => "90",
+                };
                 let _ = writeln!(
                     out,
                     "  {}{}  {}{}  {}",
                     self.ink(if r["up"] == true { "1;92" } else { "90" }, &id),
                     " ".repeat(slot - id.len()),
                     self.ink(if name == now { "1" } else { "0" }, &text),
-                    " ".repeat(room.saturating_sub(cells(&text))),
+                    format!("{}{}", " ".repeat(room.saturating_sub(cells(&text)+cells(&suffix))), self.ink(color,&suffix)),
                     self.ink(tone, tag)
                 );
             }
@@ -304,9 +315,9 @@ fn test_one(name: &str, last: bool) -> Result<()> {
         elapsed
     );
     for (k, title) in [
-        ("tcp4", "IPv4 HTTPS"),
+        ("tcp4", "IPv4 HTTPS 出网耗时"),
         ("doh", "加密 DNS（DoH）"),
-        ("tcp6", "IPv6 HTTPS"),
+        ("tcp6", "IPv6 HTTPS 出网耗时"),
         ("udp4", "IPv4 UDP DNS"),
         ("udp6", "IPv6 UDP DNS"),
     ] {
@@ -324,13 +335,13 @@ fn test_one(name: &str, last: bool) -> Result<()> {
     if let Some(times) = l["ms"].as_array() {
         let ms: Vec<_> = times.iter().filter_map(Value::as_f64).collect();
         if ms.is_empty() {
-            println!("  节点未响应延迟探测，请以实际 HTTPS 出网为准")
+            println!("  接入延迟 --（暂无有效样本），请参考 HTTPS 出网结果")
         } else {
             println!(
-                "  入口至节点 {}  {} / 3 次成功，平均 {:.1} ms",
+                "  接入延迟 {}  最近 {} 个有效样本，中位数 {:.1} ms",
                 l["method"].as_str().unwrap_or("-"),
                 ms.len(),
-                ms.iter().sum::<f64>() / ms.len() as f64
+                l["median"].as_f64().unwrap_or_else(|| {let mut a=ms.clone();a.sort_by(f64::total_cmp);(a[a.len()/2]+a[(a.len()-1)/2])/2.})
             );
             for v in ms {
                 print!("  {v:.1} ms")
@@ -520,6 +531,7 @@ fn listing(switch: bool) -> Result<()> {
         if rows.is_empty() && !term.is_empty() {
             println!("  未找到。输入 S 重新搜索。")
         }
+        if !readonly { println!("  接入延迟仅测入口到首个接入点，-- 表示暂无数据。"); }
         if !switch && !readonly {
             println!("  输入编号也可切换，或按 T 测试本页指定线路")
         }
@@ -639,13 +651,14 @@ mod tests {
             &[
                 json!({"name":"direct","up":true}),
                 json!({"name":"offline","up":false}),
-                json!({"name":"sample","up":true}),
+                json!({"name":"sample","up":true,"access_ms":21,"ms":928}),
             ],
             false,
             0,
             "",
         );
-        for text in ["CloudShlii", "使用中", "不可用", "可切换", "刷新", "退出"] {
+        assert!(!v.contains("928"));
+        for text in ["21ms", "接入延迟", "CloudShlii", "使用中", "不可用", "可切换", "刷新", "退出"] {
             assert!(v.contains(text))
         }
     }

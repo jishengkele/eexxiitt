@@ -550,7 +550,8 @@ pub fn reply(c: &Value, id: &str, reports: &std::collections::BTreeMap<String, V
             };
             let l=&c["limits"][k];
  let state=if ops::mode(c,k)!="normal"{"维护中"}else if l["manual"]==false{"暂停自选"}else if b["target"]!=k&&!ops::room(c,k,false){"已满"}else{state};
- json!({"name":name,"tcp_only":matches!(c["exits"][k]["kind"].as_str(),Some("http"|"https")),"ms":reports.get(failover::active(c,k)).map(|r|&r["result"]["ms"]),"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
+ let access = latency::read(&c["exits"][failover::active(c,k)]);
+ json!({"name":name,"tcp_only":matches!(c["exits"][k]["kind"].as_str(),Some("http"|"https")),"ms":access["ms"],"access_ms":access["ms"],"access_method":access["method"],"pool":l["pool"],"state":state,"up":!matches!(state,"故障"|"已满"|"维护中"|"暂停自选")})
         })
         .collect();
     let active = failover::effective(c,b);

@@ -64,9 +64,22 @@ fn trace(n: u64, six: bool) -> Result<Value> {
         {
             Err(err)
         } else {
-            trace_at(n, six, true)
+            let mut result = trace_at(n, six, true)?;
+            result["primary_error"] = json!(primary_reason(&err));
+            Ok(result)
         }
     })
+}
+// Only return fixed labels. Underlying errors may contain URLs.
+fn primary_reason(err: &anyhow::Error) -> &'static str {
+    if let Some(e) = err.downcast_ref::<reqwest::Error>() {
+        if e.is_timeout() {return "请求超时";}
+        if e.is_connect() {return "连接或 TLS 握手失败";}
+        if e.is_status() {return "HTTP 状态异常";}
+        return "HTTPS 请求失败";
+    }
+    if err.is::<std::net::AddrParseError>() {return "未返回有效 IP";}
+    "响应校验或接口读取失败"
 }
 fn trace_client(slot:u64,dev:&str,url:&str)->Result<String>{
     use std::sync::{LazyLock,Mutex};

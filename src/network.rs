@@ -606,6 +606,7 @@ impl Manager {
             }
         }
         let state = self.read()?;
+        latency::schedule(&state);
         let monitored: Vec<_> = state["exits"]
             .as_object()
             .unwrap()
@@ -1283,7 +1284,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"doh":doh::needed(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"doh":doh::needed(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"access_latency":latency::read(e),"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db

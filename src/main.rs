@@ -10,6 +10,7 @@ use std::{
 mod access;
 mod address_watch;
 mod diagnostics;
+mod latency;
 mod doh;
 mod engine;
 mod guard;
