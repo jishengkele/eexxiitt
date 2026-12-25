@@ -195,6 +195,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
             text+=&format!("table bridge shlii_source {{ chain ingress {{ type filter hook prerouting priority -301; policy accept;\n{layer2} }}\n}}\n");
         }
         run("nft", &["-f", "-"], &text)?;
+    crate::recovery::applied(!layer2.is_empty(),&text);
         for (_, h) in st.handles.drain() {
             h.abort()
         }
@@ -440,6 +441,7 @@ pub fn apply(c: &Value, mut text: String) -> Result<()> {
         }
     }
     run("nft", &["-f", "-"], &text)?;
+    crate::recovery::applied(!layer2.is_empty(),&text);
     meter::update(&accounting);
     st.handles.retain(|k, h| {
         if bridges

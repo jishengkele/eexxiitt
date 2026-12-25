@@ -280,38 +280,6 @@ pub fn tune_queue(dev:&str){
         }
     }
 }
-pub fn repair(n: u64, e: &Value) -> Result<()> {
-    let dev = format!("sle{n}");
-    let table = mark(n).to_string();
-    let p = format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter");
-    if !std::path::Path::new(&p).exists() {
-        return Ok(());
-    }
-    if ipv6_stack() && ip(&["-6", "rule"])?
-        .lines()
-        .any(|l| l.starts_with(&format!("{table}:")))
-    {
-        let routes = ip(&["-6", "route", "show", "table", &table])?;
-        ensure!(routes.contains("unreachable default"), "缺少 IPv6 阻断路由");
-        if supports6(e) && !routes.lines().any(|l| l.starts_with("default dev ")) {
-            ip(&[
-                "-6", "route", "add", "default", "dev", &dev, "metric", "10", "table", &table,
-            ])?;
-        }
-    }
-    let routes = ip(&["route", "show", "table", &table])?;
-    ensure!(routes.contains("unreachable default"), "缺少阻断路由");
-    tune_queue(&dev);
-    if routes.lines().any(|l| l.starts_with("default dev ")) {
-        return Ok(());
-    }
-    fs::write(p, "2")?;
-    ip(&[
-        "route", "add", "default", "dev", &dev, "metric", "10", "table", &table,
-    ])?;
-    limits(&dev, e)?;
-    Ok(())
-}
 pub fn supports6(e: &Value) -> bool {
     // The default may have changed since an existing dual-stack tunnel
     // started. In particular a per-device exception can keep IPv6 working.
@@ -329,53 +297,9 @@ pub fn supports6(e: &Value) -> bool {
     }
     capability(e, enabled)
 }
-// Only reuse the complete fail-closed policy left by a previously managed
-// tunnel. Newly assigned slots still require completely unused tables.
-fn detached(n: u64, rules: &str, routes: &str, six: bool) -> bool {
-    let t = mark(n);
-    let prefix = format!("{t}:");
-    let mut expected = vec![
-        format!("{t}: from all oif sle{n} [detached] lookup {t}"),
-        format!("{t}: from all fwmark {t:#x} lookup {t}"),
-    ];
-    for rule in rules.lines().filter(|l| l.starts_with(&prefix)) {
-        let line = rule.split_whitespace().collect::<Vec<_>>().join(" ");
-        let Some(i) = expected.iter().position(|v| v == &line) else {
-            return false;
-        };
-        expected.remove(i);
-    }
-    let guard = if six {
-        "unreachable default dev lo metric 32760 pref medium"
-    } else {
-        "unreachable default metric 32760"
-    };
-    expected.is_empty() && routes.trim() == guard
-}
-
-#[test]
-fn reuse_requires_exact_detached_policy() {
-    let rules = "12001: from all oif sle1 [detached] lookup 12001\n12001: from all fwmark 0x2ee1 lookup 12001\n";
-    let guard = "unreachable default metric 32760";
-    assert!(detached(1, rules, guard, false));
-    assert!(detached(1, rules, "unreachable default dev lo metric 32760 pref medium", true));
-    assert!(!detached(1, rules, "", false));
-    assert!(!detached(1, &rules.replace("sle1", "eth0"), guard, false));
-    assert!(!detached(1, &format!("{rules}12001: from all lookup 12001"), guard, false));
-    assert!(!detached(1, rules, &format!("{guard}\ndefault dev other"), false));
-}
-
+// Only committed slots enter this path. New slots still require empty tables.
 pub fn restore(n: u64, e: &Value) -> Result<()> {
-    let t = mark(n).to_string();
-    let rules = ip(&["rule"])?;
-    if !rules.lines().any(|l| l.starts_with(&format!("{t}:"))) {
-        return start(n, e);
-    }
-    ensure!(
-        detached(n, &rules, &ip(&["route", "show", "table", &t])?, false)
-            && (!ipv6_stack() || detached(n, &ip(&["-6", "rule"])?, &ip(&["-6", "route", "show", "table", &t])?, true)),
-        "路由优先级冲突或阻断规则不完整"
-    );
+    recovery::preflight(n)?;
     launch(n, e, true)
 }
 
@@ -446,7 +370,7 @@ fn launch(n: u64, e: &Value, reuse: bool) -> Result<()> {
         }
         if reuse {
             ensure!(std::path::Path::new(&format!("/sys/class/net/{dev}")).exists(), "隧道未就绪");
-            return repair(n, e);
+            return recovery::reattach(n, e);
         }
         fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), "2")?;
         ip(&[
@@ -566,7 +490,7 @@ fn protocol_scope() {
     e["kind"] = json!("other");
     assert!(config(&e, 1, true).is_err())
 }
-fn limits(dev: &str, e: &Value) -> Result<()> {
+pub(crate) fn limits(dev: &str, e: &Value) -> Result<()> {
     for k in ["mbps", "down_mbps"] {
         ensure!(
             e[k].is_null() || e[k].as_u64().is_some_and(|r| r <= 100000),

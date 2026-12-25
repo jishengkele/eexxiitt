@@ -10,8 +10,18 @@ const d={version:'0.7.18',left:600,bindings:{},allowed:{},clients:{},holds:{},li
 for(let i=0;i<103;i++){let name='测试出口ABC'+i;d.exits.push({name,server:'a'.repeat(58)+'.example.net',kind:'ss',state:'正常',port:443,used:1});d.instances.push({name:'customer-'+i,id:''+i,ip:'10.10.1.'+i,status:'Running',kind:'container',project:'default'});d.bindings[i]={target:name};d.allowed[i]=['direct',name]}
 d.exits[0].access_latency={ms:21,method:'TCP',family:4,at:1700000000}
 d.exits[0].health={checked:1700000000,result:{ms:928,ip:'192.0.2.1'},checks:{tcp4:{ms:928,fallback:true,primary_error:'请求超时'}}}
+let repairs=0
+d.exits[0].network_path={error:'策略规则冲突',checked:1700000000,repairs:0}
 const errors=[];p.on('pageerror',e=>errors.push(e.message))
-await p.route('**/*',r=>{const path=new URL(r.request().url()).pathname;return r.fulfill(path=='/api'?{json:d}:{contentType:path=='/'?'text/html; charset=utf-8':'application/javascript',body:readFileSync(path=='/'?'web/index.html':'web/dist/app.js')})})
+await p.route('**/*',r=>{const path=new URL(r.request().url()).pathname;if(path==='/api'){
+ const op=r.request().postDataJSON().op
+ if(op==='history')return r.fulfill({json:{events:[],bytes:[],hits:[]}})
+ if(op==='repair_routes'){
+  repairs++
+  d.exits[0].network_path={error:'',ipv6:'已验证',checked:1700000001,last:1700000001,repairs:1}
+ }
+}
+return r.fulfill(path=='/api'?{json:d}:{contentType:path=='/'?'text/html; charset=utf-8':'application/javascript',body:readFileSync(path=='/'?'web/index.html':'web/dist/app.js')})})
 await p.goto('http://localhost/');for(let n of ['落地出口','实例管理']){
 await p.getByRole('button',{name:n,exact:true}).first().click()
 await p.locator('.adaptive').waitFor()
@@ -30,6 +40,13 @@ await p.getByText('下一页',{exact:true}).first().click();assert.equal(await p
 if(n=='落地出口'){await p.getByText('自动故障转移',{exact:true}).first().click();await p.getByPlaceholder('主线故障且无可信记录时填写').waitFor();await p.keyboard.press('Escape')}
 else {await p.getByText('选择本页',{exact:true}).click();assert.equal(await p.locator('.adaptive input:checked').count(),3)}}
 
+await p.setViewportSize({width:1280,height:900})
+await p.getByRole('button',{name:'健康中心',exact:true}).first().click()
+await p.getByText(/策略规则冲突/).first().waitFor()
+assert.equal(repairs,0)
+await p.getByRole('button',{name:'检查并修复出口网络'}).click()
+await p.getByText(/已修复 1 次/).first().waitFor()
+assert.equal(repairs,1)
 assert.deepEqual(errors,[])
 console.log('Responsive lists, paging and selection passed')
 }finally{await b.close()}

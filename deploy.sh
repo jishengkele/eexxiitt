@@ -100,7 +100,7 @@ cat >/etc/systemd/system/shlii-exit.service <<'EOF'
 [Unit]
 Description=Shlii Incus controller
 # Do not wait for incusd waitready to serially start every guest.
-After=network-online.target shlii-boot.service
+After=network-online.target shlii-boot.service systemd-networkd.service NetworkManager.service
 Wants=network-online.target
 
 [Service]
@@ -144,7 +144,8 @@ EOF
 cat >/etc/systemd/system/shlii-proxy@.service <<'EOF'
 [Unit]
 Description=Shlii tunnel %i
-After=network-online.target
+After=network-online.target systemd-networkd.service NetworkManager.service
+Before=shlii-exit.service
 
 [Service]
 ExecStart=/usr/local/lib/shlii-exit/sing-box run -c /var/lib/shlii-exit/%i.json

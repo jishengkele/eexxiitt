@@ -3,6 +3,7 @@ use crate::engine::{self, field};
 use rusqlite::Connection;
 use std::{collections::BTreeSet, net::Ipv4Addr};
 pub struct Manager {
+    recovery: recovery::Watch,
     startup: startup::Progress,
     restore_after: std::collections::BTreeMap<u64,std::time::Instant>,
     db: Connection,
@@ -258,6 +259,7 @@ impl Manager {
         db.execute_batch("CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, op TEXT, subject TEXT, success INTEGER);")?;
         metrics::start();
         let mut m = Self {
+            recovery: Default::default(),
             startup: startup::Progress::new(),
             restore_after: Default::default(),
             db,
@@ -547,45 +549,30 @@ impl Manager {
         if exits.is_empty() {
             return Ok(());
         }
-        let routes = run("ip", &["-4", "route", "show", "table", "all"], "")?;
-        let routes6 = if engine::ipv6_stack() { run("ip", &["-6", "route", "show", "table", "all"], "")? } else { String::new() };
         for e in exits.values() {
             let n = slot(e);
             relay::restore(n, e);
-            if self.restore_after.contains_key(&n)
-                && std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()
-            {
+            if std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists(){
                 self.restore_after.remove(&n);
-            }
-            if (engine::supports6(e)
-                && !routes6
-                    .lines()
-                    .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n)))))
-                || !routes
-                    .lines()
-                    .any(|l| l.contains(&format!("default dev sle{n} table {} ", engine::mark(n))))
-            {
-                // Retry only failed boot restores. Never restart an intentionally
-                // stopped proxy from the regular route maintenance loop.
-                if !std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists() {
-                    let now = std::time::Instant::now();
-                    if self.restore_after.get(&n).is_some_and(|until| *until <= now) {
-                        match engine::restore(n, e) {
-                            Ok(()) => { self.restore_after.remove(&n); }
-                            Err(err) => {
-                                self.restore_after.insert(n, now + Duration::from_secs(60));
-                                eprintln!("出口 {n} 重新恢复失败 {err}");
-                            }
-                        }
+            } else if self.restore_after.get(&n).is_some_and(|at| *at<=std::time::Instant::now()){
+                // Only boot failures qualify. Do not start intentionally stopped services.
+                match engine::restore(n,e){
+                    Ok(())=>{self.restore_after.remove(&n);}
+                    Err(err)=>{
+                        self.restore_after.insert(n,std::time::Instant::now()+Duration::from_secs(60));
+                        eprintln!("出口 {n} 重新恢复失败 {err}");
                     }
-                    continue;
-                }
-                if let Err(err) = engine::repair(n, e) {
-                    eprintln!("出口 {n} 路由检查 {err}")
                 }
             }
         }
         Ok(())
+    }
+    pub fn check_routes(&mut self){
+        if self.recovery.due(){
+            if let Ok(c)=self.read(){
+                let _=self.recovery.check(&c,false,|| apply(&c));
+            }
+        }
     }
     pub fn next_check(&mut self) -> Result<Duration> {
         let ready = self
@@ -1264,6 +1251,12 @@ impl Manager {
                 }
                 apply(&c)?;
             }
+            "repair_routes" => {
+                self.recovery.check(&old,true,||apply(&old))?;
+                let failed=exits.values().filter(|e|self.recovery.status(slot(e))["error"].as_str().is_some_and(|s|!s.is_empty())).count();
+                ensure!(failed==0,"{failed} 条出口未通过，请查看出口网络完整性");
+                return Ok(json!({"ok":true}));
+            }
             "probe" => {
                 self.test_exit(name, exits.get(name).context("未知出口")?, true)?;
                 return Ok(self.reports[name].clone());
@@ -1284,7 +1277,7 @@ impl Manager {
                 let mut out = vec![];
                 for (name, e) in exits {
                     let n = slot(e);
-                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"doh":doh::needed(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"access_latency":latency::read(e),"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
+                    out.push(json!({"name":name,"used":ops::used(&c,name),"kind":e["kind"],"dedicated":e["dedicated"]==true,"admin":e["admin"]==true,"method":e["method"],"insecure":e["insecure"]==true,"sni":e["sni"],"host":e["host"],"path":e["path"],"protected":e["protected"]==true,"udp_peer":relay::enabled(e),"doh":doh::needed(e),"server":e["server"],"port":e["port"],"listen_port":e["listen_port"].as_u64(),"mbps":e["mbps"],"down_mbps":e["down_mbps"],"monitor":e["monitor"],"check6":e["check6"],"check_udp":e["check_udp"],"aaaa":e["aaaa"],"state":health::state(e,self.reports.get(name)),"ddns":e["ddns"],"resolved":e["resolved"],"network_path":self.recovery.status(n),"access_latency":latency::read(e),"health":self.reports.get(name),"device":format!("sle{n}"),"up":std::path::Path::new(&format!("/sys/class/net/sle{n}")).exists()}));
                 }
                 let mut q = self
                     .db

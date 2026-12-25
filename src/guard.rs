@@ -443,13 +443,16 @@ fn check_vm(c:&mut Value,row:&Value,rows:&[Value],id:&str,now:u64,reason:&mut Op
         wait=json!({"stopped":true});
     } else if !soft {
         wait=Value::Null;
-    } else if !prior.is_object() && !new_boot {
+    // A clean shutdown can remove the routed address before Incus changes
+    // Running to Stopped. Gate immediately, without revoking a verified grant.
+    } else if !prior.is_object() && !new_boot && row["waiting6"]!=true {
         return false;
     } else {
         let start=prior["since"].as_u64().unwrap_or(now);
         let same_boot=prior["boot"]==row["boot"];
         let complete=!pending_port && !missing && (!b.is_object() || eligible(row,b,rows));
-        if now.saturating_sub(start)>=120 || now<start {
+        let draining=!new_boot && (prior["draining"]==true || !prior.is_object());
+        if now.saturating_sub(start)>=if draining {15}else{120} || now<start {
             *reason=Some("KVM 启动网络核验超时".to_string());
             wait=Value::Null;
         } else if complete && same_boot && prior["sample"].as_u64().is_some_and(|s|now>s)
@@ -457,6 +460,7 @@ fn check_vm(c:&mut Value,row:&Value,rows:&[Value],id:&str,now:u64,reason:&mut Op
             wait=Value::Null;
         } else {
             wait=json!({"since":start,"boot":row["boot"]});
+            if draining { wait["draining"]=json!(true); }
             if complete {
                 wait["sample"]=json!(now);
                 wait["identity"]=vm_identity(row);
@@ -928,6 +932,28 @@ mod vm_tests{
     assert!(c["bindings"]["a"]["held"].is_null());
     assert_eq!(c["bindings"]["a"]["target"],"jp");
     assert_eq!(c["clients"],original["clients"]);
+ }
+ #[test]fn shutdown_gates_immediately_without_revoking_a_verified_grant(){
+    let (mut c,mut r)=setup();
+    c["verified_boot"]["a"]=incarnation(&r);
+    r["waiting6"]=json!(true);r["risk"]=json!("受信 IPv6 网卡未核验");
+    scan(&mut c,&[r.clone()]);
+    assert_eq!(c["bindings"]["a"]["held"],true);
+    assert_eq!(c["vm_wait"]["a"]["draining"],true);
+    let mut expired=c.clone();
+    expired["vm_wait"]["a"]["since"]=json!(health::stamp()-15);
+    scan(&mut expired,&[r.clone()]);
+    assert!(expired["holds"]["a"].is_object());
+    assert!(expired["clients"]["a"].is_null());
+    let mut malicious=c.clone();
+    let mut bad=r.clone();bad["risk"]=json!("额外网卡 wg0=172.16.0.2");
+    scan(&mut malicious,&[bad]);
+    assert!(malicious["holds"]["a"].is_object());
+    r["status"]=json!("Stopped");
+    scan(&mut c,&[r]);
+    assert!(c["holds"]["a"].is_null());
+    assert!(c["clients"]["a"].is_object());
+    assert_eq!(c["bindings"]["a"]["target"],"jp");
  }
  #[test]fn partial_port_snapshot_preserves_deadline(){
     let (mut c,mut r)=setup();

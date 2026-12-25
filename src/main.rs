@@ -13,6 +13,7 @@ mod diagnostics;
 mod latency;
 mod doh;
 mod engine;
+mod recovery;
 mod guard;
 mod failover;
 mod guest;
@@ -225,6 +226,7 @@ fn serve() -> Result<()> {
     let mut last = std::time::Instant::now();
     incidents::start();
     address_watch::start();
+    recovery::listen();
     loop {
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {
@@ -255,6 +257,7 @@ fn serve() -> Result<()> {
             });
             probe = std::time::Instant::now() + delay;
         }
+        manager.check_routes();
         if ready <= 0 {
             continue;
         }

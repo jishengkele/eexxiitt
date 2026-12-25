@@ -43,6 +43,15 @@ async function check(list:any[]){
 function exportLog(){
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(history.value.events,null,2)],{type:'application/json'}));a.download='events.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
+async function repairRoutes(){
+ if(working.value)return
+ working.value=true
+ try{
+   error.value=''
+   await p.api('repair_routes')
+ }catch(e:any){error.value=e.message}
+ finally{working.value=false;await p.submit('status')}
+}
 </script>
 <template>
 <div class="ops">
@@ -86,13 +95,23 @@ function exportLog(){
 <label>状态<select v-model="edit.mode"><option v-for="(t,m) in tags" :value="m">{{t}}</option></select></label>
 <label v-if="edit.mode==='maintenance'">维护期间<select v-model="edit.to"><option value="@pool">同池自动接替</option><option value="block">阻断此出口</option><option v-for="e in status.exits.filter(x=>x.name!==edit.name)" :value="e.name">{{e.name}}</option></select></label>
 <button :disabled="working">预览并保存</button><button type="button" class="soft" @click="edit=null">取消</button></form>
+<article v-if="tab==='健康中心'">
+<section><b>出口网络完整性</b><button :disabled="working || !status.exits.length" @click="repairRoutes">检查并修复出口网络</button></section>
+<p>核对代理网卡、策略规则、防泄漏和带标记的内核路由。仅补齐缺失配置，遇到冲突保留现场。不会切换用户出口。修复次数从本次控制服务启动算起。</p>
+<div v-for="e in status.exits" :key="e.device" style="padding:8px 0;overflow-wrap:anywhere">
+<b>{{e.name}} · {{e.device}}</b>
+<span v-if="!e.network_path"> 等待检查</span>
+<span v-else-if="e.network_path.error" class="warn"> {{e.network_path.error}} {{e.network_path.retry ? '约 '+e.network_path.retry+' 秒后重试':''}}</span>
+<span v-else> · 网卡及 IPv4 路径正常 · IPv6 {{e.network_path.ipv6}} · 防护{{Object.keys(status.bindings||{}).length?'已核对':'无绑定'}}</span>
+<small v-if="e.network_path?.checked">{{when(e.network_path.checked)}} · 已修复 {{e.network_path.repairs}} 次 <span v-if="e.network_path.last"> · 最近恢复 {{when(e.network_path.last)}} {{e.network_path.reason}}</span></small>
+</div></article>
 <article><p>必选项决定故障切换。可选的 IPv6 或 UDP 不通时，IPv4 TCP 仍可使用。开启定期探测后，完整能力约每 5 分钟复测一次，也可手动检测。HTTP/HTTPS 通过加密 DNS 解析域名，不具备普通 UDP 能力。</p><table><thead><tr><th>出口 / 资源池</th><th>健康 · 样本通过率</th><th>维护</th><th>占用 / 名额</th><th>实际地址</th><th>能力</th><th>操作</th></tr></thead>
 <tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}<small>接入延迟 {{e.access_latency ? e.access_latency.ms+' ms':'--'}}</small><small>HTTPS 出网耗时 {{e.health?.result ? e.health.result.ms+' ms':'--'}}</small><small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small>
 <small v-if="e.health?.failures">连续 {{e.health.failures}} 次 · 自 {{when(e.health.since)}}</small>
 <small v-else-if="e.health?.recovered">恢复于 {{when(e.health.recovered)}}</small>
 <small v-if="e.health?.ddns">DDNS · {{e.health.ddns.state}} {{e.health.ddns.reason}} · 生效 {{e.health.ddns.active}}<span v-if="e.health.ddns.candidate"> → 候选 {{e.health.ddns.candidate}}</span><span v-if="e.health.ddns.retry_at"> · 第 {{e.health.ddns.failures}} 次失败，{{when(e.health.ddns.retry_at)}} 后重试</span></small></td><td>{{status.limits?.[e.name]?.locked?'地址锁定':tags[status.limits?.[e.name]?.mode||'normal']}}<small v-if="status.limits?.[e.name]?.waiting?.length">待迁 {{status.limits[e.name].waiting.length}}</small><small v-if="status.limits?.[e.name]?.until">观察至 {{when(status.limits[e.name].until)}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><Capabilities :exit="e"/></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>
 </template>
-<article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="eventType" @change="load"><option>探测</option><option>DDNS</option><option>出口恢复</option><option>主备变化</option><option>地址变化</option></select><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
+<article><section><b>历史记录 · 最近 500 条</b><select v-if="tab==='健康中心'" v-model="eventType" @change="load"><option>探测</option><option>DDNS</option><option>出口恢复</option><option>路由修复</option><option>主备变化</option><option>地址变化</option></select><select v-if="tab==='健康中心'" v-model="name"><option value="">全部出口</option><option v-for="e in status.exits">{{e.name}}</option></select></section>
 <div v-if="tab==='健康中心'&&eventType==='探测'" class="trend"><span v-for="r in history.events.slice(0,100).reverse()" :style="{background:r.data.error?'#c65338':'#138a78',height:Math.min(90,8+(r.data.result?.ms||0)/5)+'px'}" :title="when(r.at)+' '+r.id+' HTTPS 出网耗时 '+(r.data.result ? r.data.result.ms+' ms':'失败')"></span></div>
 <details v-for="r in history.events"><summary>{{when(r.at)}} · {{r.kind}} · {{guest(r.id)}} · <span v-if="r.kind==='主备变化'&&r.data.primary">{{r.data.primary}} · {{r.data.to==='backup'?'备用接管':r.data.to==='primary'?'主线路恢复':'双线阻断'}}</span>{{r.data.note||r.data.action||r.data.reason||r.data.cause||r.data.state||r.data.error||r.data.result?.ip||''}}</summary><pre>{{JSON.stringify(r.data,null,2)}}</pre></details></article>
 </div>
