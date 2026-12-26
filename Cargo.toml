@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "shlii-exit"
-version = "0.7.23"
+version = "0.7.24"
 edition = "2021"
 
 [dependencies]
@@ -25,3 +25,4 @@ rusqlite = {version="0.34",features=["bundled"]}
 ipnet = "2"
 base64 = "0.22"
 libc = "0.2"
+socket2 = {version="0.6", features=["all"]}

@@ -881,7 +881,11 @@ meta nfproto ipv6 counter packets 30 bytes 50 drop"#;
             unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) } == 0,
             "network namespace required"
         );
+        // A shared mount would otherwise hide the VM's live sysfs and
+        // cgroup tree even after this test namespace exits.
+        run("mount", &["--make-rprivate", "/"], "")?;
         run("mount", &["-t", "sysfs", "sysfs", "/sys"], "")?;
+        run("mount", &["-t", "tmpfs", "tmpfs", DATA], "")?;
         let ip = |args: &str| run("ip", &args.split_whitespace().collect::<Vec<_>>(), "");
         ip("link set lo up")?;
         let create = || -> Result<fs::File> {

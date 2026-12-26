@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr},
     sync::{LazyLock, Mutex},
     time::Instant,
 };
@@ -49,13 +49,20 @@ struct Window {
 static CACHE: LazyLock<Mutex<HashMap<Endpoint, Window>>> = LazyLock::new(Default::default);
 fn probe(k: &Endpoint) -> Option<(IpAddr, &'static str, u64)> {
     let ip = k.address()?;
+    let addr = SocketAddr::new(ip, k.port);
     if !k.wg {
-        let addr = SocketAddr::new(ip, k.port);
-        let start = Instant::now();
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
-            return Some((ip, "TCP", start.elapsed().as_millis().max(1) as u64));
+        if let Some(ms) = first_hop::passive(addr) {
+            return Some((ip,"TCP RTT",ms));
+        }
+        if let Ok(ms) = first_hop::connect(addr,Duration::from_secs(1),"TCP") {
+            return Some((ip, "TCP", ms));
         }
     }
+    let result = ping(ip);
+    first_hop::ping(addr,result);
+    result.map(|ms|(ip,"ICMP",ms))
+}
+fn ping(ip:IpAddr)->Option<u64>{
     let text = run(
         "env",
         &[
@@ -79,7 +86,7 @@ fn probe(k: &Endpoint) -> Option<(IpAddr, &'static str, u64)> {
             .parse::<f64>()
             .ok()
     })?;
-    Some((ip, "ICMP", ms.round().max(1.) as u64))
+    Some(ms.round().max(1.) as u64)
 }
 impl Window {
     fn record(&mut self, result: Option<(IpAddr, &'static str, u64)>) {

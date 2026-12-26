@@ -17,7 +17,10 @@ def rpc(op,**kw):
     if op=='delete':owned.discard(kw['name'])
     return v
 state=rpc('status')
-project=run('incus','project','get-current').strip()
+project=run('incus','project','get-current',check=False).strip()
+if not project:
+    projects=run('incus','project','list','-f','csv').splitlines()
+    project,=[row.split(',')[0].removesuffix(' (current)') for row in projects if row.split(',')[0].endswith(' (current)')]
 byname={i['name']:i for i in state['instances'] if i['project']==project and i['status']=='Running'}
 ids=[byname[n]['id'] for n in guests]
 assert len(set(ids))==4 and all(ids) and not state['exits'] and not state['bindings']
@@ -101,7 +104,19 @@ print(s.recv(64).decode())""")
     inside('ip -6 addr add 2001:db8:4::9/128 dev sle-peer nodad')
     inside('ip -6 route add default via 2001:db8:4::1')
     inside('ip addr add 1.1.1.1/32 dev lo')
+    # Keep the synthetic resolver on loopback, but use the same source
+    # address as the egress web fixture when the proxy connects to it.
+    inside('ip route replace local 1.1.1.1/32 dev lo table local src 192.0.2.2')
     inside('ip -6 addr add 2606:4700:4700::1111/128 dev lo nodad')
+    proc('python3','-c',"""import socketserver,struct
+class Probe(socketserver.StreamRequestHandler):
+ def handle(self):
+  q=self.rfile.read(struct.unpack('!H',self.rfile.read(2))[0])
+  if not q[12:].startswith(b'\\x06whoami\\x0acloudflare\\0'):return
+  ip=self.client_address[0].encode()
+  r=q[:2]+struct.pack('!5H',0x8180,1,1,0,0)+q[12:]+struct.pack('!HHHIHB',0xc00c,16,3,10,len(ip)+1,len(ip))+ip
+  self.wfile.write(struct.pack('!H',len(r))+r)
+socketserver.ThreadingTCPServer(('1.1.1.1',53),Probe).serve_forever()""")
     proc('python3','-c',"""import socket,select,struct
 socks={}
 for v,ip in [(2,'1.1.1.1'),(10,'2606:4700:4700::1111')]:
@@ -170,7 +185,7 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
     run(*ns,binary,'check','-c',str(path))
     proc(binary,'run','-c',str(path))
     if os.getenv('LAB_HEALTH'):
-        dns=Path('/run/shlii-lab-dns/answer')
+        dns=Path(os.environ['LAB_DNS_DIR'])/'answer'
         dns.write_text('2001:db8:4::2 STREAM\n')
         v6node=dict(kind='ss',server='lab.invalid',aaaa=True,port=5935,method='aes-256-gcm',password=password,ddns=True)
         rpc('create',name='lab',exit=v6node)
@@ -207,7 +222,8 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
         dns.write_text('')
         assert '失败' in rpc('probe',name='lab')['dns']
         assert current()=='192.0.2.2'
-        rpc('create',name='other',exit=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password))
+        # This isolated DNS fixture provides plain DNS, not a public DoH server.
+        rpc('create',name='other',exit=dict(kind='socks5',doh=False,server='192.0.2.2',port=5932,username='lab',password=password))
         rpc('bind',ids=[ids[0]],target='lab',backup='other')
         run('systemctl','stop','shlii-proxy@1')
         for _ in range(2):assert rpc('probe',name='lab')['error']
@@ -231,7 +247,9 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
         print('Testing',kind,flush=True)
         node=dict(kind=kind,server='192.0.2.2',port=port,method='aes-256-gcm',password=password,username='lab',uuid=user,mbps=20,down_mbps=25,sni='lab.invalid',path='/test')
         if kind=='vless-ws':node['certificate']=crt.read_text()
-        if kind=='socks5' and os.getenv('LAB_UDP_PEER'):node['udp_peer']=True
+        if kind=='socks5':
+            node['doh']=False
+            if os.getenv('LAB_UDP_PEER'):node['udp_peer']=True
         rpc('create',name='lab',exit=node)
         assert 'tbf' in cmd('tc qdisc show dev sle1')
         assert 'police' in cmd('tc filter show dev sle1 ingress')
@@ -257,7 +275,7 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
                     rate=int(total)*8/1e6/elapsed
                     print('4MiB',action,round(rate,2),'Mbps')
                     assert 0<rate<cap*1.15
-            second=dict(kind='socks5',server='192.0.2.2',port=5932,username='lab',password=password)
+            second=dict(kind='socks5',doh=False,server='192.0.2.2',port=5932,username='lab',password=password)
             rpc('create',name='other',exit=second)
             bind('other',[ids[3]])
             if os.getenv('LAB_HEALTH'):
@@ -298,9 +316,14 @@ S(('2001:db8:4::2',8070),H).serve_forever()""")
         run('systemctl','stop','shlii-proxy@1')
         assert not ping(guests[0]),'failed open'
         run('systemctl','start','shlii-proxy@1')
-        time.sleep(.5)
-        rpc('sync')
-        assert probe(guests[0])=='192.0.2.2','recovery'
+        start=time.monotonic()
+        while True:
+            observed=probe(guests[0])
+            assert observed in ('','192.0.2.2'),('unexpected egress',observed)
+            if observed:break
+            assert time.monotonic()-start<20,'automatic route recovery'
+            time.sleep(.5)
+        print('Verified automatic recovery after restart',round(time.monotonic()-start,2),'s')
         bind('direct');delete()
         print('PASS',kind,'four guest source checks + outage',flush=True)
 finally:

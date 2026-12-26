@@ -19,6 +19,21 @@ struct Retry {
     failures: u32,
     deadline: std::time::Instant,
 }
+// An unpinned domain can stay in sing-box's resolver cache after a dynamic
+// line redials. Never infer a change from a failed DNS answer or a new
+// public egress IP. Only consider a new, reachable bootstrap address after
+// two consecutive HTTPS failures. Keep the admin's DDNS setting unchanged.
+fn stale_domain<'a>(e:&Value,last:Option<&Value>,sample:&'a Value)->Option<&'a str>{
+    let prev=last?;
+    let ip=sample["diagnosis"]["endpoint"].as_str()?;
+    let old=prev["bootstrap"].as_str()?;
+    if e["monitor"]!=true || e["ddns"]==true || e["kind"]=="wg" ||
+        e["resolved"].is_string() || e["server"].as_str()?.parse::<std::net::IpAddr>().is_ok() ||
+        prev["slot"]!=e["slot"] || sample["slot"]!=e["slot"] ||
+        prev["checks"]["tcp4"]!=false || sample["checks"]["tcp4"]!=false ||
+        old==ip || ip.parse::<std::net::IpAddr>().is_err() {return None}
+    Some(ip)
+}
 impl Retry {
     fn remaining(&self, address: &str, manual: bool, now: std::time::Instant) -> Option<Duration> {
         if manual || self.address != address || self.deadline <= now {
@@ -26,8 +41,9 @@ impl Retry {
         }
         Some(self.deadline - now)
     }
-    fn failed(address: String, failures: u32) -> Self {
-        let delay = 15u64 << failures.saturating_sub(1).min(3);
+    fn failed(address: String, failures: u32, offline:bool) -> Self {
+        let delay = if offline { (5u64 << failures.saturating_sub(1).min(3)).min(30) }
+                    else { 15u64 << failures.saturating_sub(1).min(3) };
         Self {
             address,
             failures,
@@ -575,6 +591,31 @@ impl Manager {
             }
         }
     }
+    fn refresh_domain(&mut self,name:&str,e:&Value,sample:&mut Value)->bool{
+        let Some(ip)=stale_domain(e,self.reports.get(name),sample).map(str::to_owned) else {
+            if sample["checks"]["tcp4"].is_object(){self.retries.remove(name);}
+            return false
+        };
+        let retry=self.retries.get(name).filter(|v|v.address==ip);
+        if retry.is_some_and(|v|v.remaining(&ip,false,std::time::Instant::now()).is_some()){
+            sample["dns"]=json!("候选地址等待重试");
+            return false
+        }
+        let failures=retry.map_or(0,|r|r.failures);
+        let since=self.reports.get(name).and_then(|r|r["since"].as_u64()).unwrap_or_else(health::stamp);
+        // A parallel candidate with a fresh domain resolver is verified
+        // before changing any routing. The saved endpoint stays a hostname.
+        let changed=self.dispatch_with_address(json!({"op":"replace","name":name,"exit":e}),Some(&ip)).is_ok();
+        let event=json!({"candidate":ip,"previous":sample["bootstrap"],"state":if changed{"域名刷新已验证"}else{"候选验证失败"},"seconds":health::stamp().saturating_sub(since)});
+        metrics::record("DDNS",name,&event);
+        if changed {
+            metrics::record("出口恢复",name,&event);
+        } else {
+            sample["ddns"]=event;
+            self.retries.insert(name.into(),Retry::failed(ip,failures.saturating_add(1),true));
+        }
+        changed
+    }
     pub fn next_check(&mut self) -> Result<Duration> {
         let ready = self
             .probes
@@ -586,6 +627,7 @@ impl Manager {
             if let Some((e, h)) = self.probes.remove(&name) {
                 if self.read()?["exits"][&name] == e {
                     if let Ok(mut sample) = h.join() {
+                        if self.refresh_domain(&name,&e,&mut sample) {continue;}
                         let checks = sample["checks"].take();
                         sample["checked"] = json!(health::stamp());
                         self.finish_check(&name, sample, checks)?;
@@ -718,11 +760,10 @@ impl Manager {
                             let message=err.to_string();
                             report["ddns"]["reason"]=json!(message.strip_prefix("候选出口未应用：").unwrap_or("候选配置或验证失败，保留原地址"));
                             report["ddns"]["failures"]=json!(failures+1);
-                            report["ddns"]["retry_at"]=json!(health::stamp()+(15u64<<failures.min(3)));
-                            self.retries.insert(
-                                name.to_owned(),
-                                Retry::failed(address, failures.saturating_add(1)),
-                            );
+                            let offline=self.reports.get(name).is_some_and(|r|r["checks"]["tcp4"]==false);
+                            let retry=Retry::failed(address,failures.saturating_add(1),offline);
+                            report["ddns"]["retry_at"]=json!(health::stamp()+retry.deadline.saturating_duration_since(std::time::Instant::now()).as_secs()+1);
+                            self.retries.insert(name.to_owned(),retry);
                             eprintln!("DDNS {name} 更新未提交 {err}");
                             report["warning"] = json!("更新失败，保留原地址")
                         } else {
@@ -749,6 +790,7 @@ impl Manager {
         }
         let mut sample =
             health::scheduled(n, e, if manual { None } else { self.reports.get(name) },failover::expected(&live,name).is_some());
+        if sample["bootstrap"].is_string(){report["bootstrap"]=sample["bootstrap"].take();}
         report["slot"] = json!(n);
         report["diagnosis"]=sample["diagnosis"].take();
         report["sampled"] = sample["sampled"].take();
@@ -1289,7 +1331,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":display,"performance":perf::status(),"vm_wait":c["vm_wait"],"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":display,"first_hop_probes":first_hop::history(),"performance":perf::status(),"vm_wait":c["vm_wait"],"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -1666,6 +1708,13 @@ impl Manager {
                     c = check;
                 }
                 engine::start(n, &e)?;
+                if let Some(ip)=candidate.filter(|_| e["ddns"]!=true){
+                    let resolved=health::resolve(field(&e,"server")?,"",e["aaaa"]==true);
+                    if resolved.as_deref().ok()!=Some(ip) {
+                        engine::stop(n,field(&e,"kind")?);
+                        bail!("候选域名解析已变化，保留原线路");
+                    }
+                }
                 if op == "trial" {
                     let report = health::suite(n, &e, e["kind"] == "socks5");
                     let diagnosis=health::diagnose(n,&e,&report);
@@ -1878,12 +1927,34 @@ fn check_interval(count: usize) -> Duration {
 }
 #[test]
 fn candidate_retry_is_address_specific() {
-    let r = Retry::failed("192.0.2.1".into(), 40);
+    let r = Retry::failed("192.0.2.1".into(), 40,false);
+    let fast=Retry::failed("192.0.2.1".into(),40,true);
+    assert!(fast.deadline<r.deadline && fast.deadline.saturating_duration_since(std::time::Instant::now())<=Duration::from_secs(30));
     let now = std::time::Instant::now();
     assert!(r.remaining("192.0.2.1", false, now).unwrap().as_secs() <= 120);
     assert!(r.remaining("192.0.2.2", false, now).is_none());
     assert!(r.remaining("192.0.2.1", true, now).is_none());
     assert!(r.remaining("192.0.2.1", false, r.deadline).is_none());
+}
+#[test]
+fn refresh_only_after_consecutive_failures_and_address_change(){
+    let mut e=json!({"monitor":true,"slot":1,"server":"lab.invalid","kind":"ss"});
+    let mut prev=json!({"slot":1,"bootstrap":"192.0.2.2","checks":{"tcp4":false}});
+    let mut now=json!({"slot":1,"diagnosis":{"endpoint":"192.0.2.9"},"checks":{"tcp4":false}});
+    assert_eq!(stale_domain(&e,Some(&prev),&now),Some("192.0.2.9"));
+    e["ddns"]=json!(true);
+    assert!(stale_domain(&e,Some(&prev),&now).is_none());
+    e["ddns"]=json!(false);
+    now["checks"]["tcp4"]=json!({"ms":4});
+    assert!(stale_domain(&e,Some(&prev),&now).is_none());
+    now["checks"]["tcp4"]=json!(false);
+    prev["checks"]["tcp4"]=json!({"ms":5});
+    assert!(stale_domain(&e,Some(&prev),&now).is_none());
+    prev["checks"]["tcp4"]=json!(false);
+    prev["bootstrap"]=json!("192.0.2.9");
+    assert!(stale_domain(&e,Some(&prev),&now).is_none());
+    now["diagnosis"]=json!({"stage":"dns"});
+    assert!(stale_domain(&e,Some(&prev),&now).is_none());
 }
 #[test]
 fn schedule() {

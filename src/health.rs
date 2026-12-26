@@ -224,7 +224,7 @@ fn handshake_hint(log:&str)->Option<&'static str>{
     }else{None}
 }
 pub fn diagnose(n:u64,e:&Value,checks:&Value)->Value{
-    use std::net::{SocketAddr,TcpStream};
+    use std::net::SocketAddr;
     use std::time::Instant;
     if checks["tcp4"].is_object() {
         if doh::needed(e) && !checks["doh"].is_object(){return json!({"stage":"doh","summary":"经落地出口的加密 DNS 失败"});}
@@ -242,8 +242,11 @@ pub fn diagnose(n:u64,e:&Value,checks:&Value)->Value{
     };
     let addr=SocketAddr::new(ip,e["port"].as_u64().unwrap_or_default() as u16);
     let t=Instant::now();
-    if let Err(err)=TcpStream::connect_timeout(&addr,Duration::from_millis(1200)){
-        let msg=match err.kind(){
+    if let Err(err)=first_hop::connect(addr,Duration::from_millis(1200),"diagnosis"){
+        let first_hop::Failure::Connect(kind)=err else {
+            return json!({"stage":"skipped","summary":"无法安全绑定探测网卡或源端口，已跳过 TCP 诊断"});
+        };
+        let msg=match kind{
             std::io::ErrorKind::ConnectionRefused=>"落地 TCP 端口拒绝连接",
             std::io::ErrorKind::TimedOut=>"落地 TCP 连接超时",
             _=>"落地 TCP 不可达"
@@ -257,7 +260,7 @@ pub fn diagnose(n:u64,e:&Value,checks:&Value)->Value{
     if let Some(reason)=handshake_hint(&logs){
         return json!({"stage":"handshake","summary":reason,"ms":ms});
     }
-    json!({"stage":"https","summary":"落地 TCP 可达，代理握手或后续 HTTPS 出网未通过","ms":ms})
+    json!({"stage":"https","summary":"落地 TCP 可达，代理握手或后续 HTTPS 出网未通过","ms":ms,"endpoint":ip})
 }
 #[test]
 fn classify_only_known_signals(){
@@ -284,7 +287,21 @@ pub fn scheduled(n: u64, e: &Value, last: Option<&Value>, strict: bool) -> Value
             }
         }
     }
-    json!({"diagnosis":diagnose(n,e,&checks),"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}})
+    let mut report=json!({"diagnosis":diagnose(n,e,&checks),"checks":checks,"slot":n,"sampled":if full{stamp()}else{at}});
+    // Retain the last healthy bootstrap answer, not the public IP seen
+    // through the tunnel (which can be behind a relay). Resolve off-thread.
+    if let Some(host)=e["server"].as_str().filter(|h|h.parse::<IpAddr>().is_err()
+        && e["monitor"]==true && e["ddns"]!=true && e["kind"]!="wg") {
+        let old=previous.and_then(|r|r["bootstrap"].as_str());
+        let mut baseline=old.map(str::to_owned);
+        if checks["tcp4"].is_object() && (full || old.is_none()) {
+            if let Ok(ip)=resolve(host,old.unwrap_or(""),e["aaaa"]==true) {
+                baseline=Some(ip);
+            }
+        }
+        report["bootstrap"]=json!(baseline);
+    }
+    report
 }
 pub fn sample(n:u64,e:&Value,full:bool,source:bool)->Value{
     // Run the optional diagnostic alongside the existing suite. The controller

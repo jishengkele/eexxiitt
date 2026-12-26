@@ -11,6 +11,7 @@ mod access;
 mod address_watch;
 mod diagnostics;
 mod latency;
+mod first_hop;
 mod doh;
 mod engine;
 mod recovery;
