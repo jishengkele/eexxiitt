@@ -453,9 +453,10 @@ for e in cfg["exits"].values():
     if pathlib.Path("/sys/class/net",dev).exists():sys.exit("隧道仍在运行，请检查 "+dev)
     for fam in ("-4","-6"):
         for selector,value in [("oif",dev),("fwmark",t)]:
-            call("ip",fam,"rule","del","pref",t,selector,value,"lookup",t,check=False)
+            for priority in (t,str(11000+slot)):
+                call("ip",fam,"rule","del","pref",priority,selector,value,"lookup",t,check=False)
         call("ip",fam,"route","del","unreachable","default","metric","32760","table",t,check=False)
-        if any(str(r.get("priority"))==t and str(r.get("table"))==t for r in json.loads(call("ip",fam,"-j","rule").stdout)):
+        if any(str(r.get("priority")) in (t,str(11000+slot)) and str(r.get("table"))==t for r in json.loads(call("ip",fam,"-j","rule").stdout)):
             sys.exit("路由规则仍存在，请检查表 "+t)
         if call("ip",fam,"route","show","table",t,check=False).stdout.strip():
             sys.exit("路由表非空，请检查 "+t)

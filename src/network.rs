@@ -570,6 +570,7 @@ impl Manager {
     pub fn check_routes(&mut self){
         if self.recovery.due(){
             if let Ok(c)=self.read(){
+                self.recovery.inventory(self.inventory.as_ref().map(|(_,v)|v));
                 let _=self.recovery.check(&c,false,|| apply(&c));
             }
         }
@@ -1252,8 +1253,12 @@ impl Manager {
                 apply(&c)?;
             }
             "repair_routes" => {
+                self.recovery.inventory(self.inventory.as_ref().map(|(_,v)|v));
                 self.recovery.check(&old,true,||apply(&old))?;
-                let failed=exits.values().filter(|e|self.recovery.status(slot(e))["error"].as_str().is_some_and(|s|!s.is_empty())).count();
+                let failed=exits.values().filter(|e|{
+                    let path=self.recovery.status(slot(e));
+                    path["error"].as_str().is_some_and(|s|!s.is_empty()) || path["forwarding"]=="转发选路异常"
+                }).count();
                 ensure!(failed==0,"{failed} 条出口未通过，请查看出口网络完整性");
                 return Ok(json!({"ok":true}));
             }

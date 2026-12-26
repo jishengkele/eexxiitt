@@ -97,16 +97,20 @@ async function repairRoutes(){
 <button :disabled="working">预览并保存</button><button type="button" class="soft" @click="edit=null">取消</button></form>
 <article v-if="tab==='健康中心'">
 <section><b>出口网络完整性</b><button :disabled="working || !status.exits.length" @click="repairRoutes">检查并修复出口网络</button></section>
-<p>核对代理网卡、策略规则、防泄漏和带标记的内核路由。仅补齐缺失配置，遇到冲突保留现场。不会切换用户出口。修复次数从本次控制服务启动算起。</p>
+<p>核对代理网卡、策略规则、防泄漏和带标记的内核路由。按地址族独立补齐缺失配置，保留外部规则。每条在用线路抽取一个在线绑定，按实例地址和入站网桥查询内核转发方向，不会主动访问网站。在线绑定数不含单独的应用分流。不会切换用户出口。修复次数从本次控制服务启动算起。</p>
 <div v-for="e in status.exits" :key="e.device" style="padding:8px 0;overflow-wrap:anywhere">
 <b>{{e.name}} · {{e.device}}</b>
 <span v-if="!e.network_path"> 等待检查</span>
 <span v-else-if="e.network_path.error" class="warn"> {{e.network_path.error}} {{e.network_path.retry ? '约 '+e.network_path.retry+' 秒后重试':''}}</span>
 <span v-else> · 网卡及 IPv4 路径正常 · IPv6 {{e.network_path.ipv6}} · 防护{{Object.keys(status.bindings||{}).length?'已核对':'无绑定'}}</span>
+<small v-if="e.network_path?.error">IPv4 {{e.network_path.ipv4 || '待核验'}} · IPv6 {{e.network_path.ipv6 || '待核验'}}</small>
+<small v-if="e.network_path?.alternate">已使用备用规则优先级，保留原网卡规则</small>
+<small v-if="e.network_path?.bindings!=null" :class="{warn:e.network_path.forwarding==='转发选路异常'}">在线绑定 {{e.network_path.bindings}} 台 · {{e.network_path.forwarding||'暂无转发样本'}}</small>
+<small v-if="e.network_path?.sampled" :class="{warn:e.network_path.drop_streak>=2}">防泄漏拦截 · 最近一次采样增加 {{e.network_path.drop_delta}} 包 <b v-if="e.network_path.drop_streak>=2">连续 {{e.network_path.drop_streak}} 次增长，请检查转发路径</b></small>
 <small v-if="e.network_path?.checked">{{when(e.network_path.checked)}} · 已修复 {{e.network_path.repairs}} 次 <span v-if="e.network_path.last"> · 最近恢复 {{when(e.network_path.last)}} {{e.network_path.reason}}</span></small>
 </div></article>
 <article><p>必选项决定故障切换。可选的 IPv6 或 UDP 不通时，IPv4 TCP 仍可使用。开启定期探测后，完整能力约每 5 分钟复测一次，也可手动检测。HTTP/HTTPS 通过加密 DNS 解析域名，不具备普通 UDP 能力。</p><table><thead><tr><th>出口 / 资源池</th><th>健康 · 样本通过率</th><th>维护</th><th>占用 / 名额</th><th>实际地址</th><th>能力</th><th>操作</th></tr></thead>
-<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td>{{e.state}}<small>接入延迟 {{e.access_latency ? e.access_latency.ms+' ms':'--'}}</small><small>HTTPS 出网耗时 {{e.health?.result ? e.health.result.ms+' ms':'--'}}</small><small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small>
+<tbody><tr v-for="e in exits"><td>{{e.name}}<small>{{status.limits?.[e.name]?.pool||'未分组'}}</small><small class="warn" v-if="status.limits?.[e.name]?.max && e.used>=status.limits[e.name].max*0.8">容量已达 80%</small></td><td><strong class="warn" v-if="e.network_path?.error || e.network_path?.forwarding==='转发选路异常'">转发异常 · </strong><strong v-else-if="e.network_path?.drop_streak>=2" class="warn">持续丢包 · </strong>落地探测 {{e.state}}<small>接入延迟 {{e.access_latency ? e.access_latency.ms+' ms':'--'}}</small><small>HTTPS 出网耗时 {{e.health?.result ? e.health.result.ms+' ms':'--'}}</small><small>{{availability(e.name)}}</small><small class="warn">{{e.health?.cause}}</small>
 <small v-if="e.health?.failures">连续 {{e.health.failures}} 次 · 自 {{when(e.health.since)}}</small>
 <small v-else-if="e.health?.recovered">恢复于 {{when(e.health.recovered)}}</small>
 <small v-if="e.health?.ddns">DDNS · {{e.health.ddns.state}} {{e.health.ddns.reason}} · 生效 {{e.health.ddns.active}}<span v-if="e.health.ddns.candidate"> → 候选 {{e.health.ddns.candidate}}</span><span v-if="e.health.ddns.retry_at"> · 第 {{e.health.ddns.failures}} 次失败，{{when(e.health.ddns.retry_at)}} 后重试</span></small></td><td>{{status.limits?.[e.name]?.locked?'地址锁定':tags[status.limits?.[e.name]?.mode||'normal']}}<small v-if="status.limits?.[e.name]?.waiting?.length">待迁 {{status.limits[e.name].waiting.length}}</small><small v-if="status.limits?.[e.name]?.until">观察至 {{when(status.limits[e.name].until)}}</small></td><td>{{e.used}} / {{status.limits?.[e.name]?.max||'不限'}}</td><td>{{e.health?.result?.ip||'—'}}<small v-if="e.kind==='wg'">握手 {{e.health?.handshake?.[0]?when(e.health.handshake[0]):'未确认'}} · 收发 {{e.health?.transfer?.join(' / ')}}</small></td><td><Capabilities :exit="e"/></td><td><button class="soft" @click="open(e)">配置</button> <button :disabled="working" @click="check([e])">检测</button></td></tr></tbody></table></article>

@@ -11,14 +11,14 @@ for(let i=0;i<103;i++){let name='测试出口ABC'+i;d.exits.push({name,server:'a
 d.exits[0].access_latency={ms:21,method:'TCP',family:4,at:1700000000}
 d.exits[0].health={checked:1700000000,result:{ms:928,ip:'192.0.2.1'},checks:{tcp4:{ms:928,fallback:true,primary_error:'请求超时'}}}
 let repairs=0
-d.exits[0].network_path={error:'策略规则冲突',checked:1700000000,repairs:0}
+d.exits[0].network_path={error:'策略规则冲突',bindings:53,sampled:true,drop_delta:1583,drop_streak:2,forwarding:'转发选路异常',checked:1700000000,repairs:0}
 const errors=[];p.on('pageerror',e=>errors.push(e.message))
 await p.route('**/*',r=>{const path=new URL(r.request().url()).pathname;if(path==='/api'){
  const op=r.request().postDataJSON().op
  if(op==='history')return r.fulfill({json:{events:[],bytes:[],hits:[]}})
  if(op==='repair_routes'){
   repairs++
-  d.exits[0].network_path={error:'',ipv6:'已验证',checked:1700000001,last:1700000001,repairs:1}
+  d.exits[0].network_path={error:'',bindings:53,alternate:true,forwarding:'抽检通过',ipv6:'已验证',checked:1700000001,last:1700000001,repairs:1}
  }
 }
 return r.fulfill(path=='/api'?{json:d}:{contentType:path=='/'?'text/html; charset=utf-8':'application/javascript',body:readFileSync(path=='/'?'web/index.html':'web/dist/app.js')})})
@@ -43,9 +43,13 @@ else {await p.getByText('选择本页',{exact:true}).click();assert.equal(await 
 await p.setViewportSize({width:1280,height:900})
 await p.getByRole('button',{name:'健康中心',exact:true}).first().click()
 await p.getByText(/策略规则冲突/).first().waitFor()
+await p.getByText(/在线绑定 53 台/).first().waitFor()
+await p.getByText(/连续 2 次增长/).first().waitFor()
 assert.equal(repairs,0)
 await p.getByRole('button',{name:'检查并修复出口网络'}).click()
 await p.getByText(/已修复 1 次/).first().waitFor()
+await p.getByText(/备用规则优先级/).first().waitFor()
+await p.getByText(/抽检通过/).first().waitFor()
 assert.equal(repairs,1)
 assert.deepEqual(errors,[])
 console.log('Responsive lists, paging and selection passed')

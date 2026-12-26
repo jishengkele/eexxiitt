@@ -108,6 +108,7 @@ struct Family {
 }
 #[derive(Debug, Default, PartialEq)]
 struct Parts {
+    alternate: bool,
     guard: bool,
     mark: bool,
     oif: bool,
@@ -119,6 +120,9 @@ fn pair(s: &str, k: &str, v: &str) -> bool {
         .clone()
         .zip(words.skip(1))
         .any(|(a, b)| a == k && b == v)
+}
+pub fn alternate(n: u64) -> String {
+    (11000 + n).to_string()
 }
 impl Family {
     fn read(af: &'static str) -> Result<Self> {
@@ -133,20 +137,53 @@ impl Family {
         let id = engine::mark(n);
         let t = id.to_string();
         let dev = format!("sle{n}");
-        let prefix = format!("{t}:");
+        // An oif-only rule installed for the same tunnel does not match
+        // forwarded marks. Never adopt its routes or delete the rule.
+        let alt = alternate(n);
+        let mut occupied = false;
+        let mut related = false;
+        let mut used = None;
         for l in self.rules.lines() {
-            if !l.starts_with(&prefix) && !pair(l, "lookup", &t) {
+            let Some((priority, body)) = l.split_once(':') else {
+                continue;
+            };
+            let own = pair(body, "lookup", &t);
+            if priority != t && priority != alt && !own {
                 continue;
             }
-            let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
-            if l == format!("{id}: from all fwmark {id:#x} lookup {id}") && !p.mark {
-                p.mark = true
-            } else if l == format!("{id}: from all oif {dev} lookup {id}") && !p.oif {
-                p.oif = true
+            let rule = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !own && priority == alt {
+                occupied = true;
+                continue;
+            }
+            if !own && priority == t && self.af == "-6" {
+                if let Some(other) = rule.strip_prefix(&format!("from all oif {dev} lookup ")) {
+                    if other.parse::<u32>().is_ok_and(|v| v > 32767) && !related {
+                        related = true;
+                        continue;
+                    }
+                }
+            }
+            ensure!(
+                (priority == t || priority == alt) && used.is_none_or(|v| v == priority),
+                "{} 策略规则冲突，保留现场",
+                self.af
+            );
+            used = Some(priority);
+            if rule == format!("from all fwmark {id:#x} lookup {id}") && !p.mark {
+                p.mark = true;
+            } else if rule == format!("from all oif {dev} lookup {id}") && !p.oif {
+                p.oif = true;
             } else {
                 bail!("{} 策略规则冲突或网卡未就绪，保留现场", self.af)
             }
         }
+        p.alternate = used.map_or(related, |v| v == alt);
+        ensure!(
+            !p.alternate || !occupied,
+            "{} 备用优先级冲突，保留现场",
+            self.af
+        );
         for l in self.routes.lines().filter(|l| pair(l, "table", &t)) {
             let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
             let l = l.replace(&format!(" table {t}"), "");
@@ -203,15 +240,21 @@ fn detached(n: u64, mut f: Family) -> Result<()> {
     Ok(())
 }
 pub fn preflight(n: u64) -> Result<()> {
+    let mut safe = false;
     for f in snapshot()? {
-        detached(n, f)?;
+        match detached(n, f) {
+            Ok(()) => safe = true,
+            Err(err) => eprintln!("出口 {n} 启动前检查 {err}，保留冲突规则并独立核验各协议族"),
+        }
     }
+    ensure!(safe, "没有可安全恢复的地址族");
     Ok(())
 }
 pub fn reattach(n: u64, e: &Value) -> Result<()> {
     reconcile(n, e, &snapshot()?, &mut Row::default(), true)
 }
-fn identity(n: u64, e: &Value) -> Result<u64> {
+fn identity(n: u64, e: &Value) -> Result<(u64, [bool; 2])> {
+    let mut ready = [true; 2];
     let dev = format!("sle{n}");
     let base = format!("/sys/class/net/{dev}");
     let index = fs::read_to_string(format!("{base}/ifindex")).context("等待出口网卡")?;
@@ -228,10 +271,7 @@ fn identity(n: u64, e: &Value) -> Result<u64> {
         );
         for k in ["address", "address6"] {
             if let Some(a) = e[k].as_str().filter(|s| !s.is_empty()) {
-                ensure!(
-                    addrs.split_whitespace().any(|v| v == a),
-                    "WireGuard 地址不符"
-                );
+                ready[usize::from(k == "address6")] = addrs.split_whitespace().any(|v| v == a);
             }
         }
     } else {
@@ -258,15 +298,17 @@ fn identity(n: u64, e: &Value) -> Result<u64> {
         );
         let cfg: Value = serde_json::from_slice(&fs::read(format!("{DATA}/{n}.json"))?)?;
         let tun = &cfg["inbounds"][0];
-        ensure!(
-            tun["interface_name"] == dev
-                && tun["address"].as_array().is_some_and(|a| !a.is_empty()
-                    && a.iter()
-                        .all(|ip| addrs.split_whitespace().any(|v| Some(v) == ip.as_str()))),
-            "TUN 地址尚未就绪"
-        );
+        ensure!(tun["interface_name"] == dev, "TUN 名称不符");
+        let addresses = tun["address"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .context("TUN 地址配置缺失")?;
+        for value in addresses {
+            let ip = value.as_str().context("TUN 地址格式错误")?;
+            ready[usize::from(ip.contains(':'))] &= addrs.split_whitespace().any(|v| v == ip);
+        }
     }
-    Ok(index.trim().parse()?)
+    Ok((index.trim().parse()?, ready))
 }
 
 fn reconcile(n: u64, e: &Value, families: &[Family], row: &mut Row, force: bool) -> Result<()> {
@@ -274,11 +316,32 @@ fn reconcile(n: u64, e: &Value, families: &[Family], row: &mut Row, force: bool)
     let t = engine::mark(n).to_string();
     let six = engine::supports6(e);
     let mut pending = Vec::new();
+    let mut errors = Vec::new();
+    row.alt = false;
+    row.v6 = "内核未启用";
+    row.v4 = "待核验";
     for f in families {
         let forward = f.af == "-4" || six;
-        let p = f.inspect(n, forward)?;
-        if !p.guard || !p.mark || !p.oif || p.path != forward {
-            pending.push((f, p, forward));
+        match f.inspect(n, forward) {
+            Ok(p) => {
+                row.alt |= p.alternate;
+                if f.af == "-6" {
+                    row.v6 = if six { "已验证" } else { "仅阻断" };
+                } else {
+                    row.v4 = "已验证";
+                }
+                if !p.guard || !p.mark || !p.oif || p.path != forward {
+                    pending.push((f, p, forward));
+                }
+            }
+            Err(err) => {
+                if f.af == "-6" {
+                    row.v6 = "冲突"
+                } else {
+                    row.v4 = "冲突"
+                }
+                errors.push(err.to_string());
+            }
         }
     }
     let index = fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
@@ -286,7 +349,8 @@ fn reconcile(n: u64, e: &Value, families: &[Family], row: &mut Row, force: bool)
         .trim()
         .parse::<u64>()?;
     let replaced = row.index != Some(index);
-    let verify = force
+    let verify = !errors.is_empty()
+        || force
         || replaced
         || !pending.is_empty()
         || row
@@ -295,7 +359,15 @@ fn reconcile(n: u64, e: &Value, families: &[Family], row: &mut Row, force: bool)
     if !verify {
         return Ok(());
     }
-    ensure!(identity(n, e)? == index, "网卡正在重建");
+    let (owner, ready) = identity(n, e)?;
+    ensure!(owner == index, "网卡正在重建");
+    for (i, status) in [&mut row.v4, &mut row.v6].into_iter().enumerate() {
+        if !ready[i] && *status == "已验证" {
+            *status = "等待地址";
+            errors.push(format!("IPv{} 地址尚未就绪", if i == 0 { 4 } else { 6 }));
+        }
+    }
+    pending.retain(|(f, _, forward)| !*forward || ready[usize::from(f.af == "-6")]);
     let repair = !pending.is_empty() || replaced && row.index.is_some();
     if repair {
         row.reason = if replaced && row.index.is_some() {
@@ -306,67 +378,88 @@ fn reconcile(n: u64, e: &Value, families: &[Family], row: &mut Row, force: bool)
         .into();
         row.unverified = true;
     }
-    for (f, p, _) in &pending {
-        if !p.guard {
-            run(
-                "ip",
-                &[
-                    f.af,
-                    "route",
-                    "add",
-                    "unreachable",
-                    "default",
-                    "metric",
-                    "32760",
-                    "table",
-                    &t,
-                ],
-                "",
-            )?;
-        }
-    }
-    for (f, p, _) in &pending {
-        if !p.mark {
-            run(
-                "ip",
-                &[f.af, "rule", "add", "pref", &t, "fwmark", &t, "lookup", &t],
-                "",
-            )?;
-        }
-        if !p.oif {
-            run(
-                "ip",
-                &[f.af, "rule", "add", "pref", &t, "oif", &dev, "lookup", &t],
-                "",
-            )?;
-        }
-    }
-    if repair || replaced || row.unverified {
+    if repair || replaced {
         let rp = format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter");
         if fs::read_to_string(&rp)?.trim() != "2" {
             fs::write(rp, "2")?;
         }
         engine::tune_queue(&dev);
-        if replaced || row.unverified {
+        if replaced {
             engine::limits(&dev, e)?;
         }
     }
     for (f, p, forward) in &pending {
-        if *forward && !p.path {
-            run(
-                "ip",
-                &[
-                    f.af, "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
-                ],
-                "",
-            )?;
+        let pref = if p.alternate { alternate(n) } else { t.clone() };
+        let apply = || -> Result<()> {
+            if !p.guard {
+                run(
+                    "ip",
+                    &[
+                        f.af,
+                        "route",
+                        "add",
+                        "unreachable",
+                        "default",
+                        "metric",
+                        "32760",
+                        "table",
+                        &t,
+                    ],
+                    "",
+                )?;
+            }
+            if !p.mark {
+                run(
+                    "ip",
+                    &[
+                        f.af, "rule", "add", "pref", &pref, "fwmark", &t, "lookup", &t,
+                    ],
+                    "",
+                )?;
+            }
+            if !p.oif {
+                run(
+                    "ip",
+                    &[
+                        f.af, "rule", "add", "pref", &pref, "oif", &dev, "lookup", &t,
+                    ],
+                    "",
+                )?;
+            }
+            if *forward && !p.path {
+                run(
+                    "ip",
+                    &[
+                        f.af, "route", "add", "default", "dev", &dev, "metric", "10", "table", &t,
+                    ],
+                    "",
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(e) = apply() {
+            errors.push(format!("{} {e}", f.af));
+            if f.af == "-4" {
+                row.v4 = "修复失败"
+            } else {
+                row.v6 = "修复失败"
+            }
         }
     }
     for f in families {
-        if f.af == "-4" || six {
-            f.verify(n)?;
+        let status = if f.af == "-4" {
+            &mut row.v4
+        } else {
+            &mut row.v6
+        };
+        if *status == "已验证" {
+            if let Err(e) = f.verify(n) {
+                *status = "选路异常";
+                errors.push(e.to_string());
+            }
         }
     }
+    ensure!(errors.is_empty(), "{}", errors.join(" · "));
     ensure!(
         fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))?.trim() == index.to_string(),
         "出口网卡发生变化"
@@ -396,6 +489,14 @@ struct Row {
     failures: u32,
     unverified: bool,
     v6: &'static str,
+    v4: &'static str,
+    alt: bool,
+    packets: Option<u64>,
+    delta: u64,
+    streak: u32,
+    forwarding: String,
+    sample: Option<Instant>,
+    affected: usize,
 }
 #[derive(Default)]
 pub struct Watch {
@@ -405,11 +506,82 @@ pub struct Watch {
     error: String,
     next: Option<Instant>,
     fails: u32,
+    counters: Option<Instant>,
+    active: Option<std::collections::HashSet<String>>,
 }
 fn delay(fails: u32) -> Duration {
     Duration::from_secs((2u64 << fails.min(5)).min(60))
 }
+// Only count packets rejected for leaving on the wrong device.
+// DNS rejection, quarantine and explicit deny rules are unrelated.
+fn drops(text: &str) -> BTreeMap<u64, u64> {
+    let mut totals = BTreeMap::new();
+    for line in text.lines() {
+        let Some((_, tail)) = line.split_once("oifname != \"sle") else {
+            continue;
+        };
+        let Some((slot, rest)) = tail.split_once("\" counter packets ") else {
+            continue;
+        };
+        let Some(n) = slot.parse::<u64>().ok() else {
+            continue;
+        };
+        let Some(p) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if rest.trim_end().ends_with(" drop") {
+            let v = totals.entry(n).or_insert(0u64);
+            *v = v.saturating_add(p);
+        }
+    }
+    totals
+}
+impl Row {
+    fn measure(&mut self, current: Option<u64>) {
+        self.delta = current
+            .zip(self.packets)
+            .map_or(0, |(new, old)| new.saturating_sub(old));
+        self.streak = if self.delta > 0 {
+            self.streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.packets = current;
+    }
+}
+// Ask the kernel as if a marked packet arrived via the guest bridge.
+// Never send test packets or change a user's selected exit.
+fn forward(n: u64, b: &Value) -> Result<()> {
+    let src = b["ip"].as_str().context("缺少实例地址")?;
+    let bridge = b["bridge"].as_str().context("缺少网桥")?;
+    let t = engine::mark(n).to_string();
+    let out = run(
+        "ip",
+        &[
+            "-4", "route", "get", "1.1.1.1", "from", src, "iif", bridge, "mark", &t,
+        ],
+        "",
+    )?;
+    ensure!(
+        pair(&out, "dev", &format!("sle{n}")) && pair(&out, "table", &t),
+        "实例标记转发未命中出口"
+    );
+    Ok(())
+}
 impl Watch {
+    pub fn inventory(&mut self, rows: Option<&Value>) {
+        self.active = rows.and_then(Value::as_array).map(|rows| {
+            rows.iter()
+                .filter(|i| i["status"] == "Running")
+                .filter_map(|i| i["id"].as_str().map(String::from))
+                .collect()
+        });
+    }
+
     pub fn due(&self) -> bool {
         let elapsed = self.last.map(|v| v.elapsed()).unwrap_or(Duration::MAX);
         if elapsed < Duration::from_secs(2) {
@@ -432,7 +604,8 @@ impl Watch {
         let Some(r) = self.rows.get(&n) else {
             return Value::Null;
         };
-        json!({"error":r.error,"checked":r.checked,"repairs":r.count,"last":r.last,"reason":r.reason,"ipv6":r.v6,
+        json!({"error":r.error,"checked":r.checked,"repairs":r.count,"last":r.last,"reason":r.reason,"ipv6":r.v6,"ipv4":r.v4,"alternate":r.alt,"bindings":r.affected,
+            "forwarding":r.forwarding,"drop_delta":r.delta,"drop_streak":r.streak,"sampled":r.packets.is_some(),
             "retry":r.retry.map(|at|at.saturating_duration_since(Instant::now()).as_secs())})
     }
     pub fn check(
@@ -478,19 +651,87 @@ impl Watch {
             ensure!(protected(), "无法确认 OUT 防护链，暂停路由修复");
         }
         let families = snapshot()?;
+        let poll = force
+            || self
+                .counters
+                .is_none_or(|v| v.elapsed() >= Duration::from_secs(30));
+        let counts = if poll {
+            self.counters = Some(Instant::now());
+            run(
+                "nft",
+                &["-t", "-n", "list", "chain", "inet", "shlii_exit", "protect"],
+                "",
+            )
+            .ok()
+            .map(|v| drops(&v))
+        } else {
+            None
+        };
+        let mut groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+        for (id, b) in c["bindings"].as_object().into_iter().flatten() {
+            if c["holds"][id].is_object()
+                || !self.active.as_ref().is_some_and(|ids| ids.contains(id))
+            {
+                continue;
+            }
+            if b["held"] != true && b["ip"].is_string() && b["bridge"].is_string() {
+                if let Some(target) = b["target"].as_str() {
+                    groups.entry(target).or_default().push(b);
+                }
+            }
+        }
         for (name, e) in exits {
             let n = e["slot"].as_u64().context("出口编号无效")?;
             let row = self.rows.entry(n).or_default();
+            let users = groups.get(name.as_str());
+            row.affected = users.map_or(0, |b| b.len());
+            if poll {
+                row.measure(counts.as_ref().map(|d| d.get(&n).copied().unwrap_or(0)));
+            }
             if restored {
                 row.reason = "防护规则恢复".into();
                 row.unverified = true;
             }
-            if !force && !restored && row.retry.is_some_and(|v| v > Instant::now()) {
+            if !force
+                && !restored
+                && row.retry.is_some_and(|v| v > Instant::now())
+                && !families.iter().any(|f| {
+                    f.inspect(n, f.af == "-4" || engine::supports6(e))
+                        .is_ok_and(|p| {
+                            !p.guard
+                                || !p.mark
+                                || !p.oif
+                                || (!p.path && (f.af == "-4" || engine::supports6(e)))
+                        })
+                })
+            {
                 continue;
             }
             let now = health::stamp();
             row.checked = now;
-            match reconcile(n, e, &families, row, force || restored || row.failures > 0) {
+            let outcome = reconcile(n, e, &families, row, force || restored || row.failures > 0);
+            if users.is_none() {
+                row.forwarding.clear();
+                row.sample = None;
+            }
+            if let Some(b) = users.and_then(|v| v.first()) {
+                if force
+                    || row.unverified
+                    || (poll && (row.delta > 0 || row.forwarding == "转发选路异常"))
+                    || row
+                        .sample
+                        .is_none_or(|v| v.elapsed() >= Duration::from_secs(90))
+                {
+                    row.sample = Some(Instant::now());
+                    row.forwarding = if forward(n, b).is_ok() {
+                        "抽检通过"
+                    } else {
+                        "转发选路异常"
+                    }
+                    .into();
+                }
+            }
+            match outcome {
                 Ok(()) => {
                     if row.unverified {
                         row.count += 1;
@@ -549,6 +790,7 @@ mod tests {
                     Parts {
                         mark: bits & 1 != 0,
                         oif: bits & 2 != 0,
+                        alternate: false,
                         guard: bits & 4 != 0,
                         path: bits & 8 != 0
                     }
@@ -582,6 +824,38 @@ mod tests {
         assert!(f.inspect(1, false).is_err());
         f.routes = "unreachable default dev lo table 12001 metric 32760 pref medium".into();
         assert!(f.inspect(1, false).unwrap().guard);
+    }
+    #[test]
+    fn related_and_foreign_priorities() {
+        let mut f = sample("-6");
+        let rule = "12001: from all oif sle1 lookup 902784572";
+        f.rules = rule.into();
+        assert!(f.inspect(1, true).unwrap().alternate);
+        f.rules.push_str("\n11001: from all lookup 999");
+        assert!(f.inspect(1, true).is_err());
+        f.rules = rule.replace("sle1", "sle2");
+        assert!(f.inspect(1, true).is_err());
+        f.rules = format!("{}\n{}", sample("-6").rules, rule);
+        assert!(!f.inspect(1, true).unwrap().alternate);
+        f.rules = sample("-6").rules.replace("12001:", "11001:");
+        assert!(f.inspect(1, true).unwrap().alternate);
+        f.rules
+            .push_str("\n12001: from all fwmark 0x2ee1 lookup 12001");
+        assert!(f.inspect(1, true).is_err());
+    }
+    #[test]
+    fn wrong_device_counter_reset() {
+        let text = r#"ip saddr 10.0.0.1 oifname != "sle1" counter packets 12 bytes 500 drop
+ip saddr 10.0.0.2 oifname != "sle1" counter packets 3 bytes 200 drop
+meta nfproto ipv6 counter packets 30 bytes 50 drop"#;
+        assert_eq!(drops(text)[&1], 15);
+        let mut r = Row::default();
+        for n in [15, 19, 30] {
+            r.measure(Some(n));
+        }
+        assert_eq!((r.delta, r.streak), (11, 2));
+        r.measure(Some(1));
+        assert_eq!((r.delta, r.streak), (0, 0));
     }
     #[test]
     fn events_and_backoff() {
@@ -658,6 +932,13 @@ mod tests {
             ip(cmd)?;
             fix(&mut row)?;
         }
+        ip("-6 addr del fd72:736c:6500:1::1/126 dev sle1")?;
+        ip("rule del pref 12001 fwmark 12001 lookup 12001")?;
+        assert!(fix(&mut row).is_err());
+        Family::read("-4")?.verify(1)?;
+        assert_eq!(row.v6, "等待地址");
+        ip("-6 addr add fd72:736c:6500:1::1/126 dev sle1 nodad")?;
+        fix(&mut row)?;
         let previous = row.index;
         drop(tun);
         preflight(1)?;
@@ -707,7 +988,124 @@ mod tests {
         assert_eq!(watch.status(1)["repairs"], 1);
         assert!(protected());
         fix(&mut row)?;
+        ip("link add br723 type veth peer name guest723")?;
+        ip("addr add 10.77.0.1/24 dev br723")?;
+        ip("link set br723 up")?;
+        fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+        let binding = json!({"bridge":"br723","ip":"10.77.0.2"});
+        forward(1, &binding)?;
+        ip("-6 rule del pref 12001 fwmark 12001 lookup 12001")?;
+        ip("-6 rule del pref 12001 oif sle1 lookup 12001")?;
+        ip("-6 route flush table 12001")?;
+        ip("-6 route add default via fd72:736c:6500:1::2 dev sle1 table 902784572")?;
+        ip("-6 rule add pref 12001 oif sle1 lookup 902784572")?;
+        ip("rule del pref 12001 fwmark 12001 lookup 12001")?;
+        ip("route flush table 12001")?;
+        assert!(forward(1, &binding).is_err());
+        fix(&mut row)?;
+        assert!(row.alt);
+        let traffic = json!({"bindings":{"one":{"target":"uk","bridge":"br723","ip":"10.77.0.2"}},"exits":{"uk":e}});
+        watch.inventory(Some(&json!([{"id":"one","status":"Running"}])));
+        watch.check(&traffic, true, install)?;
+        assert_eq!(watch.status(1)["forwarding"], "抽检通过");
+        assert_eq!(watch.status(1)["bindings"], 1);
+        assert_eq!(watch.status(1)["alternate"], true);
+        assert_eq!(watch.status(1)["sampled"], true);
+        // Real forwarded packets: a higher-priority ingress rule can defeat
+        // a host-only mark check even when both OUT tables are intact.
+        run(
+            "nft",
+            &["-f", "-"],
+            r#"table inet test723 {
+chain stamp {
+type filter hook prerouting priority -145; policy accept;
+iifname "br723" meta mark set 12001
+}
+}
+"#,
+        )?;
+        ip("link add wrong723 type dummy")?;
+        ip("link set wrong723 up")?;
+        ip("route add default dev wrong723 table 918")?;
+        ip("rule add pref 499 iif br723 lookup 918")?;
+        let send = || -> Result<()> {
+            run(
+                "bash",
+                &[
+                    "-ec",
+                    r#"
+unshare -n sleep 8 &
+child=$!
+trap 'kill "$child" 2>/dev/null || true; wait "$child" || true' EXIT
+for i in {1..50};do
+ if [[ $(readlink /proc/$child/ns/net) != $(readlink /proc/self/ns/net) ]];then break;fi
+ sleep .02
+done
+ip link set guest723 netns "$child"
+nsenter -t "$child" -n bash -ec '
+ip addr add 10.77.0.2/24 dev guest723
+ip link set guest723 up
+ip route add default via 10.77.0.1
+echo probe >/dev/udp/192.0.2.12/7230
+sleep .2
+ip link set guest723 netns "$1"
+' _ $$
+"#,
+                ],
+                "",
+            )?;
+            Ok(())
+        };
+        // The veth peer returns to the parent down; bring it up on every send.
+        for step in 1..=2 {
+            send()?;
+            watch.counters = None;
+            watch.check(&traffic, false, install)?;
+            assert_eq!(watch.status(1)["drop_streak"], step);
+            assert_eq!(watch.status(1)["forwarding"], "转发选路异常");
+        }
+        ip("rule del pref 499 iif br723 lookup 918")?;
+        send()?;
+        let mut pkt = [0u8; 4096];
+        let mut delivered = false;
+        for _ in 0..16 {
+            let mut fds = libc::pollfd {
+                fd: _new_tun.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut fds, 1, 500) } <= 0 {
+                break;
+            }
+            let len = std::io::Read::read(&mut &_new_tun, &mut pkt)?;
+            if pkt[..len].ends_with(b"probe\n") {
+                delivered = true;
+                break;
+            }
+        }
+        assert!(delivered);
+        watch.counters = None;
+        watch.check(&traffic, false, install)?;
+        assert_eq!(watch.status(1)["drop_streak"], 0);
+        assert_eq!(watch.status(1)["forwarding"], "抽检通过");
+        ip("rule add pref 500 iif br723 unreachable")?;
+        assert!(forward(1, &binding).is_err());
+        ip("rule del pref 500 iif br723 unreachable")?;
+        forward(1, &binding)?;
+        fix(&mut row)?;
+        assert_eq!(ip("-6 rule")?.matches("11001:").count(), 2);
+        assert!(ip("-6 rule")?.contains("lookup 902784572"));
+        ip("-6 rule add pref 11001 lookup 90")?;
+        ip("rule del pref 12001 fwmark 12001 lookup 12001")?;
+        assert!(fix(&mut row).is_err());
+        forward(1, &binding)?;
+        assert!(ip("-6 rule")?.contains("lookup 90"));
+        ip("-6 rule del pref 11001 lookup 90")?;
+        fix(&mut row)?;
         ip("rule add pref 12001 lookup 89")?;
+        ip("-6 rule del pref 11001 fwmark 12001 lookup 12001")?;
+        assert!(fix(&mut row).is_err());
+        Family::read("-6")?.verify(1)?;
         assert!(fix(&mut row).is_err());
         assert!(ip("rule")?.contains("lookup 89"));
         Ok(())

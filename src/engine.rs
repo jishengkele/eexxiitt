@@ -236,6 +236,13 @@ fn wg(e: &Value, dev: &str) -> Result<()> {
 }
 pub fn stop(n: u64, kind: &str) {
     relay::stop(n);
+    let priority = recovery::alternate(n);
+    let table = mark(n).to_string();
+    for af in ["-4","-6"] {
+        for (selector,value) in [("oif",format!("sle{n}")),("fwmark",table.clone())] {
+            let _=ip(&[af,"rule","del","pref",&priority,selector,&value,"lookup",&table]);
+        }
+    }
     let dev = format!("sle{n}");
     let t = mark(n).to_string();
     let _ = ip(&["rule", "del", "pref", &t, "oif", &dev, "lookup", &t]);
