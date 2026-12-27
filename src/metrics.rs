@@ -109,7 +109,7 @@ pub fn start() {
                 if now / 3600 > last / 3600 {
                     t.execute_batch("INSERT OR REPLACE INTO hourly SELECT at/3600*3600,kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at >= (unixepoch()/3600-696)*3600 AND at<unixepoch()/3600*3600 GROUP BY 1,2,3,4; DELETE FROM hourly WHERE at<unixepoch()-7776000;")?;
                     t.execute_batch("INSERT OR REPLACE INTO daily SELECT at/86400*86400,kind,subject,pool,sum(up),sum(down) FROM bytes WHERE at >= (unixepoch()/86400-29)*86400 AND at<unixepoch()/86400*86400 GROUP BY 1,2,3,4; DELETE FROM daily WHERE at<unixepoch()-31622400;")?;
-                    t.execute_batch("DELETE FROM events WHERE at<unixepoch()-7776000 OR (kind='探测' AND at<unixepoch()-2592000);DELETE FROM bytes WHERE at<unixepoch()-2592000;")?;
+                    t.execute_batch("DELETE FROM events WHERE at<unixepoch()-7776000 OR (kind='探测' AND at<unixepoch()-2592000) OR (kind='出口负载' AND at<unixepoch()-604800);DELETE FROM bytes WHERE at<unixepoch()-2592000;")?;
                     last = now;
                 }
                 t.commit()?;

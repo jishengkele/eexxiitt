@@ -475,7 +475,7 @@ fn check_vm(c:&mut Value,row:&Value,rows:&[Value],id:&str,now:u64,reason:&mut Op
     }
     if let Some(m)=c["vm_wait"].as_object_mut(){
         if m.remove(id).is_some(){
-            if let Some(binding)=c["bindings"][id].as_object_mut(){binding.remove("held");}
+            if let Some(binding)=c["bindings"].get_mut(id).and_then(Value::as_object_mut){binding.remove("held");}
         }
     }
     false
@@ -915,6 +915,21 @@ mod vm_tests{
     let mut c=json!({"bindings":{"a":r},"clients":{"a":{"allowed":["direct","jp"]}},"verified_boot":{"a":{"boot":"old"}}});
     c["bindings"]["a"]["target"]=json!("jp");
     (c,r)
+ }
+ #[test]fn waiting_unmanaged_vm_never_creates_a_null_binding(){
+    let (mut c,mut r)=setup();
+    c["bindings"]=json!({});
+    c["clients"]=json!({});
+    c["verified_boot"]=json!({});
+    r["waiting6"]=json!(true);r["risk"]=json!("受信 IPv6 网卡未核验");
+    scan(&mut c,&[r.clone()]);
+    r["waiting6"]=json!(false);r["risk"]=Value::Null;
+    scan(&mut c,&[r.clone()]);
+    assert!(c["vm_wait"]["a"].is_object());
+    c["vm_wait"]["a"]["sample"]=json!(health::stamp()-1);
+    scan(&mut c,&[r]);
+    assert!(c["vm_wait"]["a"].is_null());
+    assert_eq!(c["bindings"],json!({}));
  }
  #[test]fn vm_wait_keeps_authorization_and_requires_matching_samples(){
     let (mut c,mut r)=setup();

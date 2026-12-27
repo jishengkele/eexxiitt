@@ -35,5 +35,17 @@
 .routes td:nth-child(7){grid-column:1/-1}
 }
 @media(max-width:650px){.adaptive tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}.adaptive td:last-child{grid-column:1/-1}}
+.load-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));align-items:start}
+.load-card{background:white;border:1px solid #d7e4ea;border-radius:14px;padding:18px;min-width:0;overflow-wrap:anywhere}
+.load-head,.load-tools{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.load-head{justify-content:space-between}
+.load-tools label{display:grid;gap:6px;max-width:100%}
+.load-tools :is(input,select){width:100%;max-width:225px}
+.load-card dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;margin:16px 0}
+.load-card dt{font-size:12px;color:#4c6573}
+.load-card dd{margin:4px 0 0;font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.load-card summary{cursor:pointer;color:#007268;font-weight:bold}
+.load-user{padding:10px 0;border-top:1px solid #e2ecf0}
+.load-card small{display:block;line-height:1.7}
 </style>
 <body><div id="app"></div><script type="module" src="/app.js"></script></body></html>

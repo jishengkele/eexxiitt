@@ -140,7 +140,8 @@ fn reserve(k: &Endpoint) -> bool {
         return false;
     }
     let w = cache.entry(k.clone()).or_default();
-    if w.running || w.started.is_some_and(|t| t.elapsed().as_secs() < 60) {
+    let interval = if fair::busy() { 120 } else { 60 };
+    if w.running || w.started.is_some_and(|t| t.elapsed().as_secs() < interval) {
         return false;
     }
     w.started = Some(Instant::now());

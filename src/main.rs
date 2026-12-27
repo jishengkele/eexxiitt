@@ -17,6 +17,7 @@ mod engine;
 mod recovery;
 mod guard;
 mod failover;
+mod fair;
 mod guest;
 mod health;
 mod incidents;
@@ -218,6 +219,7 @@ fn rpc(v: &Value) -> Result<Value> {
 fn serve() -> Result<()> {
     perf::init();
     let mut manager = network::Manager::open()?;
+    fair::start();
     if fs::symlink_metadata(SOCKET).is_ok() {
         fs::remove_file(SOCKET)?;
     }

@@ -119,7 +119,7 @@ pub static PROBES:AtomicU64=AtomicU64::new(0);
 
 #[derive(Default,Clone)]
 struct Sample{cpu:u64,bytes:[u64;2],packets:u64,drops:u64}
-fn resources()->Value{
+pub fn resources()->Value{
     use std::collections::BTreeMap;
     type Samples=BTreeMap<String,Sample>;
     static LAST_SAMPLE:Mutex<Option<(Instant,Samples,Value)>>=Mutex::new(None);

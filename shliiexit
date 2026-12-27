@@ -451,6 +451,10 @@ for e in cfg["exits"].values():
     else:
         call("systemctl","stop",f"shlii-proxy@{slot}.service")
     if pathlib.Path("/sys/class/net",dev).exists():sys.exit("隧道仍在运行，请检查 "+dev)
+    ifb=f"slei{slot}"
+    alias=pathlib.Path("/sys/class/net",ifb,"ifalias")
+    if alias.exists() and alias.read_text().strip().startswith(f"shlii-exit-fair-{slot}:"):
+        call("ip","link","del","dev",ifb)
     for fam in ("-4","-6"):
         for selector,value in [("oif",dev),("fwmark",t)]:
             for priority in (t,str(11000+slot)):
@@ -463,7 +467,7 @@ for e in cfg["exits"].values():
 tables=call("nft","list","tables").stdout.splitlines()
 batch="".join(f"delete table {fam} {name}\n" for fam,name in [
     ("inet","shlii_exit"),("inet","shlii_boot"),("inet","shlii_emergency"),
-    ("inet","shlii_meter"),("bridge","shlii_source")] if f"table {fam} {name}" in tables)
+    ("inet","shlii_meter"),("inet","shlii_load"),("bridge","shlii_source")] if f"table {fam} {name}" in tables)
 if batch:subprocess.run(["nft","-f","-"],input=batch,text=True,check=True)
 guest=r'''set -eu
 p=/usr/local/bin/out

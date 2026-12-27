@@ -9,8 +9,9 @@ import Access from './Access.vue'
 import Import from './Import.vue'
 import {methods,validName,nameHelp,describeTrial} from './links'
 const focus=ref(''),advanced=ref(false),page=ref(1),filter=ref('全部'),exitQuery=ref(''),kindFilter=ref('全部用途'),stateFilter=ref('全部状态'),detail=ref<any>(),trial=ref(''),hideGuide=ref(false)
-const sections:any={'日常管理':['运行总览','落地出口','同步与授权','实例管理','分流管理'],'运行监控':['健康中心','网络异常','流量统计'],'高级管理':['资源池','维护管理'],'系统':['操作记录','使用帮助']}
+const sections:any={'日常管理':['运行总览','落地出口','同步与授权','实例管理','分流管理'],'运行监控':['健康中心','出口负载','网络异常','流量统计'],'高级管理':['资源池','维护管理'],'系统':['操作记录','使用帮助']}
 const help:Record<string,string>={
+ '出口负载':'按实际转发的出口统计。默认仅监测，配置共享预算后才能启用公平调度。每条出口可以单独设置。',
  '运行总览':'先添加落地，再选择同步范围。用户在实例中输入 out 即可选择线路。退出管理面板不会停用后台服务。',
  '落地出口':'普通出口可给用户选择。分流专用只用于应用策略。管理员专用仅由管理员分配。替换沿用名称和策略引用，验证失败会保留旧线路。',
  '同步与授权':'一次设置即可让后续新实例继承。同步只开放选择权，不强制更换现有用户的出口。只读表示客户端已安装但尚未开放。',
@@ -37,7 +38,7 @@ function fill(r:any){
 const usage=(e:any)=>e.dedicated?'分流专用':e.admin?'管理员专用':'普通出口'
 function routeState(e:any){
  const p=e.network_path
- return p?.error || p?.forwarding==='转发选路异常' ? '转发异常' : p?.drop_streak>=2 ? '持续丢包' : e.state
+ return p?.error || p?.forwarding==='转发选路异常' ? '转发异常' : p?.drop_streak>=2 ? '防泄漏拦截' : e.state
 }
 const filteredExits=computed(()=>status.value.exits.filter((e:any)=>[e.name,e.server,e.kind].join(' ').toLowerCase().includes(exitQuery.value.toLowerCase())&&(kindFilter.value==='全部用途'||usage(e)===kindFilter.value)&&(stateFilter.value==='全部状态'||routeState(e)===stateFilter.value)))
 function origin(id:string){const s=status.value;const f=s.pairs?.[s.bindings[id]?.target]
@@ -75,6 +76,7 @@ async function change(lock=false){
 }
 
 function windowTop(){window.scrollTo(0,0)}
+import Protection from './Protection.vue'
 import Ops from './Ops.vue'
 import Policy from './Policy.vue'
 const subscriptions=ref<string[]>([])
@@ -287,6 +289,7 @@ api('status').then(r=>status.value=r).catch(()=>{}).finally(()=>ready.value=true
 <p>宿主机输入 shliiexit，选 8 修复客户端、11 备份、12 排查日志。客户使用 out test 检查当前出口，out list 查看开放线路。</p></article></template>
 
 
+<Protection v-else-if="tab==='出口负载'" :status="status" :api="api" :submit="submit" :busy="busy"/>
 <Ops v-else-if="['运行总览','健康中心','网络异常','资源池','维护管理','流量统计'].includes(tab)" :key="tab+focus" :focus="focus" :tab="tab" :api="api" :submit="submit" :status="status" :selected="selected" :isolate="isolate" :release="release" :reidentify="reidentify"/>
 <Policy v-else-if="tab==='分流管理'" :api="api" :status="status" :selected="selected"/>
 <template v-else-if="tab==='实例管理'"><p>仅下发可选线路请去「同步与授权」。以下操作直接更改已接管实例的出口。「立即切换」保留原权限，「切换并锁定」禁止用户改回，恢复全局继承即可重新开放。</p><section><button v-for="t in ['全部','已开放','只读','异常','未就绪']" :class="{soft:filter!==t}" @click="filter=t">{{t}}</button><button class="soft" @click="selected=rows.map(i=>i.id).filter(Boolean)">选择全部筛选结果（{{rows.length}}）</button><button class="soft" @click="submit('sync')" :disabled="busy">同步并修复 out</button></section>

@@ -88,6 +88,12 @@ try{
  await page.getByRole('button',{name:'取消',exact:true}).click()
  await page.getByRole('button',{name:'应用规则库'}).click()
  await page.getByPlaceholder('自定义应用名称').waitFor()
+ await page.getByRole('button',{name:'出口负载',exact:true}).click()
+ await page.getByLabel('保护模式').selectOption('smart')
+ await page.getByLabel('上传预算').fill('60')
+ await page.getByLabel('下载预算').fill('90')
+ await page.getByRole('button',{name:'保存并应用',exact:true}).click()
+ await page.getByText('全局默认 · 智能保护').waitFor()
  await page.getByText('展开高级管理').click()
  for(const tab of ['运行总览','健康中心','网络异常','资源池','维护管理','流量统计']){
   await page.getByRole('button',{name:tab,exact:true}).click()

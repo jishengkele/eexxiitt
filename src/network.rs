@@ -286,7 +286,16 @@ impl Manager {
             cursor: 0,
             probes: Default::default(),
         };
-        let c = m.read()?;
+        let mut c = m.read()?;
+        // Older versions could materialize a JSON null while clearing a
+        // transient VM gate for an unmanaged instance. It has no route.
+        if let Some(bindings) = c["bindings"].as_object_mut() {
+            let count = bindings.len();
+            bindings.retain(|_, b| !b.is_null());
+            if count != bindings.len() {
+                m.db.execute("UPDATE state SET data=? WHERE id=1", [c.to_string()])?;
+            }
+        }
         if c["bindings"]
             .as_object()
             .unwrap()
@@ -980,6 +989,7 @@ impl Manager {
         Ok(())
     }
     pub fn dispatch(&mut self, v: Value) -> Result<Value> {
+        if v["op"] == "load" {return Ok(json!({"sample":fair::status(),"resources":perf::resources()}))}
         self.dispatch_with_address(v, None)
     }
     fn dispatch_with_address(&mut self, v: Value, candidate: Option<&str>) -> Result<Value> {
@@ -1021,7 +1031,7 @@ impl Manager {
         }
         if matches!(
             op.as_str(),
-            "failover" | "dns"
+            "protection" | "failover" | "dns"
                 | "default"
                 | "create"
                 | "replace"
@@ -1160,6 +1170,7 @@ impl Manager {
         }
         let mut remove = None;
         match op {
+            "protection" => fair::configure(&mut c, &v)?,
             "failover"=>{
                 failover::configure(&mut c,&v)?;
                 apply(&c)?;
@@ -1331,7 +1342,7 @@ impl Manager {
                     .prepare("SELECT at,op,subject,success FROM audit ORDER BY id DESC LIMIT 50")?;
                 let audit=q.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"subject":r.get::<_,String>(2)?,"success":r.get::<_,bool>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(
-                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":display,"first_hop_probes":first_hop::history(),"performance":perf::status(),"vm_wait":c["vm_wait"],"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
+                    json!({"version":env!("CARGO_PKG_VERSION"),"access":c["access"],"excluded":c["excluded"],"limits":c["limits"],"subscriptions":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["subscriptions"].clone())).collect::<serde_json::Map<_,_>>(),"rate":c["rate"],"pairs":c["pairs"],"pair_revision":c["pair_revision"],"operations":incidents::snapshot(),"dns_proxy":split::dns_status(),"instances":display,"first_hop_probes":first_hop::history(),"performance":perf::status(),"protection":c["protection"],"load":fair::status(),"vm_wait":c["vm_wait"],"holds":c["holds"],"bindings":c["bindings"],"exits":out,"audit":audit,"enroll":c["enroll"],"clients":guest::report(),"allowed":c["clients"].as_object().into_iter().flatten().map(|(id,g)|(id.clone(),g["allowed"].clone())).collect::<serde_json::Map<_,_>>() }),
                 );
             }
             "release_hold" => {
@@ -1428,7 +1439,7 @@ impl Manager {
                         c["bindings"][id] = new;
                     }
                     let b = c["bindings"][id].clone();
-                    if let Some(b) = c["bindings"][id].as_object_mut() {
+                    if let Some(b) = c["bindings"].get_mut(id).and_then(Value::as_object_mut) {
                         b.remove("inherit");
                         b.remove("paused");
                     }
@@ -1762,6 +1773,7 @@ impl Manager {
                 }
                 let e = exits.get(name).context("未知出口")?;
                 c["exits"].as_object_mut().unwrap().remove(name);
+                if let Some(m)=c["protection"]["exits"].as_object_mut(){m.remove(name);}
                 access::refresh(&mut c)?;
                 ops::inherit(&mut c)?;
                 rules(&c)?;

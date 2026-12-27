@@ -36,6 +36,9 @@ pub fn exit(c: &mut Value, old: &str, new: &str) -> Result<()> {
     ensure!(crate::network::exit_name(new), "出口名称无效或为保留名称");
     ensure!(c["exits"][old].is_object(), "原出口不存在，请刷新");
     ensure!(old != new && c["exits"].get(new).is_none(), "名称未改变或已被使用");
+    if let Some(overrides)=c["protection"]["exits"].as_object_mut(){
+        if let Some(item)=overrides.remove(old){overrides.insert(new.into(),item);}
+    }
     for key in ["exits", "limits", "bad", "pairs"] {
         if let Some(map) = c.get_mut(key).and_then(Value::as_object_mut) {
             ensure!(!map.contains_key(new), "目标名称仍有配置，请换一个名称");
