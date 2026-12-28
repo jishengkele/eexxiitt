@@ -33,7 +33,10 @@ impl Plan {
     fn parse(v: &Value) -> Result<Self> {
         let mode = v["mode"].as_str().context("请选择保护模式")?;
         ensure!(
-            matches!(mode, "off" | "monitor" | "fair" | "smart" | "custom"),
+            matches!(
+                mode,
+                "off" | "monitor" | "fixed" | "fair" | "smart" | "custom"
+            ),
             "保护模式无效"
         );
         let number = |k: &str, base: u64, lo: u64, hi: u64| -> Result<u64> {
@@ -45,7 +48,11 @@ impl Plan {
             Ok(x)
         };
         let enabled = matches!(mode, "fair" | "smart" | "custom");
-        let (up, down) = if enabled {
+        let (up, down) = if mode == "fixed" {
+            let r = (number("up", 0, 0, 100000)?, number("down", 0, 0, 100000)?);
+            ensure!(r != (0, 0), "请至少设置一个方向，取消限速请选择仅监测");
+            r
+        } else if enabled {
             (number("up", 0, 1, 100000)?, number("down", 0, 1, 100000)?)
         } else {
             (0, 0)
@@ -83,25 +90,127 @@ impl Plan {
 }
 pub fn configure(c: &mut Value, v: &Value) -> Result<()> {
     let name = v["name"].as_str().context("缺少出口范围")?;
-    if !name.is_empty() {
-        ensure!(c["exits"][name].is_object(), "出口已变化，请刷新")
-    }
-    if v["settings"]["mode"] == "inherit" {
-        ensure!(!name.is_empty(), "全局不能继承");
-        if let Some(m) = c["protection"]["exits"].as_object_mut() {
-            m.remove(name);
-        }
+    let inherit = v["settings"]["mode"] == "inherit";
+    let value = if inherit {
+        Value::Null
     } else {
-        let plan = Plan::parse(&v["settings"])?;
-        if name.is_empty() {
-            c["protection"]["default"] = plan.json()
-        } else {
+        Plan::parse(&v["settings"])?.json()
+    };
+    if name.is_empty() {
+        ensure!(
+            !inherit && v.get("targets").is_none(),
+            "全局不能继承或附带出口"
+        );
+        c["protection"]["default"] = value;
+        return Ok(());
+    }
+    let mut names = Set::new();
+    if let Some(items) = v.get("targets") {
+        for item in items.as_array().context("无效的出口范围")? {
+            let k = item["name"].as_str().context("缺少出口")?;
+            let e = &c["exits"][k];
+            if let Some(pair) = item.get("backup") {
+                ensure!(pair == &c["pairs"][k]["backup"], "备用线路已变化，请刷新");
+            }
             ensure!(
-                plan.up == 0 || !legacy(&c["exits"][name]),
-                "该出口已设共享上限，请先核对原有限速"
+                e.is_object() && item["device"] == format!("sle{}", e["slot"]) && names.insert(k),
+                "出口已变化，请刷新"
             );
-            c["protection"]["exits"][name] = plan.json()
+            ensure!(
+                item["mbps"] == e["mbps"] && item["down_mbps"] == e["down_mbps"],
+                "原上限已变化，请刷新"
+            );
         }
+        ensure!(names.contains(name), "未选中当前出口");
+    } else {
+        ensure!(
+            c["exits"][name].is_object() && !legacy(&c["exits"][name]),
+            "请刷新后使用带宽管理确认原上限"
+        );
+        names.insert(name);
+    }
+    let mut migrations = Map::new();
+    for &k in &names {
+        let e = &c["exits"][k];
+        if legacy(e) {
+            let n = e["slot"].as_u64().context("出口未就绪")?;
+            let d = format!("sle{n}");
+            let index = idx(&d);
+            if index != 0 {
+                ensure!(!owned(n), "原出口队列状态冲突");
+                let mut old = json!({"index":index,"boot":text("/proc/sys/kernel/random/boot_id"),"up":e["mbps"],"down":e["down_mbps"]});
+                if e["down_mbps"].as_u64().unwrap_or(0) > 0 {
+                    old["filter"] = json!(tc(&["filter", "show", "dev", &d, "parent", "ffff:"])?);
+                }
+                old["root"] = qdiscs(&d)?
+                    .into_iter()
+                    .find(|q| q["kind"] == "tbf" && q["root"] == true)
+                    .map(|q| q["handle"].clone())
+                    .unwrap_or_default();
+                retire(n, &old, false)?;
+                migrations.insert(k, old);
+            }
+        }
+    }
+    for k in names {
+        let e = &mut c["exits"][k];
+        if legacy(e) {
+            if let Some(old) = migrations.remove(k) {
+                e["retire_limits"] = old;
+            }
+            e["mbps"] = json!(0);
+            e["down_mbps"] = json!(0);
+        }
+        if inherit {
+            if let Some(m) = c["protection"]["exits"].as_object_mut() {
+                m.remove(k);
+            }
+        } else {
+            c["protection"]["exits"][k] = value.clone();
+        }
+    }
+    Ok(())
+}
+// A committed transfer only retires the historical qdiscs on the original TUN.
+fn retire(n: u64, old: &Value, apply: bool) -> Result<()> {
+    let (d, _) = devices(n);
+    if owned(n) || old["index"] != idx(&d) || old["boot"] != text("/proc/sys/kernel/random/boot_id")
+    {
+        return Ok(());
+    }
+    let q = qdiscs(&d)?;
+    let up = old["up"].as_u64().unwrap_or(0);
+    let down = old["down"].as_u64().unwrap_or(0);
+    let root = q.iter().find(|x| x["root"] == true && x["handle"] != "0:");
+    if let Some(r) = root {
+        ensure!(
+            up > 0
+                && r["handle"] == old["root"]
+                && r["kind"] == "tbf"
+                && r["options"]["rate"] == up * 125000,
+            "原发送队列不匹配，已保留"
+        );
+    }
+    if q.iter().any(|x| x["kind"] == "ingress") {
+        let filters = tc(&["filter", "show", "dev", &d, "parent", "ffff:"])?;
+        ensure!(
+            down > 0
+                && old["filter"] == filters
+                && filters.contains("police")
+                && filters.contains("action drop")
+                && filters
+                    .lines()
+                    .filter(|l| l.starts_with("filter "))
+                    .all(|l| l.contains("pref 10 matchall "))
+                && filters.matches("action order").count() == 1,
+            "原接收队列不匹配，已保留"
+        );
+        if apply {
+            tc(&["qdisc", "del", "dev", &d, "ingress"])?;
+        }
+    }
+    if apply && root.is_some() {
+        tc(&["qdisc", "del", "dev", &d, "root"])?;
     }
     Ok(())
 }
@@ -212,7 +321,10 @@ fn qdiscs(dev: &str) -> Result<Vec<Value>> {
         "-s", "-j", "qdisc", "show", "dev", dev,
     ])?)?)
 }
-fn cake(dev: &str, change: bool, down: bool, rate: u64) -> Result<()> {
+fn cake(dev: &str, change: bool, down: bool, rate: u64, fixed: bool) -> Result<()> {
+    if rate == 0 {
+        return Ok(());
+    }
     let mut a = vec!["qdisc", if change { "change" } else { "add" }, "dev", dev];
     if down {
         a.push("root")
@@ -227,7 +339,7 @@ fn cake(dev: &str, change: bool, down: bool, rate: u64) -> Result<()> {
         "handle", "727:", "tbf", "rate", &s, "burst", &burst, "latency", "50ms",
     ]);
     tc(&a)?;
-    if !change {
+    if !change && !fixed {
         tc(&[
             "qdisc",
             "add",
@@ -295,7 +407,7 @@ fn clear(n: u64) -> Result<()> {
     ip(&["link", "del", "dev", &f])?;
     Ok(())
 }
-fn setup(n: u64, index: u64, wg: bool, rates: (u64, u64)) -> Result<()> {
+fn setup(n: u64, index: u64, wg: bool, rates: (u64, u64), fixed: bool) -> Result<()> {
     let (d, f) = devices(n);
     ensure!(idx(&d) == index && index > 0, "出口设备已改变");
     ensure!(idx(&f) == 0, "整形设备重名");
@@ -323,7 +435,7 @@ fn setup(n: u64, index: u64, wg: bool, rates: (u64, u64)) -> Result<()> {
     }
     let result = (|| -> Result<()> {
         ip(&["link", "set", "dev", &f, "up"])?;
-        cake(&f, false, true, rates.1)?;
+        cake(&f, false, true, rates.1, fixed)?;
         ensure!(idx(&d) == index, "出口设备已改变");
         // system-stack TUN sends each TCP payload across the device twice.
         // Shape only forwarded, marked packets. Never throttle the internal peer.
@@ -331,7 +443,7 @@ fn setup(n: u64, index: u64, wg: bool, rates: (u64, u64)) -> Result<()> {
             "qdisc", "add", "dev", &d, "root", "handle", "725:", "prio", "bands", "2", "priomap",
             "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
         ])?;
-        cake(&d, false, false, rates.0)?;
+        cake(&d, false, false, rates.0, fixed)?;
         tc(&[
             "filter",
             "add",
@@ -562,6 +674,7 @@ fn links() -> Map<u64, [u64; 5]> {
 }
 #[derive(Default)]
 struct Lane {
+    fixed: bool,
     index: u64,
     raw: [u64; 5],
     plan: Option<Plan>,
@@ -581,7 +694,8 @@ impl Lane {
     fn queues(&mut self, n: u64, wg: bool, p: &Plan, now: u64) -> Result<()> {
         let (d, f) = devices(n);
         let rates = p.rate(self.guard.level);
-        if p.up == 0 {
+        let fixed = p.mode == "fixed";
+        if rates == (0, 0) {
             if owned(n) {
                 clear(n)?
             }
@@ -600,8 +714,15 @@ impl Lane {
                     x.iter()
                         .any(|q| q["kind"] == "cake" && q["handle"] == "726:")
                 };
-                ok = cakes(&a)
-                    && cakes(&b)
+                let valid = |rows: &Vec<Value>, rate: u64| {
+                    cakes(rows) == !fixed
+                        && rows
+                            .iter()
+                            .any(|q| q["kind"] == "tbf" && q["handle"] == "727:")
+                            == (rate > 0)
+                };
+                ok = valid(&a, rates.0)
+                    && valid(&b, rates.1)
                     && a.iter().any(|q| q["kind"] == "ingress")
                     && tc(&["filter", "show", "dev", &d, "parent", "ffff:"])?
                         .contains(&format!("device {f})"))
@@ -614,29 +735,40 @@ impl Lane {
                             .and_then(|q| q["options"]["rate"].as_u64())
                             .map(|v| v / 125000)
                     };
-                    if actual(&a) != Some(rates.0) || actual(&b) != Some(rates.1) {
+                    if actual(&a).unwrap_or(0) != rates.0 || actual(&b).unwrap_or(0) != rates.1 {
                         self.applied = None;
                     }
                     self.tc_drops = a
                         .iter()
                         .chain(&b)
-                        .filter(|q| q["kind"] == "cake")
+                        .filter(|q| q["kind"] == if fixed { "tbf" } else { "cake" })
                         .map(|q| q["drops"].as_u64().unwrap_or(0))
                         .sum();
                     self.backlog = a
                         .iter()
                         .chain(&b)
-                        .filter(|q| q["kind"] == "cake")
+                        .filter(|q| q["kind"] == if fixed { "tbf" } else { "cake" })
                         .map(|q| q["backlog"].as_u64().unwrap_or(0))
                         .sum();
                 }
             }
             if !ok {
+                let previous = self.applied.map(|r| (r, self.fixed));
                 clear(n)?;
                 self.applied = None;
                 self.backlog = 0;
                 self.tc_drops = 0;
-                setup(n, self.index, wg, rates)?;
+                if let Err(err) = setup(n, self.index, wg, rates, fixed) {
+                    if let Some((prior, was_fixed)) = previous {
+                        if idx(&d) == self.index
+                            && setup(n, self.index, wg, prior, was_fixed).is_ok()
+                        {
+                            self.applied = Some(prior);
+                            self.fixed = was_fixed;
+                        }
+                    }
+                    return Err(err);
+                }
                 self.applied = Some(rates);
             }
         }
@@ -645,15 +777,16 @@ impl Lane {
                 alias(&f) == format!("{}{}", owner(n), idx(&d)),
                 "出口已重建"
             );
-            cake(&d, true, false, rates.0)?;
-            if let Err(e) = cake(&f, true, true, rates.1) {
+            cake(&d, true, false, rates.0, fixed)?;
+            if let Err(e) = cake(&f, true, true, rates.1, fixed) {
                 if let Some(old) = self.applied {
-                    let _ = cake(&d, true, false, old.0);
+                    let _ = cake(&d, true, false, old.0, fixed);
                 }
                 return Err(e);
             }
             self.applied = Some(rates);
         }
+        self.fixed = fixed;
         Ok(())
     }
     fn loss(&self, since: u64) -> Value {
@@ -670,6 +803,7 @@ impl Lane {
 
 #[derive(Default)]
 struct Watch {
+    retired: Map<u64, Value>,
     prev: [u64; 5],
     sweep: u64,
     lanes: Map<u64, Lane>,
@@ -718,6 +852,7 @@ impl Watch {
                 Some((n, (name, e, plan(c, name))))
             })
             .collect::<Map<_, _>>();
+        self.retired.retain(|n, _| plans.contains_key(n));
         let wanted = plans
             .iter()
             .filter(|(_, (_, _, p))| p.mode != "off")
@@ -765,6 +900,15 @@ impl Watch {
         let seconds = (dt.round() as u64).clamp(1, 5);
         for (n, (name, e, mut p)) in plans {
             let wg = e["kind"] == "wg";
+            if let Some(old) = e.get("retire_limits") {
+                if self.retired.get(&n) != Some(old) {
+                    if let Err(err) = retire(n, old, true) {
+                        view[name] = json!({"mode":p.mode,"error":err.to_string()});
+                        continue;
+                    }
+                    self.retired.insert(n, old.clone());
+                }
+            }
             if p.mode == "off" {
                 let error = clear(n).err().map(|e| e.to_string()).unwrap_or_default();
                 view[name] = json!({"mode":"off","error":error});
@@ -776,7 +920,7 @@ impl Watch {
                 continue;
             };
             let mut note = "";
-            if legacy(e) && p.up > 0 {
+            if legacy(e) && (p.up > 0 || p.down > 0) {
                 note = "已有出口共享上限，仅监测";
                 p.up = 0;
                 p.down = 0;
@@ -953,6 +1097,25 @@ mod tests {
         assert_eq!(heavy.as_deref(), Some("test"));
         assert_eq!(top(1, &next, &first, 5., &names).0["active"], 0);
         assert_eq!(top(2, &first, &next, 5., &names).0["active"], 0);
+    }
+    #[test]
+    fn batch_limits() {
+        let mut c =
+            json!({"exits":{"a":{"slot":1},"b":{"slot":2}},"bindings":{"x":{"target":"a"}}});
+        let mut v = json!({"name":"a","targets":[{"name":"a","device":"sle1"},{"name":"b","device":"sle3"}],"settings":{"mode":"fixed","up":0,"down":45}});
+        let original = c.clone();
+        assert!(configure(&mut c, &v).is_err());
+        assert_eq!(original, c);
+        v["targets"][1]["device"] = json!("sle2");
+        configure(&mut c, &v).unwrap();
+        for k in ["a", "b"] {
+            assert_eq!(plan(&c, k).rate(0), (0, 45));
+        }
+        assert_eq!(c["bindings"], original["bindings"]);
+        for bad in [json!(0), json!(-1), json!(100001), json!(1.5)] {
+            v["settings"]["down"] = bad;
+            assert!(configure(&mut c, &v).is_err());
+        }
     }
     #[test]
     fn independent() {

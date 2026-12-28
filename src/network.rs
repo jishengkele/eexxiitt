@@ -1680,6 +1680,7 @@ impl Manager {
                     }
                 }
                 e["slot"] = json!(n);
+                e.as_object_mut().unwrap().remove("retire_limits");
                 e.as_object_mut().unwrap().remove("resolved");
                 if e["ddns"] == true {
                     let host = field(&e, "server")?;
