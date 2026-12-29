@@ -145,7 +145,12 @@ function clear(){status.value=null;form.value=null;token.value='';selected.value
 setInterval(()=>{if(left.value>0 && --left.value===0){clear();msg.value='授权已结束'}},1000)
 async function api(op:string,data:any={}){
  const res=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Shlii':'1'},body:JSON.stringify({op,...data})})
- if(!res.ok)throw Error(op==='login'?'认证未通过，错误一次限制 10 分钟':'授权已失效或服务不可用')
+ if(!res.ok){
+  const code=res.status===403?(await res.json().catch(()=>({}))).code:''
+  if(code==='panel_host')throw Error('当前域名、IP 或端口未获授权。请在 SSH 面板状态中核对访问地址。')
+  if(code==='panel_origin')throw Error('来源校验失败。请直接使用 SSH 中显示的完整 HTTPS 地址，检查代理是否改写请求头。')
+  throw Error(op==='login'&&res.status===403?'令牌无效、已使用或来源暂时受限。输错令牌会限制 10 分钟。':'授权已失效或服务不可用')
+ }
  const result=await res.json()
  if(result.error && op!=='probe')throw Error(result.error)
  const {left:seconds,...payload}=result

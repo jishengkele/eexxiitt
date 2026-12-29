@@ -69,6 +69,17 @@ echo "{\\"version\\":\\"${QA_VERSION:-$(sed 's/^v//' "$QA/release/VERSION")}\\"}
     with socket.socket() as occupied:
         occupied.bind(('127.0.0.1',0))
         web(str(occupied.getsockname()[1]),'--minutes','10',ok=False)
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.bind(('127.0.0.1',0))
+        listener.listen()
+        endpoint=listener.getsockname()
+        web(str(endpoint[1]),'--minutes','10',ok=False)
+        with socket.create_connection(endpoint,timeout=3) as client:
+            conn,_=listener.accept()
+            conn.close()
+            assert client.recv(1)==b''
+    assert web(str(endpoint[1]),'--minutes','10')==endpoint[1]
     print('PASS panel automatic range, boundaries, exhaustion, custom port and occupied port')
     db=r/'var/lib/shlii-exit/state.db'
     def seed():

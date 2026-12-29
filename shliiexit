@@ -82,7 +82,13 @@ def panel_status():
         print('  状态正在变化或信息不完整，请刷新。')
         return True
     until=datetime.datetime.now().astimezone()+datetime.timedelta(seconds=left)
-    print(f'  访问地址     https://{ip}:{port}\n  管理端口     {port}\n  有效时长     {mins} 分钟')
+    external=env.get('PANEL_EXTERNAL') or str(port)
+    for key,label in [('PANEL_DOMAIN','域名访问'),('PANEL_PUBLIC','公网访问')]:
+        if env.get(key):
+            suffix='' if external=='443' else ':'+external
+            print(f'  {label}     https://{env[key]}{suffix}')
+    label='内网访问' if not ip.is_global and not ip.is_loopback else '访问地址'
+    print(f'  {label}     https://{ip}:{port}\n  管理端口     {port}\n  有效时长     {mins} 分钟')
     print(f'  剩余时间     {left//60} 分 {left%60:02} 秒\n  预计关闭     {until:%Y-%m-%d %H:%M:%S %z}')
     if ip.is_loopback:
         print(f'  仅本机访问。在本地电脑建立 SSH 隧道：\n  ssh -N -L {port}:{ip}:{port} root@宿主机地址\n  浏览器打开 https://127.0.0.1:{port}')
@@ -575,7 +581,10 @@ for p in candidates:
  if not 1024<=p<=65535 or any(a<=p<=b for a,b in ports):continue
  if sys.argv[3]==f"{addr}:{p}":print(p);break
  try:
-  with socket.socket() as s:s.bind((addr,p))
+  with socket.socket() as s:
+   # Match TcpListener's Linux bind semantics after a recent panel close.
+   s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+   s.bind((addr,p))
  except OSError:continue
  print(p);break
 else:
@@ -583,12 +592,89 @@ else:
  sys.exit('9000–9999 范围内没有可用的管理端口，请手动指定其他端口')
 PY
 )
+# Keep the socket on a real interface. Only the administrator can approve aliases.
+mapping=$(python3 -I /dev/fd/3 "$ip" "$port" 3<<'PY'
+import ipaddress,json,os,pathlib,re,subprocess,sys
+ip=ipaddress.IPv4Address(sys.argv[1])
+port=int(sys.argv[2])
+if ip.is_unspecified or ip.is_multicast or ip==ipaddress.IPv4Address('255.255.255.255'):
+    sys.exit('请指定实际网卡地址，不能使用通配地址')
+prefs=pathlib.Path('/var/lib/shlii-exit/panel-address.json')
+def public(value):
+    a=ipaddress.IPv4Address(value)
+    if not a.is_global or a.is_multicast:raise ValueError()
+    return str(a)
+def notice(s):
+    print(s,file=sys.stderr,flush=True)
+def prompt(label,default):
+    print(f'{label} [{default or "无"}] › ',file=sys.stderr,end='',flush=True)
+    line=sys.stdin.readline()
+    if not line or line.strip()=='0':sys.exit('已取消，保留现有面板')
+    answer=line.strip()
+    return '' if answer=='-' else answer or default
+
+keys=['SHLII_PUBLIC_IP','SHLII_DOMAIN','SHLII_EXTERNAL_PORT']
+pub,domain,ext=[os.getenv(k,'') for k in keys]
+remember=False
+nat=not ip.is_loopback and not ip.is_global
+if nat and sys.stdin.isatty() and not any(k in os.environ for k in keys):
+    saved={}
+    if prefs.is_file():
+        try:
+            data=json.loads(prefs.read_text())
+            if data.get('bind')==str(ip):saved=data
+        except (ValueError,AttributeError,OSError):notice('上次地址设置不可用，请重新填写')
+    notice(f'NAT 候选环境 · 本机 {ip}:{port} · 回车确认，- 清空，0 取消')
+    notice('仅授权您控制的入站地址。HTTPS 出网 IP 可能与公网入口不同。')
+    candidate=''
+    try:
+        candidate=public(subprocess.check_output(
+            ['curl','-q','-4fsS','--max-time','4','--max-filesize','128','https://checkip.amazonaws.com/'],
+            timeout=5,stderr=subprocess.DEVNULL,text=True).strip())
+    except (ValueError,OSError,subprocess.SubprocessError):
+        notice('未取得公网候选，可手填公网 IP、只填 DDNS 或仅内网使用。')
+    if candidate:notice('探测到出网 IPv4  '+candidate)
+    pub=prompt('公网入口 IPv4',candidate)
+    domain=prompt('管理域名（不含协议或端口）',saved.get('domain',''))
+    if pub or domain:
+        ext=prompt('公网端口（- 跟随本机端口）',saved.get('external','') or str(port))
+    remember=True
+if ip.is_loopback and (pub or domain or ext):sys.exit('本机模式不接受公网入口')
+if pub:
+    try:pub=public(pub)
+    except ValueError:sys.exit('请输入有效公网 IPv4')
+if domain:
+    if not domain.isascii():sys.exit('请输入 ASCII 或 Punycode 域名')
+    domain=domain.lower()
+    labels=domain.split('.')
+    if len(domain)>253 or len(labels)<2 or not re.match('[a-z]',labels[-1]) or not all(
+        re.fullmatch('[a-z0-9-]{1,63}',s) and not s.startswith('-') and not s.endswith('-') for s in labels):
+        sys.exit('域名格式错误，请勿填写协议、通配符、路径或端口')
+if ext:
+    if not (pub or domain) or not re.fullmatch('[0-9]{1,5}',ext) or not 1<=int(ext)<=65535:
+        sys.exit('外部端口需要公网地址或域名，范围为 1–65535')
+    ext=str(int(ext))
+if nat and not (pub or domain):notice('当前仅允许内网地址登录。公网访问请指定 SHLII_DOMAIN 或 SHLII_PUBLIC_IP。')
+print(f'PANEL_PUBLIC={pub}\nPANEL_DOMAIN={domain}\nPANEL_EXTERNAL={ext}')
+if remember:print('PANEL_REMEMBER=1')
+PY
+)
 systemctl stop shlii-panel
-printf 'IP=%s\nPORT=%s\nMINUTES=%s\n' "$ip" "$port" "$mins" >/run/shlii-exit/panel.env
+printf 'IP=%s\nPORT=%s\nMINUTES=%s\n%s\n' "$ip" "$port" "$mins" "$mapping" >/run/shlii-exit/panel.env
 systemctl start shlii-panel
 for i in {1..50};do
  if [[ -s /run/shlii-panel/ready ]];then
   echo "有效期 $mins 分钟，请核对证书指纹，凭据仅显示一次"
+  if grep -qx 'PANEL_REMEMBER=1' /run/shlii-exit/panel.env;then
+    python3 -I - <<'PY' || echo '面板已开启，保存域名偏好失败' >&2
+import json,os,tempfile,pathlib
+env=dict(l.split('=',1) for l in pathlib.Path('/run/shlii-exit/panel.env').read_text().splitlines())
+p=pathlib.Path('/var/lib/shlii-exit/panel-address.json')
+with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as f:
+    json.dump(dict(bind=env['IP'],domain=env['PANEL_DOMAIN'],external=env['PANEL_EXTERNAL'] if env['PANEL_EXTERNAL']!=env['PORT'] else ''),f)
+os.replace(f.name,p)
+PY
+  fi
   cat /run/shlii-panel/ready
   rm -f /run/shlii-panel/ready
   exit
